@@ -75,6 +75,7 @@ pub(crate) mod product_norm;
 mod src_chain;
 mod src_check;
 mod src_probe;
+mod src_sum;
 mod src_tree;
 pub use src_check::{SrcErrorCheck, SrcImageNorm};
 
@@ -3230,6 +3231,16 @@ pub struct SrcOptions {
     /// changes a result; it only refuses one. See [`SrcErrorCheck`] for its
     /// cost and limits.
     pub error_check: Option<SrcErrorCheck>,
+    /// Number of terms of a sum, counted from the first, that keep all their
+    /// environments in memory until the sweep has used them. The default `None`
+    /// keeps them for every term.
+    ///
+    /// Each other term keeps about the square root of the number of sites and
+    /// computes the rest again at every site. This trades time for memory; the
+    /// result changes at most by rounding. `Some(0)` needs the least memory.
+    /// A single product is a sum of one term. See
+    /// [`apply_linear_operator_sum_to_indices_on_session`](crate::apply_linear_operator_sum_to_indices_on_session).
+    pub cached_terms: Option<usize>,
 }
 
 impl Default for SrcOptions {
@@ -3243,6 +3254,7 @@ impl Default for SrcOptions {
             final_svd: false,
             seed: 0,
             error_check: None,
+            cached_terms: None,
         }
     }
 }
@@ -3421,6 +3433,21 @@ impl SrcOptions {
     /// ```
     pub fn with_error_check(mut self, check: SrcErrorCheck) -> Self {
         self.error_check = Some(check);
+        self
+    }
+
+    /// Set how many terms of a sum keep all their environments in memory.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_treetn::contraction::SrcOptions;
+    ///
+    /// let options = SrcOptions::adaptive(1.0e-7, 16).with_cached_terms(8);
+    /// assert_eq!(options.cached_terms, Some(8));
+    /// ```
+    pub fn with_cached_terms(mut self, cached_terms: usize) -> Self {
+        self.cached_terms = Some(cached_terms);
         self
     }
 
@@ -4129,18 +4156,44 @@ where
             session,
         ),
         ContractionMethod::Src => {
-            let rank = options.max_bond_dim.or(options.src_options.max_rank)
-                .ok_or_else(|| anyhow::anyhow!("contract: SRC requires a finite output rank"))?;
-            let rng = ChaCha8Rng::seed_from_u64(options.src_options.seed);
-            src_tree::contract_using(
-                tn_a, tn_b, center, options.svd_policy, rank, &options.src_options, rng,
-                &SessionViewLeaves::new(session),
-            ).map_err(TreeTNOperationError::from)
+            contract_src_sum_on_session(&[tn_a], tn_b, center, &options, session)
         }
         ContractionMethod::Naive => Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
             "contract_on_session does not support ContractionMethod::Naive; use ContractionMethod::Zipup or ContractionMethod::Fit"
         ))),
     }
+}
+
+/// Compress `sum_p X_p A` for the `states` `X_p` and one `operator` `A` with SRC.
+///
+/// The caller has checked that `options` select SRC and that all states have
+/// the same topology and site indices.
+pub(crate) fn contract_src_sum_on_session<V>(
+    states: &[&TreeTN<tensor4all_core::IdxTensor, V>],
+    operator: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    options: &ContractionOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    validate_contract_options(options)?;
+    let rank = options
+        .max_bond_dim
+        .or(options.src_options.max_rank)
+        .ok_or_else(|| anyhow::anyhow!("contract: SRC requires a finite output rank"))?;
+    src_tree::contract_terms_using(
+        states,
+        operator,
+        center,
+        options.svd_policy,
+        rank,
+        &options.src_options,
+        ChaCha8Rng::seed_from_u64(options.src_options.seed),
+        &SessionViewLeaves::new(session),
+    )
+    .map_err(TreeTNOperationError::from)
 }
 
 /// Fit `tn_a` times `tn_b` and also return `<C | A B>` for the fitted `C`.

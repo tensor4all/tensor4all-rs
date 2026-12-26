@@ -206,8 +206,8 @@ fn context_refuses_tracked_networks_before_rng_consumption() {
     a.adopt_into_in(&context).unwrap();
     b.adopt_into_in(&context).unwrap();
     let node = a.node_indices()[0];
-    let tensor = a.tensor_mut(node).unwrap();
-    *tensor = tensor.clone().enable_grad().unwrap();
+    let tracked = a.tensor(node).unwrap().clone().enable_grad().unwrap();
+    a.replace_tensor(node, tracked).unwrap();
     let mut rng = ChaCha8Rng::seed_from_u64(17);
     for options in [ContractionOptions::zipup(), ContractionOptions::fit()] {
         let options = options

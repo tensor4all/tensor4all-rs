@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use num_complex::Complex64;
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorVectorSpace};
 use tensor4all_partitionedtreetn::{
-    partitioned_linsolve, LinsolveRoute, PartitionedTreeTN, PartitionedTreeTNError, Projector,
-    SubDomainTreeTN,
+    linsolve_route, partitioned_linsolve, LinsolveRoute, PartitionedTreeTN, PartitionedTreeTNError,
+    Projector, SubDomainTreeTN,
 };
 use tensor4all_treetn::{
     square_linsolve, IndexMapping, LinsolveOptions, TreeTN, TruncationOptions,
@@ -346,6 +346,17 @@ fn routes_and_global_residual() {
         Some(output_mapping.clone()),
     )
     .unwrap();
+    assert_eq!(unproj_res.route, LinsolveRoute::GlobalKrylov);
+    assert_eq!(
+        linsolve_route(
+            &op_unproj,
+            &b_unproj,
+            Some(&input_mapping),
+            Some(&output_mapping)
+        )
+        .unwrap(),
+        unproj_res.route
+    );
     assert!(unproj_res.converged);
     assert!(unproj_res.residual.expect("residual computed") <= 10.0 * tolerance);
     let unproj_err = unproj_res

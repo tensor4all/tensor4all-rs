@@ -13,6 +13,11 @@ use crate::context::with_default_session;
 use crate::context::CpuExecutionContext;
 use crate::matrix::Matrix;
 
+mod src_inverse;
+#[cfg(feature = "global-defaults")]
+pub(crate) use src_inverse::inverse_adjoint_is_accurate;
+pub use src_inverse::src_error_estimate_updated_in;
+
 /// Result of SVD decomposition `A = U * diag(S) * Vt`.
 /// The singular values are stored in a real-valued typed tensor, even when the
 /// input matrix is complex.
@@ -671,7 +676,7 @@ pub fn src_error_estimate_general<T>(
 where
     T: MatrixSolveScalar + ComplexFloat,
 {
-    src_error_estimate_general_with(factor, |a, b| solve_matrix(a, b))
+    src_error_estimate_general_with(factor, |a, b| solve_matrix(a, b)).map(|(estimate, _)| estimate)
 }
 
 /// [`src_error_estimate_general`] on an engine the caller already holds.
@@ -708,13 +713,15 @@ where
     src_error_estimate_general_with(factor, |a, b| {
         T::solve_matrix_in_impl(session, a, b).map_err(BackendLinalgError::from)
     })
+    .map(|(estimate, _)| estimate)
 }
 
 /// Shared body of the general SRC estimator; `solve` performs `R† G = I`.
+/// Returns `G` with the estimate.
 fn src_error_estimate_general_with<T>(
     factor: &Matrix<T>,
     solve: impl FnOnce(&Matrix<T>, &Matrix<T>) -> std::result::Result<Matrix<T>, BackendLinalgError>,
-) -> std::result::Result<SrcErrorEstimate, BackendLinalgError>
+) -> std::result::Result<(SrcErrorEstimate, Matrix<T>), BackendLinalgError>
 where
     T: MatrixSolveScalar + ComplexFloat,
 {
@@ -750,7 +757,8 @@ where
     let inverse_adjoint = solve(&adjoint, &identity).map_err(|error| {
         BackendLinalgError::from(anyhow!("SRC inverse-adjoint general solve failed: {error}"))
     })?;
-    src_error_estimate_from_inverse_adjoint(factor, &inverse_adjoint)
+    let estimate = src_error_estimate_from_inverse_adjoint(factor, &inverse_adjoint)?;
+    Ok((estimate, inverse_adjoint))
 }
 
 /// Compute the inverse adjoint `R^{-†}` used by the Appendix C estimator.

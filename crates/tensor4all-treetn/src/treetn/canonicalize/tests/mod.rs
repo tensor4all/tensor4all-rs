@@ -381,7 +381,7 @@ fn shared_center_move_goes_to_the_nearest_region_node() {
 }
 
 #[test]
-fn tensor_mut_invalidates_the_recorded_directions() {
+fn replace_tensor_invalidates_the_recorded_directions() {
     use tensor4all_core::AnyScalar;
 
     let n = 6;
@@ -393,10 +393,12 @@ fn tensor_mut_invalidates_the_recorded_directions() {
     // Break the isometry at the far end of the chain: site 0 no longer carries
     // a unit-norm factor, but its recorded direction still points at 1.
     let node0 = at2.node_index(&0).unwrap();
-    {
-        let tensor = at2.tensor_mut(node0).unwrap();
-        *tensor = tensor.scale(AnyScalar::new_real(3.0)).unwrap();
-    }
+    let tripled = at2
+        .tensor(node0)
+        .unwrap()
+        .scale(AnyScalar::new_real(3.0))
+        .unwrap();
+    at2.replace_tensor(node0, tripled).unwrap();
     assert!(!at2.is_canonicalized());
     assert_eq!(at2.canonical_form(), None);
     assert!(at2.tensor(at2.node_index(&1).unwrap()).is_some());

@@ -97,7 +97,7 @@ fn first_column_and_estimate_agree_with_the_two_level_closed_form() {
     // and the estimate is z int exp(z (1 - s)) sinh(z s) ds.
     let projection = projected(2, vec![0.0, 1.0, 1.0, 0.0]);
     let z = 1.7_f64;
-    let column = projection.first_column(Complex64::new(z, 0.0));
+    let column = projection.first_column(Complex64::new(z, 0.0)).unwrap();
     assert!((column[0] - z.cosh()).norm() < 1.0e-14);
     assert!((column[1] - z.sinh()).norm() < 1.0e-14);
     let expected = 0.5 * z * z.exp() - 0.5 * z.sinh();
@@ -189,4 +189,60 @@ fn a_tiny_coefficient_is_resolved_under_strong_growth() {
     let estimate = full_estimate(&projection, Complex64::new(z, 0.0));
     assert!(expected < 1.0e-11 * growth.exp());
     assert_relative(estimate, expected, 0.2);
+}
+
+#[test]
+fn ritz_ends_match_the_full_decomposition() {
+    for n in [1usize, 2, 3, 17, 60] {
+        for scale in [1.0e-8, 1.0, 1.0e8] {
+            let diagonal: Vec<f64> = (0..n).map(|i| scale * (i as f64 * 1.7).sin()).collect();
+            let subdiagonal: Vec<f64> = (1..n)
+                .map(|i| {
+                    scale
+                        * if i % 11 == 0 {
+                            0.0
+                        } else {
+                            (i as f64).cos().abs()
+                        }
+                })
+                .collect();
+            let (values, ends) =
+                tridiagonal_eigen_rows(&diagonal, &subdiagonal, &[0, n - 1]).unwrap();
+            let (reference, vectors) =
+                ProjectedExponential::decompose(&diagonal, &subdiagonal).unwrap();
+            // Compare spectral functions: they do not depend on order or sign.
+            for (a, b) in values.iter().zip(&reference) {
+                assert!((a - b).abs() <= 1.0e-13 * scale * n as f64);
+            }
+            for t in [0.3, 2.0] {
+                let sum = |values: &[f64], end: &dyn Fn(usize) -> f64| -> f64 {
+                    let term = |(j, &x): (usize, &f64)| (t * x / scale).cos() * end(j);
+                    values.iter().enumerate().map(term).sum()
+                };
+                let actual = sum(&values, &|j| ends[0][j] * ends[1][j]);
+                let expected = sum(&reference, &|j| vectors[[0, j]] * vectors[[n - 1, j]]);
+                assert!((actual - expected).abs() < 1.0e-13 * n as f64, "n={n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_nonfinite_projection_uses_the_backend_and_accepts_no_step() {
+    for value in [f64::NAN, f64::INFINITY] {
+        let (diagonal, subdiagonal) = ([1.0, value], [0.5]);
+        assert!(tridiagonal_eigen_rows(&diagonal, &subdiagonal, &[0, 1]).is_none());
+        let Ok(projection) = ProjectedExponential::new(&diagonal, &subdiagonal) else {
+            continue;
+        };
+        // Also in an invariant subspace, where the residual is zero.
+        for residual_norm in [0.0, 1.0] {
+            for exponent in [Complex64::new(1.0, 0.0), Complex64::new(0.0, -1.0)] {
+                let full = projection.full_step(exponent, residual_norm, 1.0, 1.0);
+                assert!(!matches!(full, Ok(Some(_))));
+                let longest = projection.longest_step(exponent, residual_norm, 1.0, 1.0);
+                assert!(!matches!(longest, Ok(Some(_))));
+            }
+        }
+    }
 }

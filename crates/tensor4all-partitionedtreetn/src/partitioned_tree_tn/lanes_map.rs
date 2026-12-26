@@ -1,5 +1,6 @@
-//! Per-patch and grouped patch mapping on caller-owned scheduler lanes
-//! (#1495, #1498).
+//! Per-patch and grouped patch mapping of one partition, and per-patch mapping
+//! of several partitions, on caller-owned scheduler lanes (#1495, #1498,
+//! #1736).
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -298,9 +299,7 @@ where
     where
         F: Fn(&SubDomainTreeTN<V>, &mut Session<'_>) -> Result<SubDomainTreeTN<V>> + Sync,
     {
-        let patches: Vec<&SubDomainTreeTN<V>> = self.iter().map(|(_, patch)| patch).collect();
-        let input_projectors: Vec<Projector> =
-            patches.iter().map(|p| p.projector().clone()).collect();
+        let patches: Vec<&SubDomainTreeTN<V>> = self.values().collect();
         let mapped = runner
             .run_lpt(
                 patches,
@@ -309,20 +308,122 @@ where
             )?
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
-        let projectors_preserved = input_projectors
+        self.collect_mapped_patches(mapped)
+    }
+
+    /// Apply `f` to every patch of several partitions in one dispatch on
+    /// caller-owned scheduler lanes, and return one validated partition per
+    /// input partition, in input order.
+    ///
+    /// Use this instead of one [`Self::try_map_patches_on_lanes`] call per
+    /// partition when the partitions are independent: every patch of every
+    /// partition is one lane item, so no partition waits for the slowest patch
+    /// of the one before it. The outputs stay separate, so patches of different
+    /// partitions may end on equal or overlapping projectors. Collected into one
+    /// partition, a patch would replace an earlier one with an equal projector,
+    /// and other overlaps would be refused (see [`Self::from_subdomains`]).
+    ///
+    /// Output `i` equals `partitions[i].try_map_patches_on_lanes(..)` with the
+    /// same per-patch map, including its rules for [`Self::coverage`] and
+    /// [`Self::derived_regions`], which apply to each partition on its own.
+    /// Results are bit-identical across lane counts.
+    ///
+    /// # Arguments
+    ///
+    /// * `partitions` - Partitions to map. They may differ in topology, site
+    ///   indices and dtype. An empty slice gives an empty vector, and a
+    ///   partition without patches gives one without patches.
+    /// * `f` - Per-patch mapping callback taking the position of the patch's
+    ///   partition in `partitions`, the patch, and the lane's explicit
+    ///   [`Session`]. The position lets one call apply a different map to each
+    ///   partition, for example to the two operands of a contraction.
+    /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::LaneFanOut`] when the lane executor
+    /// fails. Otherwise returns the first error in the order of `partitions`,
+    /// where each partition reports the errors documented by
+    /// [`Self::try_map_patches_on_lanes`]: an error raised by `f`, then a
+    /// validation error of its mapped patches. On any error no partition is
+    /// returned, and `partitions` is left untouched.
+    ///
+    /// # Examples
+    ///
+    /// Rename a different site of each partition to one common site. Both
+    /// results then hold a patch on the same projector.
+    ///
+    /// ```
+    /// use hataori_tenferro::TenferroLanes;
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorIndex};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let sources = [DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+    /// let target = DynIndex::new_dyn(2);
+    /// let on_coordinate_1 = |site: &DynIndex| Projector::from_pairs([(site.clone(), 1)]);
+    /// let one_patch = |site: &DynIndex, value: f64| -> Result<_, Box<dyn std::error::Error>> {
+    ///     let tensor = IdxTensor::from_dense(vec![site.clone()], vec![0.0, value])?;
+    ///     let tree = TreeTN::from_tensors(vec![tensor], vec![0usize])?;
+    ///     let patch = SubDomainTreeTN::new(tree, on_coordinate_1(site)?)?;
+    ///     Ok(PartitionedTreeTN::from_subdomain(patch)?)
+    /// };
+    /// let partitions = [one_patch(&sources[0], 3.0)?, one_patch(&sources[1], 5.0)?];
+    /// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+    ///
+    /// let renamed = PartitionedTreeTN::try_map_partitions_on_lanes(
+    ///     &partitions,
+    ///     |position, patch, session| {
+    ///         let tree = patch.data().replaceind(&sources[position], &target)?;
+    ///         SubDomainTreeTN::new_on_session(tree, on_coordinate_1(&target)?, session)
+    ///     },
+    ///     &mut lanes,
+    /// )?;
+    ///
+    /// assert_eq!(renamed.len(), 2);
+    /// for (partition, value) in renamed.iter().zip([3.0, 5.0]) {
+    ///     assert!(partition.contains(&on_coordinate_1(&target)?));
+    ///     let dense = partition.to_treetn()?.to_dense()?;
+    ///     assert_eq!(dense.to_vec::<f64>()?, vec![0.0, value]);
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn try_map_partitions_on_lanes<F>(
+        partitions: &[Self],
+        f: F,
+        lanes: &mut TenferroLanes,
+    ) -> Result<Vec<Self>>
+    where
+        F: Fn(usize, &SubDomainTreeTN<V>, &mut Session<'_>) -> Result<SubDomainTreeTN<V>> + Sync,
+    {
+        let items: Vec<(usize, &SubDomainTreeTN<V>)> = partitions
             .iter()
-            .zip(&mapped)
-            .all(|(orig, out)| out.projector() == orig);
-        if !projectors_preserved {
-            ensure_no_derived_regions(self.derived_regions())?;
-        }
-        let result = if projectors_preserved {
-            Self::from_disjoint_subdomains(mapped)?
-        } else {
-            Self::from_subdomains(mapped)?
-        }
-        .transport_coverage_strict(self.coverage())?;
-        super::derived::preserve_derived_regions_after_map(result, self.derived_regions())
+            .enumerate()
+            .flat_map(|(position, partition)| {
+                partition.values().map(move |patch| (position, patch))
+            })
+            .collect();
+        let mut results = run_in_lanes_lpt(
+            lanes,
+            items,
+            |(_, patch)| WorkCost::of_subdomain(patch),
+            |(position, patch), session| f(position, patch, session),
+        )?
+        .into_iter();
+
+        // Finishing one partition before looking at the next keeps the first
+        // fault that one call per partition would report.
+        partitions
+            .iter()
+            .map(|partition| {
+                let mapped = results
+                    .by_ref()
+                    .take(partition.len())
+                    .collect::<Result<Vec<_>>>()?;
+                partition.collect_mapped_patches(mapped)
+            })
+            .collect()
     }
 
     /// Conjugate every patch tensor on caller-owned scheduler lanes, preserving
@@ -932,8 +1033,9 @@ where
     }
     let mut data = patch.data().clone();
     for node in data.node_indices() {
-        if let Some(tensor) = data.tensor_mut(node) {
-            *tensor = tensor4all_core::conj_on_session(session, tensor)?;
+        if let Some(tensor) = data.tensor(node) {
+            let conjugated = tensor4all_core::conj_on_session(session, tensor)?;
+            data.replace_tensor(node, conjugated)?;
         }
     }
     SubDomainTreeTN::new_on_session(data, patch.projector().clone(), session)

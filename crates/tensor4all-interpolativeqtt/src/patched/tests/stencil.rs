@@ -8,7 +8,8 @@ fn dense_stencil<T: InterpolativeScalar>(plan: &Plan<'_, T>) -> Matrix<T> {
         plan.domain.ndims(),
         plan.num_test_points,
     );
-    for alpha in &plan.nodes {
+    let nodes = node_indices(plan);
+    for alpha in &nodes {
         for point in &tests {
             let mut value = 1.0;
             for (&index, &coordinate) in alpha.iter().zip(point) {
@@ -17,7 +18,7 @@ fn dense_stencil<T: InterpolativeScalar>(plan: &Plan<'_, T>) -> Matrix<T> {
             weights.push(T::from_f64(value));
         }
     }
-    Matrix::from_col_major_vec(plan.num_test_points, plan.nodes.len(), weights)
+    Matrix::from_col_major_vec(plan.num_test_points, nodes.len(), weights)
 }
 
 fn compare_stencils<T: InterpolativeScalar>(f: impl Fn(&[f64]) -> T) {
@@ -30,7 +31,7 @@ fn compare_stencils<T: InterpolativeScalar>(f: impl Fn(&[f64]) -> T) {
                 Plan::<T>::new(&vec![0.0; dims], &vec![1.0; dims], 2, degree, &options).unwrap();
             assert_eq!(plan.weights.nrows(), 2 * (degree + 1));
             assert_eq!(plan.weights.ncols(), degree + 1);
-            let values: Vec<_> = product_points(plan.basis.grid(), dims, plan.nodes.len())
+            let values: Vec<_> = product_points(plan.basis.grid(), dims, node_indices(&plan).len())
                 .iter()
                 .map(|point| f(point))
                 .collect();

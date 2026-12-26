@@ -1455,6 +1455,144 @@ fn min_nonzero_abs_keeps_the_smallest_complex_subnormals_nonzero() {
     }
 }
 
+#[test]
+fn component_range_pins_zero_nan_compact_complex_and_single_scan() {
+    use crate::TensorVectorSpace;
+
+    let range_and_reads = |tensor: &IdxTensor| {
+        EAGER_PAYLOAD_READS.with(|reads| reads.set(0));
+        let result = TensorVectorSpace::component_range(tensor);
+        (result, EAGER_PAYLOAD_READS.with(Cell::get))
+    };
+
+    let i = DynIndex::new_dyn(3);
+    let j = DynIndex::new_dyn(3);
+
+    // Zero tensors (dense real with -0.0, dense complex, compact diagonal)
+    // report `(0.0, None)` in a single payload scan.
+    let zero_real = IdxTensor::from_dense(vec![i.clone()], vec![0.0_f64, -0.0, 0.0]).unwrap();
+    let (res, reads) = range_and_reads(&zero_real);
+    assert_eq!(res.unwrap(), (0.0, None));
+    assert_eq!(reads, 1);
+
+    let zero_complex = IdxTensor::from_dense(
+        vec![i.clone()],
+        vec![
+            Complex64::new(0.0, -0.0),
+            Complex64::new(-0.0, 0.0),
+            Complex64::new(0.0, 0.0),
+        ],
+    )
+    .unwrap();
+    let (res, reads) = range_and_reads(&zero_complex);
+    assert_eq!(res.unwrap(), (0.0, None));
+    assert_eq!(reads, 1);
+
+    let zero_diag =
+        IdxTensor::from_diag(vec![i.clone(), j.clone()], vec![0.0_f64, -0.0, 0.0]).unwrap();
+    assert!(zero_diag.is_diag());
+    let (res, reads) = range_and_reads(&zero_diag);
+    assert_eq!(res.unwrap(), (0.0, None));
+    assert_eq!(reads, 1);
+
+    // NaN tensors (real, complex re/im, alongside Inf, compact diagonal) fail
+    // with `NaNInput` in a single payload scan.
+    let nan_cases = [
+        IdxTensor::from_dense(vec![i.clone()], vec![0.0, f64::NAN, 1.0]).unwrap(),
+        IdxTensor::from_dense(vec![i.clone()], vec![f64::INFINITY, f64::NAN, 0.0]).unwrap(),
+        IdxTensor::from_dense(
+            vec![i.clone()],
+            vec![
+                Complex64::new(0.0, 0.0),
+                Complex64::new(f64::NAN, 1.0),
+                Complex64::new(2.0, 0.0),
+            ],
+        )
+        .unwrap(),
+        IdxTensor::from_dense(
+            vec![i.clone()],
+            vec![
+                Complex64::new(0.0, 0.0),
+                Complex64::new(1.0, f64::NAN),
+                Complex64::new(2.0, 0.0),
+            ],
+        )
+        .unwrap(),
+        IdxTensor::from_diag(vec![i.clone(), j.clone()], vec![1.0, f64::NAN, 0.0]).unwrap(),
+    ];
+    for tensor in &nan_cases {
+        let (res, reads) = range_and_reads(tensor);
+        assert!(
+            matches!(
+                res,
+                Err(IdxTensorError::NaNInput {
+                    operation: "component_range"
+                })
+            ),
+            "expected NaNInput for component_range, got {res:?}"
+        );
+        assert_eq!(reads, 1);
+    }
+
+    // Compact complex diagonal payload with very different real and imaginary
+    // magnitudes: both extreme parts are reported directly (unlike `hypot`-based
+    // moduli, which hide the tiny imaginary part next to the huge real part).
+    let huge = 2.0_f64.powi(600);
+    let tiny = 2.0_f64.powi(-600);
+    let compact_complex = IdxTensor::from_diag(
+        vec![i.clone(), j.clone()],
+        vec![
+            Complex64::new(huge, -tiny),
+            Complex64::new(0.0, 0.0),
+            Complex64::new(0.0, 1.0),
+        ],
+    )
+    .unwrap();
+    assert!(compact_complex.is_diag());
+    let (res, reads) = range_and_reads(&compact_complex);
+    assert_eq!(res.unwrap(), (huge, Some(tiny)));
+    assert_eq!(reads, 1);
+
+    // Subnormal imaginary part next to unit real part on a compact complex
+    // diagonal: `min_nonzero_abs` sees modulus `1.0`, while `component_range`
+    // exposes the subnormal part.
+    let subnormal = f64::from_bits(1);
+    let compact_subnormal = IdxTensor::from_diag(
+        vec![i.clone(), j.clone()],
+        vec![
+            Complex64::new(1.0, subnormal),
+            Complex64::new(0.0, -4.0),
+            Complex64::new(0.0, 0.0),
+        ],
+    )
+    .unwrap();
+    assert!(compact_subnormal.is_diag());
+    assert_eq!(compact_subnormal.min_nonzero_abs().unwrap(), Some(1.0));
+    let (res, reads) = range_and_reads(&compact_subnormal);
+    assert_eq!(res.unwrap(), (4.0, Some(subnormal)));
+    assert_eq!(reads, 1);
+
+    // Non-NaN infinity reports `(INFINITY, Some(smallest))`.
+    let inf_tensor =
+        IdxTensor::from_dense(vec![i.clone()], vec![f64::INFINITY, 0.0, -0.25]).unwrap();
+    let (res, reads) = range_and_reads(&inf_tensor);
+    assert_eq!(res.unwrap(), (f64::INFINITY, Some(0.25)));
+    assert_eq!(reads, 1);
+
+    // Context-scoped `component_range_in` matches on a CPU execution context.
+    let ctx = ExecutionContext::Cpu(
+        crate::legacy::default_cpu_execution_context().expect("default CPU context"),
+    );
+    assert_eq!(
+        TensorVectorSpace::component_range_in(&compact_complex, &ctx).unwrap(),
+        (huge, Some(tiny))
+    );
+    assert_eq!(
+        TensorVectorSpace::component_range_in(&zero_real, &ctx).unwrap(),
+        (0.0, None)
+    );
+}
+
 /// A context-scoped structured contraction of host-only operands runs on the
 /// caller's context and returns a value owned by it, not by the process-global
 /// runtime (#1403); the values match the context-free route.

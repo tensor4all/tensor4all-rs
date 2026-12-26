@@ -5259,6 +5259,18 @@ impl IdxTensor {
         let other_inner = other.try_materialized_inner()?;
         let self_dtype = self_inner.dtype();
         let other_dtype = other_inner.dtype();
+        // Small independent products must not wait for the engine that their
+        // runtime shares between threads (#1906).
+        let on_host = Self::common_eager_dtype(&[self_dtype, other_dtype])
+            .ok()
+            .and_then(|target| vector_ops::dense_outer_payload(self_inner, other_inner, target));
+        if let Some(result) = on_host {
+            return Self::from_inner_with_axis_classes(
+                result_indices,
+                result?,
+                result_axis_classes,
+            );
+        }
         // Mixed dtypes are promoted inside the operands' own runtimes so the
         // caller's execution context and AD metadata survive; the promoted
         // pair then runs the same eager einsum as the same-dtype path.
@@ -5572,12 +5584,26 @@ impl IdxTensor {
 
     /// Scalar multiplication.
     ///
-    /// Multiplies every element by `scalar`.
+    /// Multiplies every element by `scalar`. The result keeps the width of the
+    /// tensor's dtype and becomes complex when `scalar` is complex.
+    ///
+    /// A result of up to 512 KiB from a dense, contiguous host tensor and a
+    /// scalar, both without gradient tracking, is computed on the calling
+    /// thread. With the `global-defaults` feature this holds for any size when
+    /// the result has the tensor's dtype. Any other scaling runs on the engine
+    /// that the tensor's runtime shares between threads, so such calls from
+    /// several threads wait for each other.
     ///
     /// # Errors
     /// Returns [`IdxTensorError`] when the storage cannot be materialized, when
     /// `scalar` cannot be converted to a tensor of the element type, or when
     /// the backend scaling fails.
+    ///
+    /// Returns [`IdxTensorError::EngineEntry`] when the scaling needs the engine
+    /// and cannot enter it, because the calling thread already holds it or
+    /// because the context that owns the tensor is gone. A result computed on
+    /// the calling thread succeeds in both cases, so code that works for small
+    /// tensors can fail with this error once they grow.
     ///
     /// # Examples
     ///
@@ -5588,6 +5614,10 @@ impl IdxTensor {
     /// let t = IdxTensor::from_dense(vec![i], vec![1.0, 2.0, 3.0]).unwrap();
     /// let scaled = t.scale(AnyScalar::new_real(2.0)).unwrap();
     /// assert_eq!(scaled.to_vec::<f64>().unwrap(), vec![2.0, 4.0, 6.0]);
+    ///
+    /// let rotated = t.scale(AnyScalar::new_complex(0.0, 1.0)).unwrap();
+    /// assert!(rotated.is_complex());
+    /// assert_eq!(rotated.sum().unwrap().imag(), 6.0);
     /// ```
     pub fn scale(&self, scalar: AnyScalar) -> std::result::Result<Self, IdxTensorError> {
         if let Some(result) = self.try_dense_scale(&scalar) {
@@ -6363,29 +6393,32 @@ impl IdxTensor {
         }
     }
 
-    fn native_sum_scalar(native: &EagerTensor) -> Result<AnyScalar> {
+    /// Apply `f` to all payload values, in column-major order of the payload.
+    ///
+    /// A payload with other strides, such as a lazily permuted one, is copied
+    /// into contiguous storage first.
+    fn with_contiguous_payload<T: TensorElement, R>(
+        native: &EagerTensor,
+        f: impl FnOnce(&[T]) -> R,
+    ) -> Result<R> {
         let value = native.value()?;
+        if let Ok(values) = value.as_slice::<T>() {
+            return Ok(f(values));
+        }
+        drop(value);
+        let value = IdxTensorStorage::materialize_eager_payload(native)?;
+        Ok(f(value.as_slice::<T>()?))
+    }
+
+    fn native_sum_scalar(native: &EagerTensor) -> Result<AnyScalar> {
+        fn sum<T: TensorElement + std::iter::Sum<T>>(native: &EagerTensor) -> Result<T> {
+            IdxTensor::with_contiguous_payload(native, |values: &[T]| values.iter().copied().sum())
+        }
         match native.dtype() {
-            DType::F32 => Ok(AnyScalar::from_value(
-                value.as_slice::<f32>()?.iter().copied().sum::<f32>(),
-            )),
-            DType::F64 => Ok(AnyScalar::from_value(
-                value.as_slice::<f64>()?.iter().copied().sum::<f64>(),
-            )),
-            DType::C32 => Ok(AnyScalar::from_value(
-                value
-                    .as_slice::<Complex32>()?
-                    .iter()
-                    .copied()
-                    .sum::<Complex32>(),
-            )),
-            DType::C64 => Ok(AnyScalar::from_value(
-                value
-                    .as_slice::<Complex64>()?
-                    .iter()
-                    .copied()
-                    .sum::<Complex64>(),
-            )),
+            DType::F32 => sum::<f32>(native).map(AnyScalar::from_value),
+            DType::F64 => sum::<f64>(native).map(AnyScalar::from_value),
+            DType::C32 => sum::<Complex32>(native).map(AnyScalar::from_value),
+            DType::C64 => sum::<Complex64>(native).map(AnyScalar::from_value),
             dtype => Err(anyhow::anyhow!("unsupported dtype {dtype:?}")),
         }
     }
@@ -6394,23 +6427,16 @@ impl IdxTensor {
         native: &EagerTensor,
         classify: impl Fn(T) -> NonfiniteFlags,
     ) -> Result<NonfiniteFlags> {
-        let fold = |values: &[T]| {
+        Self::with_contiguous_payload(native, |values: &[T]| {
             values
                 .iter()
                 .copied()
-                .map(&classify)
+                .map(classify)
                 .fold(NonfiniteFlags::default(), |flags, value| NonfiniteFlags {
                     has_nan: flags.has_nan | value.has_nan,
                     has_infinity: flags.has_infinity | value.has_infinity,
                 })
-        };
-        let value = native.value()?;
-        if let Ok(values) = value.as_slice::<T>() {
-            return Ok(fold(values));
-        }
-        drop(value);
-        let value = IdxTensorStorage::materialize_eager_payload(native)?;
-        Ok(fold(value.as_slice::<T>()?))
+        })
     }
 
     fn native_nonfinite_flags(native: &EagerTensor) -> Result<NonfiniteFlags> {
@@ -7263,6 +7289,66 @@ impl TensorVectorSpace for IdxTensor {
         IdxTensor::norm_in(self, context)
     }
 
+    fn component_range(&self) -> std::result::Result<(f64, Option<f64>), Self::Error> {
+        if let Some(error) = self.storage.deferred_error() {
+            return Err(IdxTensorError::Storage {
+                source: error.clone(),
+            });
+        }
+        let dtype = self
+            .storage
+            .dtype()
+            .ok_or_else(|| IdxTensorError::ScalarTypeMismatch {
+                expected: "f32, f64, c32, or c64",
+                actual: "unknown".to_string(),
+            })?;
+        if !matches!(dtype, DType::F32 | DType::F64 | DType::C32 | DType::C64) {
+            return Err(IdxTensorError::ScalarTypeMismatch {
+                expected: "f32, f64, c32, or c64",
+                actual: Self::dtype_name(dtype).to_string(),
+            });
+        }
+        let mut has_nan = false;
+        let mut largest = 0.0_f64;
+        let mut smallest: Option<f64> = None;
+        self.storage
+            .for_each_payload_value(|value| {
+                for part in [value.re.abs(), value.im.abs()] {
+                    if part.is_nan() {
+                        has_nan = true;
+                    } else if part != 0.0 {
+                        largest = largest.max(part);
+                        smallest = Some(smallest.map_or(part, |current| current.min(part)));
+                    }
+                }
+            })
+            .map_err(IdxTensorError::materialization)?;
+        if has_nan {
+            return Err(IdxTensorError::NaNInput {
+                operation: "component_range",
+            });
+        }
+        Ok((largest, smallest))
+    }
+
+    fn component_range_in(
+        &self,
+        context: &ExecutionContext,
+    ) -> std::result::Result<(f64, Option<f64>), Self::Error> {
+        self.validate_context(context)?;
+        #[cfg(feature = "tenferro-cuda")]
+        if let ExecutionContext::Cuda(cuda) = context {
+            let host = self.download(cuda).map_err(|error| {
+                IdxTensorError::operation(
+                    "context-scoped component range",
+                    anyhow::Error::new(error),
+                )
+            })?;
+            return host.component_range();
+        }
+        self.component_range()
+    }
+
     fn inner_product(&self, other: &Self) -> std::result::Result<crate::AnyScalar, Self::Error> {
         IdxTensor::inner_product(self, other)
     }
@@ -7458,6 +7544,12 @@ impl TensorFactorizationLike for IdxTensor {
         left_inds: &[DynIndex],
     ) -> std::result::Result<FactorizeResult<Self>, FactorizeError> {
         probe_growth::finish_probe_batch_host(growth, left_inds)
+    }
+
+    fn probe_batch_error_estimate(
+        growth: &mut ProbeBatchGrowth<Self>,
+    ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
+        probe_growth::error_estimate_host(growth)
     }
 
     fn src_error_estimate(

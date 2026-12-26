@@ -8,9 +8,26 @@ use num_complex::{Complex32, Complex64};
 use std::borrow::Cow;
 use std::sync::Arc;
 use tenferro::DType;
+use tenferro_ad::EagerTensor;
 use tensor4all_tensorbackend::{
     dense_native_tensor_from_col_major_owned, ScalarTensorElement, StorageKind, StorageScalar,
 };
+
+/// Largest result, in bytes, that `outer_product` and a dtype-changing `scale`
+/// compute here instead of on the engine (#1906).
+///
+/// The engine route has a fixed cost, about 4 to 6 us per call on an AMD Ryzen 9
+/// 6900HX, plus the wait for other threads. In return a large result is written
+/// into pooled memory and by several threads. The loops here write 512 KiB in 11
+/// to 19 us, less than the engine took with 1 and with 8 threads; from 1 MiB on
+/// a threaded engine can win.
+const HOST_RESULT_MAX_BYTES: usize = 1 << 19;
+
+/// Whether a result of `len` values of type `T` is computed without the engine.
+fn fits_host_kernel<T>(len: usize) -> bool {
+    len.checked_mul(std::mem::size_of::<T>())
+        .is_some_and(|bytes| bytes <= HOST_RESULT_MAX_BYTES)
+}
 
 impl IdxTensor {
     /// A fast-path probe: never materialize, transfer, or detach a value.
@@ -147,9 +164,9 @@ impl IdxTensor {
         }
     }
 
-    // Scale uses the payload's width, adding complexity when needed. Leave
-    // changes of dtype, tracked coefficients, and coefficients that need
-    // eager adoption to the existing route, preserving its error handling.
+    // The coefficient in the payload's own dtype. Leave changes of dtype,
+    // tracked coefficients, and coefficients that need eager adoption to the
+    // existing route, preserving its error handling.
     pub(super) fn vector_coefficient<T: StorageScalar>(scalar: &AnyScalar) -> Option<T> {
         if scalar.tracks_grad() || (scalar.is_complex() && !T::IS_COMPLEX) {
             return None;
@@ -182,17 +199,27 @@ impl IdxTensor {
         })
     }
 
+    /// Scale without the engine, or `None` when the general path must run,
+    /// as it does for a large result of another dtype than the payload.
+    ///
+    /// The result dtype follows `scale_target_dtype`: the payload keeps its
+    /// width and becomes complex when `scalar` is.
     pub(super) fn try_dense_scale(
         &self,
         scalar: &AnyScalar,
     ) -> Option<std::result::Result<Self, IdxTensorError>> {
-        fn scale<T: StorageScalar>(
+        fn scale<T: StorageScalar, U: StorageScalar>(
             tensor: &IdxTensor,
             scalar: &AnyScalar,
+            promote: impl Fn(T) -> U,
         ) -> Option<std::result::Result<IdxTensor, IdxTensorError>> {
             let values = tensor.dense_vector_slice::<T>()?;
-            let coefficient = IdxTensor::vector_coefficient::<T>(scalar)?;
-            let scaled = values.iter().map(|&x| coefficient * x).collect();
+            let same_dtype = T::IS_COMPLEX == U::IS_COMPLEX;
+            if !(same_dtype && scalar.as_tensor().is_ok()) && !fits_host_kernel::<U>(values.len()) {
+                return None;
+            }
+            let coefficient = U::from_widened_parts(scalar.real(), scalar.imag());
+            let scaled = values.iter().map(|&x| coefficient * promote(x)).collect();
             Some(
                 tensor
                     .publish_vector(tensor.indices.clone(), scaled)
@@ -219,11 +246,28 @@ impl IdxTensor {
                     }),
             )
         }
-        match self.storage.dtype()? {
-            DType::F32 => scale::<f32>(self, scalar),
-            DType::F64 => scale::<f64>(self, scalar),
-            DType::C32 => scale::<Complex32>(self, scalar),
-            DType::C64 => scale::<Complex64>(self, scalar),
+        // A tracked coefficient belongs to the general path, and so does one
+        // that carries a retained error, which is reported there.
+        if scalar.tracks_grad() {
+            return None;
+        }
+        match scalar.as_tensor() {
+            Ok(tensor) => {
+                tensor.eager_value()?;
+            }
+            // Without `global-defaults` an untracked scalar never has a tensor;
+            // its value joins the payload's runtime, as in `scale_eager_payload`.
+            #[cfg(not(feature = "global-defaults"))]
+            Err(_) if self.storage.eager().is_some() => {}
+            Err(_) => return None,
+        }
+        match (self.storage.dtype()?, scalar.is_complex()) {
+            (DType::F32, false) => scale(self, scalar, |x: f32| x),
+            (DType::F64, false) => scale(self, scalar, |x: f64| x),
+            (DType::F32, true) => scale(self, scalar, f32::into_complex),
+            (DType::F64, true) => scale(self, scalar, f64::into_complex),
+            (DType::C32, _) => scale(self, scalar, |x: Complex32| x),
+            (DType::C64, _) => scale(self, scalar, |x: Complex64| x),
             _ => None,
         }
     }
@@ -324,6 +368,94 @@ pub(super) enum VectorPairOrder {
     /// The same index set in another order. `strides[j]` is the step through
     /// the second operand's column-major payload along the first's axis `j`.
     Permuted { strides: Vec<usize> },
+}
+
+/// Outer product of two untracked payloads without the engine, in the dtype
+/// `target`, or `None` when the engine must run: for a large result, for
+/// operands of two runtimes, and for a payload that is not contiguous host data.
+///
+/// `target` must be able to represent every value of both dtypes.
+pub(super) fn dense_outer_payload(
+    lhs: &EagerTensor,
+    rhs: &EagerTensor,
+    target: DType,
+) -> Option<anyhow::Result<EagerTensor>> {
+    fn outer<T: StorageScalar>(
+        lhs: &EagerTensor,
+        rhs: &EagerTensor,
+    ) -> Option<anyhow::Result<EagerTensor>> {
+        let mut dims = lhs.shape().to_vec();
+        dims.extend_from_slice(rhs.shape());
+        let len = dims
+            .iter()
+            .try_fold(1_usize, |len, &dim| len.checked_mul(dim))?;
+        if !fits_host_kernel::<T>(len) {
+            return None;
+        }
+        let values = outer_values(&promoted_values::<T>(lhs)?, &promoted_values::<T>(rhs)?);
+        Some(
+            dense_native_tensor_from_col_major_owned(values, &dims).and_then(|native| {
+                Ok(IdxTensor::untracked_inner(
+                    native,
+                    Arc::clone(lhs.runtime()),
+                )?)
+            }),
+        )
+    }
+    if !Arc::ptr_eq(lhs.runtime(), rhs.runtime()) || lhs.tracks_grad() || rhs.tracks_grad() {
+        return None;
+    }
+    match target {
+        DType::F32 => outer::<f32>(lhs, rhs),
+        DType::F64 => outer::<f64>(lhs, rhs),
+        DType::C32 => outer::<Complex32>(lhs, rhs),
+        DType::C64 => outer::<Complex64>(lhs, rhs),
+        _ => None,
+    }
+}
+
+/// The payload's values as `T`: borrowed when it has that dtype, one widened
+/// copy otherwise, and `None` when it is not contiguous host data.
+fn promoted_values<T: StorageScalar>(tensor: &EagerTensor) -> Option<Cow<'_, [T]>> {
+    fn widen<S: StorageScalar, T: StorageScalar>(tensor: &EagerTensor) -> Option<Cow<'_, [T]>> {
+        let values = tensor.value().ok()?.as_slice::<S>().ok()?.iter();
+        let widened = values.map(|&value| {
+            let (re, im) = value.widened_parts();
+            T::from_widened_parts(re, im)
+        });
+        Some(Cow::Owned(widened.collect()))
+    }
+    if let Ok(values) = tensor.value().ok()?.as_slice::<T>() {
+        return Some(Cow::Borrowed(values));
+    }
+    match tensor.dtype() {
+        DType::F32 => widen::<f32, T>(tensor),
+        DType::F64 => widen::<f64, T>(tensor),
+        DType::C32 => widen::<Complex32, T>(tensor),
+        DType::C64 => widen::<Complex64, T>(tensor),
+        _ => None,
+    }
+}
+
+/// `x[i] * y[j]` in column-major order, `x`'s axis fastest.
+fn outer_values<T: StorageScalar>(x: &[T], y: &[T]) -> Vec<T> {
+    // A loop per column costs more than the column itself when it is short.
+    fn short_columns<T: StorageScalar, const N: usize>(x: [T; N], y: &[T]) -> Vec<T> {
+        y.iter().flat_map(|&y| x.map(|x| x * y)).collect()
+    }
+    match *x {
+        [a] => short_columns([a], y),
+        [a, b] => short_columns([a, b], y),
+        [a, b, c] => short_columns([a, b, c], y),
+        [a, b, c, d] => short_columns([a, b, c, d], y),
+        _ => {
+            let mut values = Vec::with_capacity(x.len() * y.len());
+            for &y in y {
+                values.extend(x.iter().map(|&x| x * y));
+            }
+            values
+        }
+    }
 }
 
 /// Column-major strides of a payload with dimensions `dims`, or `None` when

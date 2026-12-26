@@ -17,14 +17,17 @@ use std::hash::Hash;
 use tensor4all_core::{IndexLike, SvdTruncationPolicy, TensorLike};
 use tensor4all_tensorbackend::ExecutionContext;
 
+use super::src_check::verify_center;
 #[cfg(test)]
 use super::src_probe::contract_retaining;
 use super::src_probe::{
     batch_range_from_segments, connect_result_edge, contract_components_using,
     contract_retaining_using, factorize_probe_batches_using, initial_width, local_output_indices,
-    local_site_pairs, mark_result_canonical, maximum_site_width, probe_batch_tensors_using,
-    product_dim, ContextSrcOps, ProbeBank, SrcCenterOps, SrcOps,
+    local_site_pairs, mark_result_canonical, maximum_site_width, next_segment_width,
+    probe_batch_tensors_using, product_dim, project_terms_using, width_after_request,
+    ContextSrcOps, ProbeBank, SrcCenterOps, SrcOps,
 };
+use super::src_sum::{kept_stride, sum_centers, sum_sketches, Cancellation};
 use super::{SrcOptions, TreeTN};
 
 type DirectedEnvironment<T, V> = FxHashMap<(V, V), T>;
@@ -40,7 +43,8 @@ type EnvironmentSegment<T, V> = (
 );
 
 #[allow(clippy::too_many_arguments)]
-/// Execute successive randomized compression on a chain or a rooted tree.
+/// Execute successive randomized compression of one product on a chain or a
+/// rooted tree.
 pub(super) fn contract<T, V, R>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,
@@ -57,8 +61,8 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     R: Rng,
 {
-    contract_using(
-        tn_a,
+    contract_terms_using(
+        &[tn_a],
         tn_b,
         center,
         svd_policy,
@@ -69,11 +73,15 @@ where
     )
 }
 
+/// Compress `sum_p X_p A` for the `states` `X_p` and the shared `operator` `A`.
+///
+/// Every state has the topology of the operator and the same external indices.
+/// One product is a sum of one term.
 // INVARIANT: both execution routes use the same topology dispatch and ordered probe stream.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn contract_using<T, V, R>(
-    tn_a: &TreeTN<T, V>,
-    tn_b: &TreeTN<T, V>,
+pub(super) fn contract_terms_using<T, V, R>(
+    states: &[&TreeTN<T, V>],
+    operator: &TreeTN<T, V>,
     center: &V,
     svd_policy: Option<SvdTruncationPolicy>,
     max_bond_dim: usize,
@@ -87,14 +95,17 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     R: Rng,
 {
-    if let Some(chain) = tn_a.chain_order(center) {
+    let first = states
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("contract_src: a sum needs at least one term"))?;
+    if let Some(chain) = first.chain_order(center) {
         // The chain recurrence produces a left-canonical sweep whose center
         // is the final site. An interior requested center needs the rooted
         // tree recurrence so both sides are compressed towards that center.
         if chain.last() == Some(center) {
-            return super::src_chain::contract_using(
-                tn_a,
-                tn_b,
+            return super::src_chain::contract_terms_using(
+                states,
+                operator,
                 center,
                 svd_policy,
                 max_bond_dim,
@@ -104,19 +115,19 @@ where
             );
         }
     }
-    if !tn_a.same_topology(tn_b) {
+    if states.iter().any(|state| !state.same_topology(operator)) {
         anyhow::bail!("contract_src: networks have incompatible topologies");
     }
-    if tn_a.node_index(center).is_none() {
+    if first.node_index(center).is_none() {
         anyhow::bail!("contract_src: center node is missing");
     }
 
-    let mut nodes = tn_a.node_names();
+    let mut nodes = first.node_names();
     if nodes.is_empty() {
         anyhow::bail!("contract_src: empty tree");
     }
     nodes.sort();
-    let edges = tn_a
+    let edges = first
         .edges_to_canonicalize_by_names(center)
         .ok_or_else(|| anyhow::anyhow!("contract_src: cannot root tree at center"))?;
     if edges.len() + 1 != nodes.len() {
@@ -129,27 +140,33 @@ where
 
     let check = src_options
         .error_check
-        .map(|check| check.resolve(tn_a, tn_b, ops))
+        .map(|check| check.resolve(states, operator, ops))
         .transpose()?;
 
-    let tn_a_sim = tn_a.sim_internal_inds();
-    let tn_b_sim = tn_b.sim_internal_inds();
-    let sketch_options = src_options.sketch_options(svd_policy.is_some());
-    let local_values = local_site_pairs(&tn_a_sim, &tn_b_sim, &nodes)?;
-    let local = nodes
+    let states = states
         .iter()
-        .cloned()
-        .zip(local_values)
-        .collect::<FxHashMap<_, _>>();
+        .map(|state| state.sim_internal_inds())
+        .collect::<Vec<_>>();
+    let operator = operator.sim_internal_inds();
+    let sketch_options = src_options.sketch_options(svd_policy.is_some());
+    let terms = states
+        .iter()
+        .map(|state| {
+            let pairs = local_site_pairs(state, &operator, &nodes)?;
+            Ok(nodes
+                .iter()
+                .cloned()
+                .zip(pairs)
+                .collect::<FxHashMap<_, _>>())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Every term has the same outputs; the order of the first one is used.
     let outputs = nodes
         .iter()
         .map(|node| {
-            local
-                .get(node)
-                .ok_or_else(|| anyhow::anyhow!("contract_src: local tensors are missing"))?;
             Ok((
                 node.clone(),
-                local_output_indices(&tn_a_sim, &tn_b_sim, node)?,
+                local_output_indices(&states[0], &operator, node)?,
             ))
         })
         .collect::<Result<FxHashMap<_, _>>>()?;
@@ -179,63 +196,70 @@ where
         anyhow::bail!("contract_src: tree output space has zero dimension");
     }
     let mut probes = ProbeBank::new(probe_indices, 1, rng)?;
-    let mut environment_cache = EnvironmentCache::new(
-        &tn_a_sim,
-        &edges,
-        &nodes,
-        &local,
-        &outputs,
-        &mut probes,
-        sketch_options.rank_increment,
-        ops,
-    );
+    let mut cancellation = Cancellation::new(terms.len());
+    let depths = edge_depths(&edges);
+    let height = depths.values().copied().max().unwrap_or(0);
+    let cached_terms = src_options.cached_terms.unwrap_or(terms.len());
+    let mut environments = terms
+        .iter()
+        .enumerate()
+        .map(|(term, local)| {
+            EnvironmentCache::new(
+                &operator,
+                &edges,
+                &nodes,
+                local,
+                &outputs,
+                sketch_options.rank_increment,
+            )
+            .with_stride(kept_stride(term, cached_terms, height), &depths)
+        })
+        .collect::<Vec<_>>();
 
     let mut result_tensors = FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
-    let mut projected_children: FxHashMap<V, Vec<T>> = FxHashMap::default();
+    // Per term and parent: the projections of the children done so far.
+    let mut projected = vec![FxHashMap::<V, Vec<T>>::default(); terms.len()];
 
     // Rooted edges are in child-to-parent postorder. Every projected child
     // bridge therefore exists before its parent source is assembled.
-    for (child, parent) in &edges {
-        let (tensor_a, tensor_b) = local
-            .get(child)
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("contract_src: child local tensors are missing"))?;
-        let source_factors = site_factors(
-            tensor_a,
-            tensor_b,
-            projected_children.get(child).map(Vec::as_slice),
-        );
-        let (parent_bond_a, parent_bond_b) = edge_bonds(&tn_a_sim, &tn_b_sim, child, parent)?;
-        let cut_dimension = parent_bond_a
-            .dim()
-            .checked_mul(parent_bond_b.dim())
-            .ok_or_else(|| anyhow::anyhow!("contract_src: tree cut dimension overflow"))?;
+    for (position, (child, parent)) in edges.iter().enumerate() {
+        // The projections of the children are used here for the last time.
+        let children = projected
+            .iter_mut()
+            .map(|term| term.remove(child).unwrap_or_default())
+            .collect::<Vec<_>>();
+        let pairs = node_pairs(&terms, child)?;
+        let sources = pairs
+            .iter()
+            .zip(&children)
+            .map(|(pair, children)| site_factors(pair.0, pair.1, Some(children)))
+            .collect::<Vec<_>>();
+        let (parent_bond_a, parent_bond_b) = edge_bonds(&states[0], &operator, child, parent)?;
         let parent_bonds = [parent_bond_a, parent_bond_b].into_iter().collect();
-        let left_indices = uncontracted_indices(&source_factors, &parent_bonds);
+        let left_indices = uncontracted_indices(&sources[0], &parent_bonds);
 
-        let (factor, projected) = if left_indices.is_empty() {
+        let (factor, projections) = if left_indices.is_empty() {
             // A scalar-only subtree still needs a structural bridge. Its
             // scalar value stays in the projected source absorbed by parent.
             let cap = T::Index::new_link(1)?;
             let factor = ops.ones(std::slice::from_ref(&cap)).map_err(|error| {
                 anyhow::anyhow!("contract_src: scalar tree cap construction failed: {error}")
             })?;
-            let source = merge_local_pair(
-                tensor_a,
-                tensor_b,
-                projected_children
-                    .get(child)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-                "contract_src: scalar tree source",
-                ops,
-            )?;
-            let projected = ops.outer(&source, &factor).map_err(|error| {
-                anyhow::anyhow!("contract_src: scalar tree projection failed: {error}")
-            })?;
-            (factor, projected)
+            let projections = sources
+                .iter()
+                .map(|source| {
+                    let source = contract_components_using(source, None, ops).map_err(|error| {
+                        anyhow::anyhow!("contract_src: scalar tree source: {error}")
+                    })?;
+                    ops.outer(&source, &factor).map_err(|error| {
+                        anyhow::anyhow!("contract_src: scalar tree projection failed: {error}")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (factor, projections)
         } else {
             let row_dim = product_dim(&left_indices)?;
+            let cut_dimension = cut_dimension(&states, &operator, child, parent)?;
             let site_max_width =
                 maximum_site_width(max_bond_dim, row_dim, cut_dimension, &sketch_options);
             if site_max_width == 0 {
@@ -247,19 +271,21 @@ where
                 site_max_width
             };
             let label = format!("tree edge {:?}->{:?}", child, parent);
-            let (factor, _cap) = if sketch_options.rtol.is_none() {
-                let (environment, batch) =
-                    environment_cache.batch(parent, child, site_max_width)?;
-                let mut sketch_factors = source_factors.clone();
-                sketch_factors.push(&environment);
-                let sketch =
-                    contract_retaining_using(&sketch_factors, &batch, ops).map_err(|error| {
-                        anyhow::anyhow!(
-                            "contract_src: tree batched sketch for {:?}->{:?} failed: {error}",
-                            child,
-                            parent
-                        )
-                    })?;
+            let (factor, cap) = if sketch_options.rtol.is_none() {
+                probes.extend_to(site_max_width)?;
+                let (sketch, _, _) = sum_sketches(terms.len(), ops, |term| {
+                    let (environment, batch) =
+                        environments[term].batch(parent, child, site_max_width, &probes, ops)?;
+                    tree_sketch(&sources[term], &environment, &batch, ops)
+                        .map(|sketch| (sketch, batch))
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "contract_src: tree batched sketch for {:?}->{:?} failed: {error}",
+                                child,
+                                parent
+                            )
+                        })
+                })?;
                 let factorized = ops.factorize(&sketch, &left_indices)
                     .map_err(|error| {
                         anyhow::anyhow!(
@@ -276,58 +302,57 @@ where
                     &sketch_options,
                     &label,
                     |start, width| {
-                        let (environment, batch_index) =
-                            environment_cache.request(parent, child, start, width)?;
-                        let mut factors = source_factors.clone();
-                        factors.push(&environment);
-                        contract_retaining_using(&factors, &batch_index, ops)
-                            .map(|tensor| (tensor, batch_index))
-                            .map_err(|error| {
-                                anyhow::anyhow!(
-                                    "contract_src: tree sketch for {:?}->{:?} failed: {error}",
-                                    child,
-                                    parent
-                                )
-                            })
+                        probes.extend_to(environments[0].width_after_request(start, width)?)?;
+                        sum_sketches(terms.len(), ops, |term| {
+                            let (environment, batch) = environments[term]
+                                .request(parent, child, start, width, &probes, ops)?;
+                            tree_sketch(&sources[term], &environment, &batch, ops)
+                                .map(|sketch| (sketch, batch))
+                                .map_err(|error| {
+                                    anyhow::anyhow!(
+                                        "contract_src: tree sketch for {:?}->{:?} failed: {error}",
+                                        child,
+                                        parent
+                                    )
+                                })
+                        })
                     },
+                    &mut cancellation,
                     ops,
                 )?
             };
-            let factor_conj = ops.conjugate(&factor)?;
-            let mut projection_factors = Vec::with_capacity(source_factors.len() + 1);
-            projection_factors.push(&factor_conj);
-            projection_factors.extend(source_factors.iter().copied());
-            let projected =
-                contract_components_using(&projection_factors, None, ops).map_err(|error| {
+            for cache in &mut environments {
+                cache.release(position + 1);
+            }
+            let projections =
+                project_terms_using(&sources, &factor, &cap, ops).map_err(|error| {
                     anyhow::anyhow!(
-                        "contract_src: tree projection for {:?}->{:?} failed: {error}",
-                        child,
-                        parent
+                        "contract_src: tree projection for {child:?}->{parent:?} failed: {error}"
                     )
                 })?;
-            (factor, projected)
+            (factor, projections)
         };
 
         result_tensors.insert(child.clone(), factor);
-        projected_children
-            .entry(parent.clone())
-            .or_default()
-            .push(projected);
+        for (term, projection) in projected.iter_mut().zip(projections) {
+            term.entry(parent.clone()).or_default().push(projection);
+        }
     }
 
-    let (root_a, root_b) = local
-        .get(center)
-        .copied()
-        .ok_or_else(|| anyhow::anyhow!("contract_src: root local tensors are missing"))?;
-    let root_tensor = merge_projected(
-        root_a,
-        root_b,
-        projected_children.get(center).map(Vec::as_slice),
+    let root_pairs = node_pairs(&terms, center)?;
+    let root_tensor = sum_centers(terms.len(), &mut cancellation, ops, |term| {
+        let (root_a, root_b) = root_pairs[term];
+        let children = projected[term].get(center).map(Vec::as_slice);
+        contract_components_using(&site_factors(root_a, root_b, children), None, ops)
+            .map_err(|error| anyhow::anyhow!("contract_src: projected local merge: {error}"))
+    })?;
+    verify_center(
+        &root_tensor,
+        &cancellation,
+        src_options,
+        check.as_ref(),
         ops,
     )?;
-    if let Some(check) = &check {
-        check.verify(&root_tensor, ops)?;
-    }
     result_tensors.insert(center.clone(), root_tensor);
 
     let mut result = TreeTN::new();
@@ -355,7 +380,13 @@ where
     Ok(result)
 }
 
-struct EnvironmentCache<'a, T, V, R>
+/// Environments of all directed edges for one pair of networks.
+///
+/// The cache holds only data of this pair. The probes and the numerical
+/// operations are arguments of [`Self::request`] and [`Self::batch`], so several
+/// caches can read the same probes. The owner of the probes extends them first:
+/// to [`Self::width_after_request`], or to the width asked of [`Self::batch`].
+struct EnvironmentCache<'a, T, V>
 where
     T: TensorLike,
     V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
@@ -365,35 +396,45 @@ where
     nodes: &'a [V],
     local: &'a FxHashMap<V, (&'a T, &'a T)>,
     outputs: &'a FxHashMap<V, Vec<T::Index>>,
-    probes: &'a mut ProbeBank<T::Index, R>,
     batched_environments: FxHashMap<usize, BatchedEnvironment<T, V>>,
     batch_size: usize,
     segments: Vec<EnvironmentSegment<T, V>>,
     segment_total_width: usize,
+    /// How many of `edges` the sweep has passed; see [`Self::release`].
+    passed: usize,
+    /// Set if the cache stores only part of the environments.
+    partial: Option<PartialStorage<'a, V>>,
     /// Probe columns this cache materialized, read only by the incremental
     /// growth test; production builds carry no counter.
     #[cfg(test)]
     columns_computed: usize,
-    ops: &'a dyn SrcOps<T>,
 }
 
-impl<'a, T, V, R> EnvironmentCache<'a, T, V, R>
+/// Rule for a cache that does not store all environments.
+///
+/// It stores the environments towards the nodes whose depth is a multiple of
+/// `stride`, the environment of the edge in work, and the upward messages into
+/// nodes with several children, which are the side branches of an environment.
+/// The others are computed again from the nearest stored one above.
+struct PartialStorage<'a, V> {
+    stride: usize,
+    depths: &'a FxHashMap<V, usize>,
+    parents: FxHashMap<&'a V, &'a V>,
+}
+
+impl<'a, T, V> EnvironmentCache<'a, T, V>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
     V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
-    R: Rng,
 {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         tn: &'a TreeTN<T, V>,
         edges: &'a [(V, V)],
         nodes: &'a [V],
         local: &'a FxHashMap<V, (&'a T, &'a T)>,
         outputs: &'a FxHashMap<V, Vec<T::Index>>,
-        probes: &'a mut ProbeBank<T::Index, R>,
         batch_size: usize,
-        ops: &'a dyn SrcOps<T>,
     ) -> Self {
         Self {
             tn,
@@ -401,15 +442,26 @@ where
             nodes,
             local,
             outputs,
-            probes,
-            ops,
             batched_environments: FxHashMap::default(),
             batch_size: batch_size.max(1),
             segments: Vec::new(),
             segment_total_width: 0,
+            passed: 0,
+            partial: None,
             #[cfg(test)]
             columns_computed: 0,
         }
+    }
+
+    /// Store only part of the environments if `stride` is given; see
+    /// [`PartialStorage`]. `depths` are the ones of [`edge_depths`].
+    fn with_stride(mut self, stride: Option<usize>, depths: &'a FxHashMap<V, usize>) -> Self {
+        self.partial = stride.map(|stride| PartialStorage {
+            stride,
+            depths,
+            parents: self.edges.iter().map(|(c, p)| (c, p)).collect(),
+        });
+        self
     }
 
     /// Return the batched complement environment for one edge at `width`.
@@ -417,9 +469,23 @@ where
     /// The exact-width entry is the edge last served at that width; any other
     /// edge falls through to [`Self::request`], which reads the cached
     /// segments instead of recomputing anything.
-    fn batch(&mut self, parent: &V, child: &V, width: usize) -> Result<(T, T::Index)> {
+    fn batch<R>(
+        &mut self,
+        parent: &V,
+        child: &V,
+        width: usize,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<(T, T::Index)> {
         if width == 0 {
             anyhow::bail!("contract_src: tree environment batch must be non-empty");
+        }
+        if self.partial.is_some() {
+            if self.segment_total_width < width {
+                let next_start = self.segment_total_width;
+                self.grow_segment(next_start, width - next_start, probes, ops)?;
+            }
+            return self.request(parent, child, 0, width, probes, ops);
         }
         let edge = (parent.clone(), child.clone());
         if let Some((batch, served_edge, environment)) = self.batched_environments.get(&width) {
@@ -432,9 +498,9 @@ where
         // tensor (and the graph behind it) per step for no column saving.
         if self.segment_total_width < width {
             let next_start = self.segment_total_width;
-            self.grow_segment(next_start, width - next_start)?;
+            self.grow_segment(next_start, width - next_start, probes, ops)?;
         }
-        let (environment, batch) = self.request(parent, child, 0, width)?;
+        let (environment, batch) = self.request(parent, child, 0, width, probes, ops)?;
         self.batched_environments
             .insert(width, (batch.clone(), edge, environment.clone()));
         Ok((environment, batch))
@@ -443,20 +509,31 @@ where
     /// Compute one new segment covering `[start, start + width)`'s
     /// per-edge environment tensors, without ever materializing a
     /// per-column (`width == 1`) representation.
-    fn grow_segment(&mut self, start: usize, width: usize) -> Result<()> {
-        let end = start
-            .checked_add(width)
-            .ok_or_else(|| anyhow::anyhow!("contract_src: tree segment range overflows"))?;
+    fn grow_segment<R>(
+        &mut self,
+        start: usize,
+        width: usize,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<()> {
         #[cfg(test)]
         {
             self.columns_computed += width;
         }
-        self.probes.extend_to(end)?;
         let next_total_width = self
             .segment_total_width
             .checked_add(width)
             .ok_or_else(|| anyhow::anyhow!("contract_src: tree cached width overflows"))?;
         let batch = T::Index::new_link(width)?;
+        if self.partial.is_some() {
+            let mut messages = self.side_messages(start, width, &batch, probes, ops)?;
+            if self.passed > 0 {
+                self.keep_unpassed([&mut messages]);
+            }
+            self.segments.push((start, width, batch, messages));
+            self.segment_total_width = next_total_width;
+            return Ok(());
+        }
         let probe_batches = self
             .nodes
             .iter()
@@ -469,11 +546,11 @@ where
                     node.clone(),
                     probe_batch_tensors_using::<T, R>(
                         site_outputs,
-                        self.probes,
+                        probes,
                         start,
                         width,
                         &batch,
-                        self.ops,
+                        ops,
                     )?,
                 ))
             })
@@ -483,17 +560,201 @@ where
         // `batch` in the result -- every tensor in `directed` carries this
         // exact `batch` index, so it is safe to store and hand back later
         // without re-deriving it from any one tensor's own index list.
-        let directed = directed_messages_batched_from_factors(
+        let mut directed = directed_messages_batched_from_factors(
             self.tn,
             self.edges,
+            &self.edges[self.passed..],
             self.local,
             &probe_batches,
             &batch,
-            self.ops,
+            ops,
         )?;
+        if self.passed > 0 {
+            self.keep_unpassed([&mut directed]);
+        }
         self.segments.push((start, width, batch, directed));
         self.segment_total_width = next_total_width;
         Ok(())
+    }
+
+    fn is_root(&self, node: &V) -> bool {
+        self.edges.last().is_some_and(|(_, root)| root == node)
+    }
+
+    /// Upward messages of one new segment that a partial cache stores.
+    fn side_messages<R>(
+        &self,
+        start: usize,
+        width: usize,
+        batch: &T::Index,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<DirectedEnvironment<T, V>> {
+        let mut children = FxHashMap::<&V, Vec<&V>>::default();
+        for (child, parent) in self.edges {
+            children.entry(parent).or_default().push(child);
+        }
+        let mut messages = DirectedEnvironment::default();
+        for (child, parent) in self.edges {
+            // An only child is a side branch of no environment. Its message was
+            // needed for the message above it at most.
+            if children[parent].len() > 1 || !self.is_root(parent) {
+                let message =
+                    self.message(child, parent, start, width, batch, &messages, probes, ops)?;
+                messages.insert((child.clone(), parent.clone()), message);
+            }
+            if let Some([only]) = children.get(child).map(Vec::as_slice) {
+                messages.remove(&((*only).clone(), child.clone()));
+            }
+        }
+        Ok(messages)
+    }
+
+    /// One message of a partial cache for the columns `[start, start + width)`.
+    // INVARIANT: the arguments select one message of one segment.
+    #[allow(clippy::too_many_arguments)]
+    fn message<R>(
+        &self,
+        from: &V,
+        to: &V,
+        start: usize,
+        width: usize,
+        batch: &T::Index,
+        messages: &DirectedEnvironment<T, V>,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<T> {
+        let site_outputs = self
+            .outputs
+            .get(from)
+            .ok_or_else(|| anyhow::anyhow!("contract_src: output list is missing"))?;
+        let probe_batch =
+            probe_batch_tensors_using::<T, R>(site_outputs, probes, start, width, batch, ops)?;
+        directed_message(
+            self.tn,
+            from,
+            to,
+            self.local,
+            &probe_batch,
+            batch,
+            messages,
+            ops,
+        )
+    }
+
+    /// Drop what the edges from position `passed` on, the rest of the sweep, no
+    /// longer read (#1917).
+    ///
+    /// Segments that grow afterwards store no more than that either. Computing
+    /// one still needs the upward messages of passed edges for a moment.
+    fn release(&mut self, passed: usize) {
+        self.passed = passed;
+        let mut segments = std::mem::take(&mut self.segments);
+        self.keep_unpassed(segments.iter_mut().map(|segment| &mut segment.3));
+        self.segments = segments;
+        self.batched_environments.clear();
+    }
+
+    /// Keep in `segments` only what the edges that are not passed read.
+    ///
+    /// A full cache reads only their environments: its upward messages were
+    /// needed to compute these. A partial cache computes environments later and
+    /// also reads the side branches at their parents.
+    fn keep_unpassed<'s>(
+        &self,
+        segments: impl IntoIterator<Item = &'s mut DirectedEnvironment<T, V>>,
+    ) where
+        T: 's,
+        V: 's,
+    {
+        let later = &self.edges[self.passed..];
+        let environments = later
+            .iter()
+            .map(|(child, parent)| (parent, child))
+            .collect::<FxHashSet<_>>();
+        let branching = later
+            .iter()
+            .filter(|_| self.partial.is_some())
+            .map(|(_, parent)| parent)
+            .collect::<FxHashSet<_>>();
+        for messages in segments {
+            messages.retain(|(from, to), _| {
+                environments.contains(&(from, to)) || branching.contains(to)
+            });
+        }
+    }
+
+    /// Make a partial cache hold the environment `parent -> child` for all
+    /// columns below `end`.
+    fn compute_environment<R>(
+        &mut self,
+        parent: &V,
+        child: &V,
+        end: usize,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<()> {
+        let edge = (parent.clone(), child.clone());
+        for position in 0..self.segments.len() {
+            let mut segment = std::mem::take(&mut self.segments[position].3);
+            let (start, width, batch, _) = &self.segments[position];
+            if *start < end {
+                self.extend_downward(&edge, *start, *width, batch, &mut segment, probes, ops)?;
+            }
+            self.segments[position].3 = segment;
+        }
+        Ok(())
+    }
+
+    /// Compute the environment `edge` of one segment from the nearest stored
+    /// environment above it.
+    // INVARIANT: the arguments are one segment and the shared schedule.
+    #[allow(clippy::too_many_arguments)]
+    fn extend_downward<R>(
+        &self,
+        edge: &(V, V),
+        start: usize,
+        width: usize,
+        batch: &T::Index,
+        messages: &mut DirectedEnvironment<T, V>,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<()> {
+        let Some(partial) = &self.partial else {
+            return Ok(());
+        };
+        let mut missing = Vec::new();
+        let mut next = Some(edge.clone());
+        while let Some(edge) = next.take_if(|edge| !messages.contains_key(edge)) {
+            next = partial
+                .parents
+                .get(&edge.0)
+                .map(|above| ((*above).clone(), edge.0.clone()));
+            missing.push(edge);
+        }
+        let mut temporary = None;
+        for (from, to) in missing.into_iter().rev() {
+            let message = self.message(&from, &to, start, width, batch, messages, probes, ops)?;
+            if let Some(used) = temporary.take() {
+                messages.remove(&used);
+            }
+            let stored = partial
+                .depths
+                .get(&to)
+                .is_some_and(|depth| depth.is_multiple_of(partial.stride));
+            let key = (from, to);
+            if !stored && key != *edge {
+                temporary = Some(key.clone());
+            }
+            messages.insert(key, message);
+        }
+        Ok(())
+    }
+
+    /// Number of columns the cache holds after [`Self::request`] for
+    /// `[start, start + width)`, and so the width the probes need for it.
+    fn width_after_request(&self, start: usize, width: usize) -> Result<usize> {
+        width_after_request(self.segment_total_width, self.batch_size, start, width)
     }
 
     /// Return the environment tensor for `(parent, child)` covering
@@ -507,12 +768,14 @@ where
     /// grows one segment per exact width instead, so the grid can be ragged
     /// when both entry points share a cache. The common case returns one
     /// segment directly; see [`batch_range_from_segments`] for the others.
-    fn request(
+    fn request<R>(
         &mut self,
         parent: &V,
         child: &V,
         start: usize,
         width: usize,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
     ) -> Result<(T, T::Index)> {
         if width == 0 {
             anyhow::bail!("contract_src: tree environment request must be non-empty");
@@ -522,18 +785,18 @@ where
             .ok_or_else(|| anyhow::anyhow!("contract_src: requested tree probe range overflows"))?;
         while self.segment_total_width < requested_end {
             let next_start = self.segment_total_width;
-            let next_width = if next_start == 0 {
-                self.batch_size.min(requested_end)
-            } else {
-                self.batch_size
-            };
-            self.grow_segment(next_start, next_width)?;
+            let next_width = next_segment_width(next_start, self.batch_size, requested_end);
+            self.grow_segment(next_start, next_width, probes, ops)?;
         }
 
+        if self.partial.is_some() {
+            self.compute_environment(parent, child, requested_end, probes, ops)?;
+        }
         let edge = (parent.clone(), child.clone());
         let segments = self
             .segments
             .iter()
+            .take_while(|segment| segment.0 < requested_end)
             .map(|(_, _, batch, environments)| {
                 let environment = environments.get(&edge).ok_or_else(|| {
                     anyhow::anyhow!(
@@ -543,7 +806,7 @@ where
                 Ok((environment, batch))
             })
             .collect::<Result<Vec<_>>>()?;
-        batch_range_from_segments(segments, start, width, self.ops).map_err(|error| {
+        batch_range_from_segments(segments, start, width, ops).map_err(|error| {
             anyhow::anyhow!(
                 "contract_src: {parent:?}->{child:?} segment request [{start}, {requested_end}) failed: {error}"
             )
@@ -551,41 +814,67 @@ where
     }
 }
 
-fn merge_projected<T>(
-    tensor_a: &T,
-    tensor_b: &T,
-    projected: Option<&[T]>,
-    ops: &dyn SrcOps<T>,
-) -> Result<T>
+/// The local pair `(X_p, A)` of every term at `node`.
+fn node_pairs<'a, T, V>(
+    terms: &[FxHashMap<V, (&'a T, &'a T)>],
+    node: &V,
+) -> Result<Vec<(&'a T, &'a T)>>
 where
-    T: TensorLike,
+    V: Hash + Eq,
 {
-    merge_local_pair(
-        tensor_a,
-        tensor_b,
-        projected.unwrap_or(&[]),
-        "contract_src: projected local merge",
-        ops,
-    )
+    terms
+        .iter()
+        .map(|local| {
+            local
+                .get(node)
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("contract_src: local tensors are missing"))
+        })
+        .collect()
 }
 
-/// Contract a node's two local operands together with any already-projected
-/// child bridges.
-///
-/// A bridge or projection can touch only one operand. Independent components
-/// are joined explicitly by outer product after their local contractions.
-fn merge_local_pair<T>(
-    tensor_a: &T,
-    tensor_b: &T,
-    rest: &[T],
-    context: &str,
+/// Sketch of one term at one edge: its local factors times its environment.
+fn tree_sketch<T: TensorLike>(
+    source: &[&T],
+    environment: &T,
+    batch: &T::Index,
     ops: &dyn SrcOps<T>,
-) -> Result<T>
+) -> Result<T> {
+    let mut factors = source.to_vec();
+    factors.push(environment);
+    contract_retaining_using(&factors, batch, ops)
+}
+
+/// Largest rank of the summed product at one edge: the ranks of the terms add.
+fn cut_dimension<T, V>(
+    states: &[TreeTN<T, V>],
+    operator: &TreeTN<T, V>,
+    child: &V,
+    parent: &V,
+) -> Result<usize>
 where
     T: TensorLike,
+    V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
 {
-    contract_components_using(&site_factors(tensor_a, tensor_b, Some(rest)), None, ops)
-        .map_err(|error| anyhow::anyhow!("{context}: {error}"))
+    states.iter().try_fold(0usize, |sum, state| {
+        let (bond_a, bond_b) = edge_bonds(state, operator, child, parent)?;
+        bond_a
+            .dim()
+            .checked_mul(bond_b.dim())
+            .and_then(|dimension| sum.checked_add(dimension))
+            .ok_or_else(|| anyhow::anyhow!("contract_src: tree cut dimension overflow"))
+    })
+}
+
+/// Distance from the root to the child of every rooted edge, by child.
+/// `edges` are `(child, parent)` pairs with children before their parents.
+fn edge_depths<V: Clone + Hash + Eq>(edges: &[(V, V)]) -> FxHashMap<V, usize> {
+    let mut depths = FxHashMap::default();
+    for (child, parent) in edges.iter().rev() {
+        let depth = depths.get(parent).copied().unwrap_or(0) + 1;
+        depths.insert(child.clone(), depth);
+    }
+    depths
 }
 
 fn site_factors<'a, T>(tensor_a: &'a T, tensor_b: &'a T, projected: Option<&'a [T]>) -> Vec<&'a T>
@@ -691,100 +980,85 @@ where
         .map_err(|error| anyhow::anyhow!("contract_src: site-free batch broadcast failed: {error}"))
 }
 
+/// The upward messages of all `edges` and the downward ones of `later`, a tail
+/// of `edges`. The edges above an edge of `later` are in `later` too.
 fn directed_messages_batched_from_factors<T, V>(
     tn: &TreeTN<T, V>,
     edges: &[(V, V)],
+    later: &[(V, V)],
     local: &FxHashMap<V, (&T, &T)>,
     probe_batches: &FxHashMap<V, Vec<T>>,
     batch: &T::Index,
     ops: &dyn SrcOps<T>,
-) -> Result<FxHashMap<(V, V), T>>
+) -> Result<DirectedEnvironment<T, V>>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
     V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
 {
     let mut messages = FxHashMap::with_capacity_and_hasher(edges.len() * 2, Default::default());
-
-    for (child, parent) in edges {
-        let (tensor_a, tensor_b) = local
-            .get(child)
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("contract_src: child local tensors are missing"))?;
+    let upward = edges.iter().map(|(child, parent)| (child, parent));
+    let downward = later.iter().rev().map(|(child, parent)| (parent, child));
+    for (from, to) in upward.chain(downward) {
         let probes = probe_batches
-            .get(child)
-            .ok_or_else(|| anyhow::anyhow!("contract_src: child probe batch is missing"))?;
-        let mut factors = Vec::with_capacity(2 + probes.len() + 4);
-        let local_pair;
-        if probes.is_empty() && tn.site_index_network().neighbors(child).count() == 1 {
-            // A leaf without output legs: no probe or incoming message carries
-            // the retained batch axis, so combine its two (small) local
-            // operands and broadcast the batch into the message. An internal
-            // node gets the batch axis from its incoming messages.
-            local_pair = leaf_batched_local_pair(tensor_a, tensor_b, batch, ops)?;
-            factors.push(&local_pair);
-        } else {
-            factors.push(tensor_a);
-            factors.push(tensor_b);
-            factors.extend(probes.iter());
-        }
-        for neighbor in tn.site_index_network().neighbors(child) {
-            if &neighbor == parent {
-                continue;
-            }
-            let message = messages
-                .get(&(neighbor.clone(), child.clone()))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "contract_src: upward batched message is missing for {:?}->{:?}",
-                        neighbor,
-                        child
-                    )
-                })?;
-            factors.push(message);
-        }
-        let message = contract_retaining_using(&factors, batch, ops)?;
-        messages.insert((child.clone(), parent.clone()), message);
+            .get(from)
+            .ok_or_else(|| anyhow::anyhow!("contract_src: probe batch is missing"))?;
+        let message = directed_message(tn, from, to, local, probes, batch, &messages, ops)?;
+        messages.insert((from.clone(), to.clone()), message);
     }
-
-    for (child, parent) in edges.iter().rev() {
-        let (tensor_a, tensor_b) = local
-            .get(parent)
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("contract_src: parent local tensors are missing"))?;
-        let probes = probe_batches
-            .get(parent)
-            .ok_or_else(|| anyhow::anyhow!("contract_src: parent probe batch is missing"))?;
-        let mut factors = Vec::with_capacity(2 + probes.len() + 4);
-        let local_pair;
-        if probes.is_empty() && tn.site_index_network().neighbors(parent).count() == 1 {
-            local_pair = leaf_batched_local_pair(tensor_a, tensor_b, batch, ops)?;
-            factors.push(&local_pair);
-        } else {
-            factors.push(tensor_a);
-            factors.push(tensor_b);
-            factors.extend(probes.iter());
-        }
-        for neighbor in tn.site_index_network().neighbors(parent) {
-            if &neighbor == child {
-                continue;
-            }
-            let message = messages
-                .get(&(neighbor.clone(), parent.clone()))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "contract_src: side batched message is missing for {:?} around {:?}",
-                        neighbor,
-                        parent
-                    )
-                })?;
-            factors.push(message);
-        }
-        let message = contract_retaining_using(&factors, batch, ops)?;
-        messages.insert((parent.clone(), child.clone()), message);
-    }
-
     Ok(messages)
+}
+
+/// The message `from -> to`: the probed pair at `from` with the messages from
+/// all its other neighbors, which must be in `messages`.
+// INVARIANT: the arguments are one node's local data and the shared schedule.
+#[allow(clippy::too_many_arguments)]
+fn directed_message<T, V>(
+    tn: &TreeTN<T, V>,
+    from: &V,
+    to: &V,
+    local: &FxHashMap<V, (&T, &T)>,
+    probes: &[T],
+    batch: &T::Index,
+    messages: &DirectedEnvironment<T, V>,
+    ops: &dyn SrcOps<T>,
+) -> Result<T>
+where
+    T: TensorLike,
+    V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
+{
+    let (tensor_a, tensor_b) = local
+        .get(from)
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("contract_src: local tensors are missing"))?;
+    let mut factors = Vec::with_capacity(2 + probes.len() + 4);
+    let local_pair;
+    if probes.is_empty() && tn.site_index_network().neighbors(from).count() == 1 {
+        // A leaf without output legs: no probe or incoming message carries
+        // the retained batch axis, so combine its two (small) local
+        // operands and broadcast the batch into the message. An internal
+        // node gets the batch axis from its incoming messages.
+        local_pair = leaf_batched_local_pair(tensor_a, tensor_b, batch, ops)?;
+        factors.push(&local_pair);
+    } else {
+        factors.push(tensor_a);
+        factors.push(tensor_b);
+        factors.extend(probes.iter());
+    }
+    for neighbor in tn.site_index_network().neighbors(from) {
+        if &neighbor == to {
+            continue;
+        }
+        let message = messages
+            .get(&(neighbor.clone(), from.clone()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "contract_src: batched message is missing for {neighbor:?}->{from:?}"
+                )
+            })?;
+        factors.push(message);
+    }
+    contract_retaining_using(&factors, batch, ops)
 }
 
 #[cfg(test)]

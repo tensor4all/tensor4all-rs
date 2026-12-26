@@ -470,9 +470,9 @@ fn block_ops_match_independent_per_vector_oracle_across_shapes_and_dtypes() {
                     assert!(diff < 1.0e-13);
                 }
             } else {
-                // When basis spans the full space, cancellation near breakdown
-                // causes the solver hook to decline so callers run MGS2.
-                assert!(hook_result.is_none(), "len={len} m={m} should decline CGS2");
+                // The basis spans the space: only rounding noise may remain.
+                let (orth, _) = hook_result.unwrap();
+                assert!(orth.norm().unwrap() < 1.0e-12 * w.norm().unwrap());
             }
             for (col, v_col) in basis_c64.iter().enumerate() {
                 if v_col.norm().unwrap() > 0.5 {
@@ -1172,17 +1172,17 @@ fn regression_dense_near_breakdown_falls_back_to_mgs2_for_expm_lanczos_and_primi
 
     // Round-2 Finding 1b: admitted dense `IdxTensor` near-breakdown primitive
     // `v0=(1,0,0)`, `v1=(2^-52,1,0)`, `w=(2^104,0,1e-20)`. The dense CGS2 hook
-    // must decline (`Ok(None)`) so `orthogonalize_hermitian_two_pass` executes
-    // MGS2 and returns exact `(0, 0, 1e-20)`.
+    // must switch to MGS2 and return exact `(0, 0, 1e-20)`.
     let i3 = DynIndex::new_dyn(3);
     let eps = 2.0_f64.powi(-52);
     let d_v0 = IdxTensor::from_dense(vec![i3.clone()], vec![1.0_f64, 0.0, 0.0]).unwrap();
     let d_v1 = IdxTensor::from_dense(vec![i3.clone()], vec![eps, 1.0, 0.0]).unwrap();
     let d_w = IdxTensor::from_dense(vec![i3], vec![2.0_f64.powi(104), 0.0, 1.0e-20]).unwrap();
-    assert!(d_w
+    let (hook, _) = d_w
         .try_orthogonalize_cgs2_complex(&[&d_v0, &d_v1])
         .unwrap()
-        .is_none());
+        .unwrap();
+    assert_eq!(hook.to_vec::<f64>().unwrap(), vec![0.0, 0.0, 1.0e-20]);
     let (orth_dense, h_dense) =
         orthogonalize_hermitian_two_pass(d_w, &[d_v0, d_v1], "test").unwrap();
     assert_eq!(orth_dense.to_vec::<f64>().unwrap(), vec![0.0, 0.0, 1.0e-20]);

@@ -1,19 +1,20 @@
 //! Deterministic breadth-first construction of independently compressed boxes.
 
 use std::error::Error;
+use std::sync::OnceLock;
 use tensor4all_core::{ColMajorArray, ColMajorArrayRef, DynIndex, IdxTensor};
 use tensor4all_tensorbackend::{explicit::Session, CpuEngine, CpuExecutionContext, Exec, Matrix};
 use tensor4all_treetn::{CachedEvaluatorOptions, EvaluationHint, TreeTN, TreeTNCachedEvaluator};
 
 use crate::error::{invalid_argument, InterpolativeQttError, Result};
 #[cfg(test)]
-use crate::interpolation::build_refined_cores;
-use crate::interpolation::{
-    build_refined_cores_vector, dense_test_points, interval_points, unfuse_external_index,
-    SampleBatch,
-};
+use crate::interpolation::{build_refined_cores, SampleBatch};
+use crate::interpolation::{dense_test_points, interval_points, unfuse_external_index};
 use crate::interval::NInterval;
-use crate::{get_chebyshev_grid, InterpolativeScalar, LagrangePolynomials};
+use crate::{get_chebyshev_grid, InterpolativeQtt, InterpolativeScalar, LagrangePolynomials};
+
+mod tail;
+use tail::ConstantTail;
 
 /// One accepted dyadic box and its local QTT, unlike a full-domain multiscale QTT.
 ///
@@ -124,8 +125,11 @@ impl Default for PatchedInterpolativeOptions {
 /// It must return one value per point in the same order. Errors retain their
 /// original source type. See [`PatchedInterpolativeOptions`] for limits.
 ///
-/// Each box reuses the multiscale Chebyshev construction with its remaining
-/// bits and compresses the result. Boxes whose per-value error estimate
+/// Each box uses the multiscale Chebyshev construction with its remaining
+/// bits and compresses the result. Only its first core depends on the box, so
+/// the later cores are built and orthogonalized once and shared by all boxes.
+/// The returned trains have their orthogonality center on the last site; read
+/// it from [`TreeTN::canonical_region`]. Boxes whose per-value error estimate
 /// (interpolation residual plus compression change) or compressed rank exceeds
 /// the limit split along every axis. The last site is sampled exactly. The
 /// returned vector is sorted lexicographically by per-axis prefix and
@@ -469,10 +473,12 @@ struct Plan<'a, T: InterpolativeScalar> {
     /// Per-axis validation coordinates in `[0, 1]`, increasing.
     test_points_1d: Vec<f64>,
     num_test_points: usize,
-    /// Per-axis basis indices of each flattened Chebyshev node, axis zero fastest.
-    nodes: Vec<Vec<usize>>,
+    /// Chebyshev nodes of one interval, `(degree + 1)^D`.
+    num_nodes: usize,
     /// One axis of the tensor-product stencil, shape `[2 * order, order]`.
     weights: Matrix<T>,
+    /// Built by the first box that is compressed, then shared by all boxes.
+    tail: OnceLock<ConstantTail>,
     options: &'a PatchedInterpolativeOptions,
 }
 
@@ -483,10 +489,12 @@ struct BoxSpec {
     depth: usize,
 }
 
+#[derive(Debug)]
 struct PatchOutcome {
-    patch: InterpolativePatch,
-    domain: NInterval,
-    depth: usize,
+    spec: BoxSpec,
+    /// `None` if the interpolation error alone forces a split. Only a box below
+    /// the depth limit may report it.
+    patch: Option<InterpolativePatch>,
 }
 
 impl<T: InterpolativeScalar> Plan<'_, T> {
@@ -546,7 +554,6 @@ impl<T: InterpolativeScalar> Plan<'_, T> {
         )?;
         let basis = get_chebyshev_grid(degree)?;
         let test_points_1d = dense_test_points(order)?;
-        let nodes = product_indices(order, ndims, basis_dim);
         let mut weights = Vec::with_capacity(stencil_len);
         for alpha in 0..order {
             for &point in &test_points_1d {
@@ -563,10 +570,45 @@ impl<T: InterpolativeScalar> Plan<'_, T> {
             basis,
             test_points_1d,
             num_test_points: test_dim,
-            nodes,
+            num_nodes: basis_dim,
             weights: Matrix::from_col_major_vec(tests, order, weights),
+            tail: OnceLock::new(),
             options,
         })
+    }
+
+    /// The constant tail for up to `num_bits - 1` sites.
+    ///
+    /// Lanes that need it at the same time may each build it, and all but one
+    /// result is dropped. Holding a lock across the engine work instead could
+    /// block a thread on its own lock if the lane executor steals work.
+    fn constant_tail(&self, session: &mut Session<'_>) -> Result<&ConstantTail> {
+        if let Some(tail) = self.tail.get() {
+            return Ok(tail);
+        }
+        let ndims = self.domain.ndims();
+        let tail = ConstantTail::build::<T>(&self.basis, ndims, self.num_bits - 1, session)?;
+        Ok(self.tail.get_or_init(|| tail))
+    }
+
+    /// Uncompressed train of a box from the node values of its children, in
+    /// child order. The orthogonality center is node 0.
+    fn refined_train(
+        &self,
+        children: &[(NInterval, Vec<T>)],
+        remaining: usize,
+        session: &mut Session<'_>,
+    ) -> Result<InterpolativeQtt> {
+        let components = self.num_components;
+        let first_dim = components * self.site_dim;
+        let mut first = Vec::with_capacity(checked_product(first_dim, self.num_nodes)?);
+        for channel in 0..self.num_nodes {
+            for (_, values) in children {
+                first.extend_from_slice(&values[channel * components..][..components]);
+            }
+        }
+        self.constant_tail(session)?
+            .train(first, first_dim, remaining, session)
     }
 
     /// Apply the Kronecker stencil without forming its dense product.
@@ -623,25 +665,22 @@ impl WaveState {
             .len()
             .checked_add(results.len())
             .ok_or_else(|| invalid_argument("patch count overflows"))?;
-        for PatchOutcome {
-            patch,
-            domain,
-            depth,
-        } in results
-        {
-            let rank = patch.tree.link_dims().into_iter().max().unwrap_or(1);
-            if patch.error_estimate <= plan.options.tolerance
-                && plan.options.max_bond_dim.is_none_or(|cap| rank <= cap)
-            {
-                self.accepted.push(patch);
-                continue;
-            }
-            if depth >= plan.max_depth {
-                return Err(InterpolativeQttError::NotConverged {
-                    prefix: patch.prefix,
-                    error_estimate: patch.error_estimate,
-                    rank,
-                });
+        for PatchOutcome { spec, patch } in results {
+            if let Some(patch) = patch {
+                let rank = patch.tree.link_dims().into_iter().max().unwrap_or(1);
+                if patch.error_estimate <= plan.options.tolerance
+                    && plan.options.max_bond_dim.is_none_or(|cap| rank <= cap)
+                {
+                    self.accepted.push(patch);
+                    continue;
+                }
+                if spec.depth >= plan.max_depth {
+                    return Err(InterpolativeQttError::NotConverged {
+                        prefix: patch.prefix,
+                        error_estimate: patch.error_estimate,
+                        rank,
+                    });
+                }
             }
             leaves = leaves
                 .checked_add(plan.site_dim - 1)
@@ -651,16 +690,16 @@ impl WaveState {
                     limit: plan.options.max_patches,
                 });
             }
-            let children = domain.split()?;
+            let children = spec.domain.split()?;
             for (mask, domain) in children.into_iter().enumerate() {
-                let mut prefix = patch.prefix.clone();
+                let mut prefix = spec.prefix.clone();
                 for (axis, bits) in prefix.iter_mut().enumerate() {
                     bits.push((mask >> axis) & 1);
                 }
                 next.push(BoxSpec {
                     domain,
                     prefix,
-                    depth: depth + 1,
+                    depth: spec.depth + 1,
                 });
             }
         }
@@ -687,9 +726,11 @@ where
     E: Into<Box<dyn Error + Send + Sync>>,
 {
     let remaining = plan.num_bits - patch.depth;
-    // Chebyshev node values of each immediate child, in sampling order.
+    // Chebyshev node values of each immediate child, in split order.
     let mut children: Vec<(NInterval, Vec<T>)> = Vec::new();
-    let (cores, interpolation_error) = if remaining == 1 {
+    let mut last_site = None;
+    let mut interpolation_error = 0.0_f64;
+    if remaining == 1 {
         let pieces = patch.domain.split()?;
         let points: Vec<_> = pieces
             .iter()
@@ -699,53 +740,43 @@ where
         let points =
             ColMajorArrayRef::new(&points, &shape).map_err(|e| invalid_argument(e.to_string()))?;
         let values = sample_components(evaluate, engine, points, plan.num_components)?;
-        (
-            vec![ColMajorArray::new(
-                values,
-                vec![1, plan.num_components * plan.site_dim, 1],
-            )?],
-            0.0,
-        )
+        last_site = Some(ColMajorArray::new(
+            values,
+            vec![1, plan.num_components * plan.site_dim, 1],
+        )?);
     } else {
-        let mut error = 0.0_f64;
-        let cores = build_refined_cores_vector(
-            &mut |batch: SampleBatch<'_>| {
-                let values =
-                    sample_components(evaluate, engine, batch.points(), plan.num_components)?;
-                // Only a Chebyshev node set carries the polynomial the stencil
-                // validates; exact grid samples have nothing to check.
-                let SampleBatch::Nodes { interval, .. } = batch else {
-                    return Ok(values);
-                };
-                children.push((interval.clone(), values.clone()));
-                let tests = interval_points(interval, &plan.test_points_1d)?;
-                let shape = [interval.ndims(), plan.num_test_points];
-                let tests = ColMajorArrayRef::new(&tests, &shape)
-                    .map_err(|e| invalid_argument(e.to_string()))?;
-                let reference = sample_components(evaluate, engine, tests, plan.num_components)?;
-                let predictions = plan.apply_stencil(&values, &mut Session::new(engine))?;
-                for (&prediction, &target) in predictions.iter().zip(&reference) {
-                    let residual = (prediction - target).abs_val();
-                    if !residual.is_finite() {
-                        return Err(InterpolativeQttError::NonFinite);
-                    }
-                    error = error.max(residual);
+        for interval in patch.domain.split()? {
+            let nodes = (plan.basis.grid(), plan.num_nodes);
+            let tests = (plan.test_points_1d.as_slice(), plan.num_test_points);
+            let values = sample_grid(plan, evaluate, engine, &interval, nodes)?;
+            let reference = sample_grid(plan, evaluate, engine, &interval, tests)?;
+            let predictions = plan.apply_stencil(&values, &mut Session::new(engine))?;
+            for (&prediction, &target) in predictions.iter().zip(&reference) {
+                let residual = (prediction - target).abs_val();
+                if !residual.is_finite() {
+                    return Err(InterpolativeQttError::NonFinite);
                 }
-                Ok(values)
-            },
-            plan.num_components,
-            &patch.domain,
-            remaining,
-            &plan.basis,
-            |_, _| true,
-        )?;
-        (cores, error)
-    };
+                interpolation_error = interpolation_error.max(residual);
+            }
+            children.push((interval, values));
+        }
+    }
+    // Compression only adds to the error, so this box must split. At the depth
+    // limit it goes on, to report its compressed rank and full error.
+    if interpolation_error > plan.options.tolerance && patch.depth < plan.max_depth {
+        return Ok(PatchOutcome {
+            spec: patch,
+            patch: None,
+        });
+    }
     // The discarded Frobenius weight covers the whole patch tensor and grows
     // with its grid size, so it is not comparable with the per-value tolerance.
     // Measure the change per value on the train actually returned instead.
-    let (tree, mut site_indices) = TreeTN::from_chain_cores(cores)?;
     let mut session = Session::new(engine);
+    let (tree, mut site_indices) = match last_site {
+        Some(core) => TreeTN::from_chain_cores(vec![core])?,
+        None => plan.refined_train(&children, remaining, &mut session)?,
+    };
     let mut tree =
         tree.compress_chain_on_session(plan.options.compression_tolerance, None, &mut session)?;
     let error_estimate = if remaining == 1 {
@@ -769,16 +800,36 @@ where
         unfuse_external_index::<T>(&mut tree, &mut site_indices, ext, plan.site_dim)?;
     }
     Ok(PatchOutcome {
-        patch: InterpolativePatch {
-            prefix: patch.prefix,
+        patch: Some(InterpolativePatch {
+            prefix: patch.prefix.clone(),
             tree,
             site_indices,
             external_index: plan.external_index.clone(),
             error_estimate,
-        },
-        domain: patch.domain,
-        depth: patch.depth,
+        }),
+        spec: patch,
     })
+}
+
+/// Sample the tensor-product grid of `count` points that the per-axis
+/// coordinates `grid` (in `[0, 1]`) span on `interval`.
+fn sample_grid<T, F, E>(
+    plan: &Plan<'_, T>,
+    evaluate: &F,
+    engine: &mut CpuEngine,
+    interval: &NInterval,
+    (grid, count): (&[f64], usize),
+) -> Result<Vec<T>>
+where
+    T: InterpolativeScalar,
+    F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E>,
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    let points = interval_points(interval, grid)?;
+    let shape = [interval.ndims(), count];
+    let points =
+        ColMajorArrayRef::new(&points, &shape).map_err(|e| invalid_argument(e.to_string()))?;
+    sample_components(evaluate, engine, points, plan.num_components)
 }
 
 /// Per-axis grid indices of an `L`-site patch at which compression is checked.
@@ -814,8 +865,8 @@ fn compression_check_indices(test_points_1d: &[f64], sites: usize) -> Vec<u64> {
 ///
 /// Every box of the patch driver is safe, so the uncompressed multiscale train
 /// equals, at each grid point, the Chebyshev interpolant of the immediate child
-/// that owns the point. That interpolant costs `(degree + 1)^D` products per
-/// point, against `L r^2` for evaluating the uncompressed rank-`r` train.
+/// that owns the point. The points of one child form a tensor-product grid, so
+/// its interpolant is applied one axis at a time.
 fn compression_change<T: InterpolativeScalar>(
     plan: &Plan<'_, T>,
     domain: &NInterval,
@@ -845,61 +896,59 @@ fn compression_change<T: InterpolativeScalar>(
                 })
         })
         .collect();
-    let half = 1u64 << (sites - 1);
     let axis = compression_check_indices(&plan.test_points_1d, sites);
-    let count = checked_power(axis.len(), ndims)?;
     let num_components = plan.num_components;
-    let eval_count = checked_product(num_components, count)?;
+    let eval_count = checked_product(num_components, checked_power(axis.len(), ndims)?)?;
     checked_product(
         eval_count,
         checked_product(sites, std::mem::size_of::<usize>())?,
     )?;
     checked_product(eval_count, std::mem::size_of::<T>())?;
-    // Every axis uses the same normalized child coordinates. Compute this
-    // table once and share it across axes and all tensor-product points.
-    let mut lagrange = Vec::with_capacity(checked_product(axis.len(), plan.basis.len())?);
-    for &k in &axis {
-        let local = (k % half) as f64 / half as f64;
-        for alpha in 0..plan.basis.len() {
-            lagrange.push(plan.basis.evaluate(alpha, local)?);
+    // Both halves of the axis hold the same local positions, so one stencil
+    // serves every child and every axis.
+    let halves = axis.split_at(axis.len() / 2);
+    let points = halves.0.len();
+    let size = (1u64 << (sites - 1)) as f64;
+    let mut weights = Vec::with_capacity(checked_product(points, plan.basis.len())?);
+    for alpha in 0..plan.basis.len() {
+        for &k in halves.0 {
+            weights.push(T::from_f64(plan.basis.evaluate(alpha, k as f64 / size)?));
         }
     }
+    let weights = Matrix::from_col_major_vec(points, plan.basis.len(), weights);
+    let child_points = product_indices(points, ndims, checked_power(points, ndims)?);
     let mut interpolants = Vec::with_capacity(eval_count);
     let mut indices = Vec::with_capacity(checked_product(sites, eval_count)?);
-    let mut point_interp = vec![T::zero(); num_components];
     let mut quantics = vec![0usize; sites];
-    for multi in product_indices(axis.len(), ndims, count) {
-        let child = multi.iter().enumerate().fold(0, |mask, (d, &i)| {
-            mask | (usize::from(axis[i] >= half) << d)
-        });
-        point_interp.fill(T::zero());
-        for (node, values_at_node) in plan
-            .nodes
-            .iter()
-            .zip(node_values[child].chunks_exact(num_components))
-        {
-            let weight: f64 = node
-                .iter()
-                .enumerate()
-                .map(|(d, &alpha)| lagrange[multi[d] * plan.basis.len() + alpha])
-                .product();
-            let w = T::from_f64(weight);
-            for (interp, &value) in point_interp.iter_mut().zip(values_at_node) {
-                *interp = *interp + value * w;
+    for (child, values) in node_values.into_iter().enumerate() {
+        interpolants.extend(apply_stencil_vector(
+            std::slice::from_ref(&weights),
+            plan.basis.len(),
+            ndims,
+            num_components,
+            values,
+            session,
+        )?);
+        for multi in &child_points {
+            for (level, site) in quantics.iter_mut().enumerate() {
+                let shift = sites - 1 - level;
+                *site = multi
+                    .iter()
+                    .enumerate()
+                    .map(|(d, &i)| {
+                        let half = if (child >> d) & 1 == 0 {
+                            halves.0
+                        } else {
+                            halves.1
+                        };
+                        (((half[i] >> shift) & 1) as usize) << d
+                    })
+                    .sum::<usize>();
             }
-        }
-        interpolants.extend_from_slice(&point_interp);
-        for (level, site) in quantics.iter_mut().enumerate() {
-            let shift = sites - 1 - level;
-            *site = multi
-                .iter()
-                .enumerate()
-                .map(|(d, &i)| (((axis[i] >> shift) & 1) as usize) << d)
-                .sum::<usize>();
-        }
-        for comp in 0..num_components {
-            indices.push(comp + num_components * quantics[0]);
-            indices.extend_from_slice(&quantics[1..]);
+            for comp in 0..num_components {
+                indices.push(comp + num_components * quantics[0]);
+                indices.extend_from_slice(&quantics[1..]);
+            }
         }
     }
     let shape = [sites, eval_count];

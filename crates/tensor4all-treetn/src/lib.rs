@@ -64,7 +64,7 @@ pub use dmrg::{dmrg, dmrg_with_treetn_operator, DmrgError, DmrgOptions, DmrgResu
 pub use error::{
     CertifiedApplyError, LinearOperatorIndexApplyError, LinearOperatorIndexBindingError,
     LinearOperatorTaggedApplyError, NumberedTagSelectionError, SelectedIndexContractionError,
-    SrcErrorAboveLimit, TreeTNOperationError,
+    SrcErrorAboveLimit, SrcSumBelowRounding, TreeTNOperationError,
 };
 pub use gse::{
     global_subspace_expand, global_subspace_expand_with_references, gse_tdvp, GseError, GseOptions,
@@ -83,7 +83,8 @@ pub use node_name_network::{CanonicalizeEdges, NodeNameNetwork};
 pub use operator::{
     apply_linear_operator, apply_linear_operator_certified,
     apply_linear_operator_certified_to_indices,
-    apply_linear_operator_certified_to_indices_on_session, apply_linear_operator_to_indices,
+    apply_linear_operator_certified_to_indices_on_session,
+    apply_linear_operator_sum_to_indices_on_session, apply_linear_operator_to_indices,
     apply_linear_operator_to_indices_on_session,
     apply_linear_operator_to_indices_with_overlap_on_session,
     apply_linear_operator_to_numbered_tags, are_exclusive_operators, bind_linear_operator_indices,

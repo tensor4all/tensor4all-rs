@@ -131,10 +131,12 @@ where
 {
     let adjoint = operator.clone().transpose().map_mpo(|mut mpo| {
         for node in mpo.node_indices() {
-            let tensor = mpo
-                .tensor_mut(node)
-                .context("random probe: adjoint operator node has no tensor")?;
-            *tensor = tensor.conj();
+            let conjugated = mpo
+                .tensor(node)
+                .context("random probe: adjoint operator node has no tensor")?
+                .conj();
+            // Conjugation keeps an isometry one.
+            mpo.replace_tensor_preserving_gauge(node, conjugated)?;
         }
         Ok::<_, anyhow::Error>(mpo)
     })?;
@@ -151,9 +153,11 @@ where
     let adjoint = operator.clone().transpose().map_mpo(|mut mpo| {
         for node in mpo.node_indices() {
             let tensor = mpo
-                .tensor_mut(node)
+                .tensor(node)
                 .context("random probe: adjoint operator node has no tensor")?;
-            *tensor = tensor4all_core::conj_on_session(session, tensor)?;
+            let conjugated = tensor4all_core::conj_on_session(session, tensor)?;
+            // Conjugation keeps an isometry one.
+            mpo.replace_tensor_preserving_gauge(node, conjugated)?;
         }
         Ok::<_, anyhow::Error>(mpo)
     })?;

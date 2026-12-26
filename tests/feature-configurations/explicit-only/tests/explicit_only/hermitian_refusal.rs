@@ -8,7 +8,7 @@ use tensor4all_core::{
 use tensor4all_tensorbackend::{ExecutionContextEntryError, HermitianEigenError};
 
 // A scalar vector keeps vector arithmetic independent of any execution
-// context, so the first eigensolve reaches the explicit-only refusal path.
+// context, so only an eigensolve by the backend can reach the refusal path.
 #[derive(Clone, Debug)]
 struct ScalarVector(f64);
 
@@ -80,20 +80,26 @@ fn assert_no_context(error: KrylovError, expected_solver: &str) {
 }
 
 #[test]
-fn both_hermitian_solvers_preserve_missing_context_as_an_operation_error() {
+fn hermitian_lanczos_preserves_missing_context_as_an_operation_error() {
     let initial = ScalarVector(1.0);
     let apply = |x: &ScalarVector| Ok(x.clone());
     let lanczos =
         hermitian_lanczos_lowest_eigenpair(apply, &initial, &HermitianLanczosOptions::default())
             .unwrap_err();
     assert_no_context(lanczos, "hermitian_lanczos_lowest_eigenpair");
+}
 
-    let expm = hermitian_krylov_expm_multiply(
-        apply,
+#[test]
+fn hermitian_krylov_expm_needs_no_context_for_its_projected_eigenproblem() {
+    // The tridiagonal eigensolver is plain host arithmetic. The backend, and
+    // with it a context, is needed only if that solver does not converge.
+    let result = hermitian_krylov_expm_multiply(
+        |x: &ScalarVector| Ok(x.clone()),
         1.0_f64.into(),
-        &initial,
+        &ScalarVector(1.0),
         &HermitianKrylovExpmOptions::default(),
     )
-    .unwrap_err();
-    assert_no_context(expm, "hermitian_krylov_expm_multiply");
+    .unwrap();
+    assert!(result.converged);
+    assert!((result.output.0 - std::f64::consts::E).abs() < 1.0e-14);
 }

@@ -11,7 +11,9 @@ use std::sync::Arc;
 use tensor4all_aci::{
     elementwise_batched, elementwise_batched_with_rng_in, AciError, AciOptions, ElementwiseBatch,
 };
-use tensor4all_core::{legacy, DynIndex, ExecutionContext, IdxTensor, IdxTensorError};
+use tensor4all_core::{
+    legacy, outer_product, AnyScalar, DynIndex, ExecutionContext, IdxTensor, IdxTensorError,
+};
 use tensor4all_itensorlike::{TensorTrain, TensorTrainError};
 use tensor4all_simplett::{
     tensor3_from_data, AbstractTensorTrain, SimpleTensorTrain, TTCache,
@@ -183,6 +185,44 @@ fn context_free_construction_and_contraction_refuse() {
     drop(context);
     drop(cpu);
     let error = tensor4all_core::contract(&[&a, &b]).expect_err("the owning context is gone");
+    assert!(refused_for_no_context(&error), "got {error:?}");
+}
+
+/// #1906: dense outer products and scalings of context-owned values do not enter
+/// the engine. This thread holds it, so an entry would be refused. An untracked
+/// scalar has no tensor in this build and must not send `scale` to the engine.
+#[test]
+fn context_owned_outer_product_and_scale_do_not_enter_the_engine() {
+    let (cpu, context) = cpu_context(1);
+    let (i, j) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let a = IdxTensor::from_dense_in(&context, vec![i.clone()], vec![1.0_f64, -2.0]).unwrap();
+    let b = IdxTensor::from_dense_in(&context, vec![j.clone()], vec![3.0_f64, 0.5]).unwrap();
+    let (product, real, complex) = cpu
+        .with_session(|_engine| {
+            (
+                outer_product(&a, &b).unwrap(),
+                a.scale(AnyScalar::new_real(2.0)).unwrap(),
+                a.scale(AnyScalar::new_complex(0.0, 2.0)).unwrap(),
+            )
+        })
+        .unwrap();
+    for result in [&product, &real, &complex] {
+        result.validate_context(&context).unwrap();
+    }
+    assert_eq!(product.to_vec::<f64>().unwrap(), vec![3.0, -6.0, 0.5, -1.0]);
+    assert_eq!(real.to_vec::<f64>().unwrap(), vec![2.0, -4.0]);
+    assert!(complex.is_complex());
+    let imaginary = complex.scale(AnyScalar::new_complex(0.0, -1.0)).unwrap();
+    assert_eq!(imaginary.sum().unwrap().real(), -2.0);
+
+    // Host-only operands still have no runtime for the result.
+    let host = |index: DynIndex| IdxTensor::from_dense_compact(vec![index], vec![1.0_f64, 2.0]);
+    let (x, y) = (host(i).unwrap(), host(j).unwrap());
+    let error = outer_product(&x, &y).expect_err("no runtime to adopt host data into");
+    assert!(refused_for_no_context(&error), "got {error:?}");
+    let error = x
+        .scale(AnyScalar::new_complex(0.0, 1.0))
+        .expect_err("no runtime to adopt host data into");
     assert!(refused_for_no_context(&error), "got {error:?}");
 }
 

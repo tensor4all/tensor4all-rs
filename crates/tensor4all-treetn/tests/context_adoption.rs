@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tensor4all_core::{DynIndex, ExecutionContext, IdxTensor, IndexLike};
 use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
-use tensor4all_treetn::{TreeTN, TruncationOptions};
+use tensor4all_treetn::{CanonicalForm, CanonicalizationOptions, TreeTN, TruncationOptions};
 
 const SITES: usize = 4;
 
@@ -133,4 +133,52 @@ fn truncate_in_rejects_a_tree_bound_to_a_different_context() {
         format!("{error:#}").contains("different execution context"),
         "unexpected error: {error:#}"
     );
+}
+
+#[test]
+fn adopt_into_in_keeps_the_canonical_form() {
+    let context = cpu_context(2);
+    let mut tree = chain(true, None)
+        .canonicalize([1], CanonicalizationOptions::default())
+        .expect("canonicalization");
+    let before = tree.clone();
+    assert_eq!(tree.canonical_form(), Some(CanonicalForm::Unitary));
+
+    tree.adopt_into_in(&context).expect("adoption");
+
+    assert_eq!(tree.canonical_region(), before.canonical_region());
+    assert_eq!(tree.canonical_form(), before.canonical_form());
+    // The claim holds: the centre alone carries the norm.
+    let center = tree.tensor_by_name(&1).expect("centre").norm().unwrap();
+    let dense = before.to_dense().unwrap().norm().unwrap();
+    assert!((center / dense - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn failed_adoption_leaves_the_tree_unchanged() {
+    let first = cpu_context(2);
+    let second = cpu_context(2);
+    let mut tree = chain(true, None);
+    // Bind the last node alone to another context.
+    let last = SITES - 1;
+    let bound = tree
+        .tensor_by_name(&last)
+        .expect("last tensor")
+        .adopt_into(&first)
+        .expect("adoption of one tensor");
+    tree.replace_tensor_by_name(&last, bound)
+        .expect("replacement");
+
+    let error = tree
+        .adopt_into_in(&second)
+        .expect_err("the last tensor belongs to another context");
+
+    let reason = std::iter::successors(Some(&error as &dyn std::error::Error), |e| e.source())
+        .map(|e| e.to_string())
+        .collect::<Vec<_>>()
+        .join(": ");
+    assert!(reason.contains("different execution context"), "{reason}");
+    // Had the failed call moved any tensor to `second`, it could not go to `first`.
+    tree.adopt_into_in(&first)
+        .expect("no tensor was bound to the second context");
 }
