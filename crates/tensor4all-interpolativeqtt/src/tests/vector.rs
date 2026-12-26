@@ -850,3 +850,89 @@ fn vector_qtt_rejects_zero_components_and_bad_batch_length() {
         Err(InterpolativeQttError::BatchLength { .. })
     ));
 }
+
+#[test]
+fn single_scale_rejects_non_finite_samples() {
+    // With and without compression: the check must not depend on the SVD.
+    let compressed = InterpolativeQttOptions::default();
+    let uncompressed = InterpolativeQttOptions {
+        tolerance: 0.0,
+        ..InterpolativeQttOptions::default()
+    };
+    // Chebyshev-Lobatto nodes include the interval ends, so x = 0 is sampled.
+    for options in [&compressed, &uncompressed] {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let f = |x: f64| if x == 0.0 { bad } else { x };
+            let g = |x: &[f64]| f(x[0]) + x[1];
+            let (lo, hi) = ([0.0; 2], [1.0; 2]);
+            let results = [
+                interpolate_single_scale(f, 0.0, 1.0, 3, 2, options),
+                interpolate_single_scale_nd(g, &lo, &hi, 3, 2, options),
+                interpolate_single_scale_sparse(f, 0.0, 1.0, 3, 2, 1, options),
+                interpolate_single_scale_sparse_nd(g, &lo, &hi, 3, 2, 1, options),
+            ];
+            for (constructor, result) in results.into_iter().enumerate() {
+                assert!(
+                    matches!(result, Err(InterpolativeQttError::NonFinite)),
+                    "constructor {constructor}, value {bad}: {result:?}"
+                );
+            }
+        }
+        // Only the imaginary part of the second component is bad, at one point.
+        let result = on_test_engine(|exec| {
+            crate::interpolate_single_scale_vector(
+                exec,
+                |xs| {
+                    xs.iter()
+                        .flat_map(|&x| {
+                            let im = if x == 1.0 { f64::NAN } else { 0.0 };
+                            [Complex64::new(x, 0.0), Complex64::new(x, im)]
+                        })
+                        .collect()
+                },
+                2,
+                0.0,
+                1.0,
+                3,
+                2,
+                options,
+            )
+        });
+        assert!(matches!(result, Err(InterpolativeQttError::NonFinite)));
+    }
+}
+
+#[test]
+fn finite_samples_with_an_overflowing_modulus_are_accepted() {
+    let options = InterpolativeQttOptions {
+        tolerance: 0.0,
+        ..InterpolativeQttOptions::default()
+    };
+    let large = Complex64::new(1.7e308, 1.7e308);
+    assert!(large.norm().is_infinite());
+    interpolate_single_scale(|_| large, 0.0, 1.0, 3, 2, &options).unwrap();
+}
+
+#[test]
+fn adaptive_rejects_nan_when_no_interval_needs_refinement() {
+    // NaN never exceeds the tolerance, so the search for intervals to refine does
+    // not react to it and the single-scale construction samples it again.
+    for tolerance in [0.0, 1.0e-12] {
+        let options = InterpolativeQttOptions {
+            tolerance,
+            ..InterpolativeQttOptions::default()
+        };
+        let f = |x: f64| if x == 0.0 { f64::NAN } else { x };
+        let g = |x: &[f64]| f(x[0]) + x[1];
+        let results = [
+            interpolate_adaptive(f, 0.0, 1.0, 4, 2, 1.0e-6, &[], &options),
+            interpolate_adaptive_nd(g, &[0.0; 2], &[1.0; 2], 4, 2, 1.0e-6, &[], &options),
+        ];
+        for result in results {
+            assert!(
+                matches!(result, Err(InterpolativeQttError::NonFinite)),
+                "{result:?}"
+            );
+        }
+    }
+}
