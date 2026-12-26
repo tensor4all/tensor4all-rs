@@ -7,7 +7,7 @@
 //!
 //! This module works with concrete types (`DynIndex`, `IdxTensor`) only.
 
-use super::eager_session::{with_eager_session, EngineRoute};
+use super::eager_session::{is_cpu_engine, with_eager_session, with_engine, EngineRoute};
 use crate::defaults::idx_tensor::{unfold_index_sets, unfold_split_inner, unfold_split_inner_in};
 use crate::defaults::DynIndex;
 use crate::index_like::IndexLike;
@@ -24,6 +24,12 @@ use tenferro_linalg::EagerLinalgOps;
 #[cfg(test)]
 use tensor4all_tensorbackend::native_tensor_primal_to_dense_col_major;
 use thiserror::Error;
+
+mod householder_truncated_svd;
+use householder_truncated_svd::{
+    checked_retained_rank, gather_columns, gather_rows, householder_truncated_svd,
+    householder_truncated_svd_applies, HostTruncatedSvd,
+};
 
 /// Error type for SVD operations in tensor4all-linalg.
 #[derive(Debug, Error)]
@@ -355,6 +361,44 @@ fn svd_truncated_inner_scoped(
     .map_err(SvdError::ComputationError)?;
     let k = m.min(n);
 
+    if let Some(HostTruncatedSvd {
+        u,
+        s,
+        vh,
+        singular_values,
+    }) = eager_householder_truncated_svd(
+        &matrix_inner,
+        m,
+        n,
+        options,
+        EngineRoute::context_or_legacy(context),
+    )? {
+        let (u_inner, s_inner, vt_inner) = with_eager_session(
+            matrix_inner.runtime(),
+            EngineRoute::context_or_legacy(context),
+            |session| {
+                Ok::<_, tenferro_ad::Error>((
+                    session.constant_from(u)?,
+                    session.constant_from(s)?,
+                    session.constant_from(vh)?,
+                ))
+            },
+        )
+        .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("{e}")))?;
+        let bond_index = DynIndex::new_bond(singular_values.len())
+            .map_err(|e| anyhow::anyhow!("Failed to create Link index: {:?}", e))
+            .map_err(SvdError::ComputationError)?;
+        return Ok((
+            u_inner,
+            s_inner,
+            vt_inner,
+            singular_values,
+            bond_index,
+            left_indices,
+            right_indices,
+        ));
+    }
+
     let tenferro_linalg::Svd {
         u: mut u_inner,
         s: mut s_inner,
@@ -426,6 +470,51 @@ fn svd_truncated_inner_scoped(
         left_indices,
         right_indices,
     ))
+}
+
+/// The truncated SVD of the unfolded `m x n` eager operand by [`householder_truncated_svd`], or
+/// `None` when that route does not serve it.
+///
+/// The route serves an operand that [`householder_truncated_svd_applies`] accepts, that tracks no
+/// gradient (the route reads concrete host values and has no differentiation rule), that is readable
+/// as a contiguous host slice, and whose engine is a CPU engine. Every other operand keeps the thin
+/// SVD of [`svd_truncated_inner_scoped`].
+///
+/// # Errors
+///
+/// Returns the errors of [`householder_truncated_svd`], and [`SvdError::ComputationError`] when the
+/// engine cannot be entered.
+fn eager_householder_truncated_svd(
+    matrix: &EagerTensor,
+    m: usize,
+    n: usize,
+    options: &SvdOptions,
+    route: EngineRoute<'_>,
+) -> Result<Option<HostTruncatedSvd>, SvdError> {
+    if matrix.tracks_grad() || !householder_truncated_svd_applies(m, n, matrix.dtype()) {
+        return Ok(None);
+    }
+    let read = matrix.tensor_read();
+    let host_readable = match matrix.dtype() {
+        DType::F64 => read.as_slice::<f64>().is_ok(),
+        DType::C64 => read.as_slice::<Complex64>().is_ok(),
+        _ => false,
+    };
+    if !host_readable {
+        return Ok(None);
+    }
+    with_engine(matrix.runtime(), route, |engine| {
+        if !is_cpu_engine(&engine.target()) {
+            return Ok::<_, std::convert::Infallible>(Ok(None));
+        }
+        Ok(
+            householder_truncated_svd(read, engine, |singular_values, k| {
+                retained_svd_rank(singular_values, k, options)
+            })
+            .map(Some),
+        )
+    })
+    .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("{e}")))?
 }
 
 /// Compute SVD decomposition of a tensor with arbitrary rank, returning (U, S, V).
@@ -771,6 +860,30 @@ where
     let k = m.min(n);
     let matrix = tenferro::Tensor::from_vec_col_major(vec![m, n], data)
         .map_err(|error| SvdError::ComputationError(anyhow::Error::new(error)))?;
+    let host_error = |error: tenferro_tensor::Error| SvdError::ComputationError(error.into());
+    if householder_truncated_svd_applies(m, n, matrix.dtype()) {
+        // The explicit session runs on a CPU engine and the operand is host data, so the
+        // Householder route's CPU-only reflector application is available.
+        let HostTruncatedSvd {
+            u,
+            vh,
+            singular_values,
+            ..
+        } = householder_truncated_svd(
+            tenferro_tensor::TensorRead::from_tensor(&matrix),
+            session.engine(),
+            rank_of,
+        )?;
+        let u_data = u.as_slice::<T>().map_err(host_error)?.to_vec();
+        let vt_data = vh.as_slice::<T>().map_err(host_error)?.to_vec();
+        return publish_session_svd_factors(
+            left_indices,
+            right_indices,
+            u_data,
+            singular_values,
+            vt_data,
+        );
+    }
     let (u_value, s_value, vt_value) = session
         .svd(&matrix)
         .map_err(|error| SvdError::ComputationError(anyhow::anyhow!("{error}")))?;
@@ -778,7 +891,7 @@ where
     // narrow operand must not be read as `f64`.
     let s_full: Vec<f64> = s_value
         .as_slice::<<T as TensorScalar>::Real>()
-        .map_err(|error| SvdError::ComputationError(anyhow::Error::new(error)))?
+        .map_err(host_error)?
         .iter()
         .map(|&value| value.into())
         .collect();
@@ -787,55 +900,53 @@ where
         Some(order) => order.iter().map(|&i| s_full[i]).collect(),
         None => s_full,
     };
+    let rank = checked_retained_rank(rank_of(&s_full, k)?, k)?;
     // Source column of `U` (and row of `V^H`) for each kept bond position.
-    let source = |position: usize| order.as_ref().map_or(position, |order| order[position]);
-    let rank = rank_of(&s_full, k)?;
-    if rank > k || (rank == 0 && k > 0) {
-        return Err(SvdError::ComputationError(anyhow::anyhow!(
-            "retained SVD rank {rank} is outside 1..={k}"
-        )));
-    }
-    let u_payload = u_value
-        .as_slice::<T>()
-        .map_err(|error| SvdError::ComputationError(anyhow::Error::new(error)))?;
-    let vt_payload = vt_value
-        .as_slice::<T>()
-        .map_err(|error| SvdError::ComputationError(anyhow::Error::new(error)))?;
+    let kept: Vec<usize> = match &order {
+        Some(order) => order[..rank].to_vec(),
+        None => (0..rank).collect(),
+    };
+    // `U` is column-major `[m, k]` and `V^H` column-major `[k, n]`: kept columns of `U` and rows of
+    // `V^H` are the bond axes of the factors.
+    let u_data = gather_columns(u_value.as_slice::<T>().map_err(host_error)?, m, &kept)?;
+    let vt_data = gather_rows(vt_value.as_slice::<T>().map_err(host_error)?, k, &kept)?;
+    publish_session_svd_factors(
+        left_indices,
+        right_indices,
+        u_data,
+        s_full[..rank].to_vec(),
+        vt_data,
+    )
+}
 
-    // `U` is column-major `[m, k]`: kept columns are the bond axis of the left factor.
-    let mut u_data = Vec::with_capacity(m * rank);
-    for column in 0..rank {
-        let start = source(column).checked_mul(m).ok_or_else(|| {
-            SvdError::ComputationError(anyhow::anyhow!("SVD U column offset overflows usize"))
-        })?;
-        let end = start.checked_add(m).ok_or_else(|| {
-            SvdError::ComputationError(anyhow::anyhow!("SVD U column end overflows usize"))
-        })?;
-        u_data.extend_from_slice(u_payload.get(start..end).ok_or_else(|| {
-            SvdError::ComputationError(anyhow::anyhow!("SVD U column {column} is out of bounds"))
-        })?);
-    }
+/// Publish the kept session SVD factors as plain host-storage [`IdxTensor`]s.
+///
+/// `u_data` is column-major `[m, rank]` over `left_indices`, `vt_data` column-major `[rank, n]`
+/// over `right_indices`, and `singular_values` the `rank` kept values, nonincreasing.
+///
+/// # Errors
+///
+/// Returns [`SvdError::ComputationError`] when a singular value does not fit `T`, or when the bond
+/// index or a factor cannot be built.
+fn publish_session_svd_factors<T>(
+    left_indices: Vec<DynIndex>,
+    right_indices: Vec<DynIndex>,
+    u_data: Vec<T>,
+    singular_values: Vec<f64>,
+    vt_data: Vec<T>,
+) -> Result<SvdFactorizeResult, SvdError>
+where
+    T: TensorElement + tensor4all_tensorbackend::StorageScalar + num_traits::NumCast,
+{
+    let rank = singular_values.len();
     // `S` is real; it takes the factor dtype so the shared assembly keeps its fast contraction path.
     let mut s_data = Vec::with_capacity(rank);
-    for &value in s_full.iter().take(rank) {
+    for &value in &singular_values {
         s_data.push(<T as num_traits::NumCast>::from(value).ok_or_else(|| {
             SvdError::ComputationError(anyhow::anyhow!(
                 "singular value {value} does not fit the factor scalar type"
             ))
         })?);
-    }
-    // `V^H` is column-major `[k, n]`: kept rows are the bond axis of the right factor.
-    let mut vt_data = Vec::with_capacity(rank * n);
-    for column in 0..n {
-        let base = column.checked_mul(k).ok_or_else(|| {
-            SvdError::ComputationError(anyhow::anyhow!("SVD V^H column offset overflows usize"))
-        })?;
-        for row in 0..rank {
-            let value = vt_payload.get(base + source(row)).ok_or_else(|| {
-                SvdError::ComputationError(anyhow::anyhow!("SVD V^H row {row} is out of bounds"))
-            })?;
-            vt_data.push(*value);
-        }
     }
 
     let bond_index = DynIndex::new_bond(rank).map_err(|error| {
@@ -869,7 +980,7 @@ where
         s,
         vh,
         bond_index,
-        singular_values: s_full[..rank].to_vec(),
+        singular_values,
         rank,
     })
 }

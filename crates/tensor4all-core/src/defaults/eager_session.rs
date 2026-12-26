@@ -112,7 +112,8 @@ fn validate_operands(
     Ok(())
 }
 
-fn is_cpu_engine(target: &EngineTarget) -> bool {
+/// Whether the engine described by `target` is a CPU engine.
+pub(crate) fn is_cpu_engine(target: &EngineTarget) -> bool {
     target.context_identity() == ExecutionContextIdentity::of::<CpuEngine>()
 }
 

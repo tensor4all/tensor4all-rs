@@ -1,0 +1,264 @@
+//! Truncated SVD of a tall or wide host matrix that orthogonalizes only the kept vectors.
+//!
+//! For an `m x n` matrix with `n` columns much fewer than `m` rows, a thin SVD factors `A = Q R`
+//! with Householder reflectors, takes the SVD `R = U_R S V^H` of the small `n x n` triangle, and
+//! multiplies `Q` into every column of `U_R` to form `U = Q U_R`. A truncation that keeps `r < n`
+//! singular directions then throws away `n - r` of those products. [`householder_truncated_svd`]
+//! picks the rank from `S` first and applies the stored reflectors to the `r` kept columns of `U_R`
+//! only, so it never materializes `Q` and does no work for a discarded direction. At `r = n` it
+//! does the same work as the thin SVD. A wide matrix is factored through its adjoint `A^H`.
+//!
+//! The factors are exact: `S` are the singular values of `A`, and the kept columns of `U` and rows
+//! of `V^H` are the same singular vectors a thin SVD returns, up to the phase of each vector.
+
+use num_complex::{Complex64, ComplexFloat};
+use tenferro::{DType, TensorScalar};
+use tenferro_linalg::{LinalgOps, QrOptions, Svd};
+use tenferro_tensor::{Engine, Tensor, TensorRead};
+
+use super::{descending_order, SvdError};
+
+/// Aspect ratio `long / short` above which the Householder route serves an operand.
+///
+/// faer's thin SVD runs a QR first on its own above `11/6`; at or below this ratio it reduces the
+/// matrix directly and no orthogonal factor is applied afterwards, so there is nothing to save.
+const ASPECT_RATIO_NUMERATOR: u128 = 11;
+const ASPECT_RATIO_DENOMINATOR: u128 = 6;
+
+/// The kept part of a truncated SVD as host factors.
+pub(super) struct HostTruncatedSvd {
+    /// `U[:, :rank]`, column-major `[m, rank]`.
+    pub(super) u: Tensor,
+    /// The kept singular values, nonincreasing, in the operand's real dtype, shape `[rank]`.
+    pub(super) s: Tensor,
+    /// `V^H[:rank, :]`, column-major `[rank, n]`.
+    pub(super) vh: Tensor,
+    /// The kept singular values as `f64`, the same values as `s`.
+    pub(super) singular_values: Vec<f64>,
+}
+
+/// Whether [`householder_truncated_svd`] serves an `m x n` operand of `dtype`.
+///
+/// It serves real `f64` and `Complex64` operands whose longer side exceeds `11/6` times the
+/// shorter one. Every other operand keeps the thin SVD.
+pub(super) fn householder_truncated_svd_applies(m: usize, n: usize, dtype: DType) -> bool {
+    let (short, long) = (m.min(n) as u128, m.max(n) as u128);
+    matches!(dtype, DType::F64 | DType::C64)
+        && short > 0
+        && ASPECT_RATIO_DENOMINATOR * long > ASPECT_RATIO_NUMERATOR * short
+}
+
+/// [`householder_truncated_svd`] at the scalar type `T` of `matrix`.
+fn householder_truncated_svd_typed<T>(
+    matrix: TensorRead<'_>,
+    engine: &mut dyn Engine,
+    rank_of: impl FnOnce(&[f64], usize) -> Result<usize, SvdError>,
+) -> Result<HostTruncatedSvd, SvdError>
+where
+    T: TensorScalar + ComplexFloat,
+    <T as TensorScalar>::Real: TensorScalar + Into<f64>,
+{
+    let (m, n) = match matrix.shape() {
+        &[m, n] => (m, n),
+        shape => {
+            return Err(SvdError::ComputationError(anyhow::anyhow!(
+                "Householder truncated SVD needs a matrix, got shape {shape:?}"
+            )))
+        }
+    };
+    let k = m.min(n);
+    // A wide `A` is factored through `A^H = Q R`, so `A = R^H Q^H` and the roles of `U` and `V^H`
+    // swap below.
+    let tall = m >= n;
+    let adjoint;
+    let operand = if tall {
+        matrix
+    } else {
+        let values = matrix.as_slice::<T>().map_err(computation_error)?;
+        adjoint = Tensor::from_vec_col_major(vec![n, m], adjoint_col_major(values, m, n))
+            .map_err(computation_error)?;
+        TensorRead::from_tensor(&adjoint)
+    };
+
+    let options = QrOptions::default();
+    let qr = operand.householder_qr(engine).map_err(computation_error)?;
+    let r_factor = qr.r(options, engine).map_err(computation_error)?;
+    let Svd {
+        u: u_r,
+        s: s_r,
+        vh: vh_r,
+    } = r_factor.svd(engine).map_err(computation_error)?;
+
+    let s_backend = s_r
+        .as_slice::<<T as TensorScalar>::Real>()
+        .map_err(computation_error)?;
+    let order = descending_order(
+        &s_backend
+            .iter()
+            .map(|&value| value.into())
+            .collect::<Vec<f64>>(),
+    );
+    // Backend position of each bond position, in nonincreasing order of the singular values.
+    let sorted: Vec<usize> = match order {
+        Some(order) => order,
+        None => (0..k).collect(),
+    };
+    let s_sorted: Vec<f64> = sorted.iter().map(|&i| s_backend[i].into()).collect();
+    let rank = checked_retained_rank(rank_of(&s_sorted, k)?, k)?;
+    let kept = &sorted[..rank];
+
+    let u_r_kept = Tensor::from_vec_col_major(
+        vec![k, rank],
+        gather_columns(u_r.as_slice::<T>().map_err(computation_error)?, k, kept)?,
+    )
+    .map_err(computation_error)?;
+    let q_u_r_kept = qr
+        .apply_q_left(&u_r_kept, options, engine)
+        .map_err(computation_error)?;
+    let vh_r_kept = gather_rows(vh_r.as_slice::<T>().map_err(computation_error)?, k, kept)?;
+
+    let (u, vh) = if tall {
+        // `A = (Q U_R) S V_R^H`.
+        let vh = Tensor::from_vec_col_major(vec![rank, n], vh_r_kept).map_err(computation_error)?;
+        (q_u_r_kept, vh)
+    } else {
+        // `A = R^H Q^H = V_R S (Q U_R)^H`: `U = V_R` and `V^H = (Q U_R)^H`.
+        let u = Tensor::from_vec_col_major(vec![m, rank], adjoint_col_major(&vh_r_kept, rank, m))
+            .map_err(computation_error)?;
+        let q_u_r = q_u_r_kept.as_slice::<T>().map_err(computation_error)?;
+        let vh = Tensor::from_vec_col_major(vec![rank, n], adjoint_col_major(q_u_r, n, rank))
+            .map_err(computation_error)?;
+        (u, vh)
+    };
+    let s = Tensor::from_vec_col_major(
+        vec![rank],
+        kept.iter().map(|&i| s_backend[i]).collect::<Vec<_>>(),
+    )
+    .map_err(computation_error)?;
+
+    Ok(HostTruncatedSvd {
+        u,
+        s,
+        vh,
+        singular_values: s_sorted[..rank].to_vec(),
+    })
+}
+
+/// `rank` when it lies in `1..=k`, the range a truncated SVD of width `k > 0` can keep.
+///
+/// # Errors
+///
+/// Returns [`SvdError::ComputationError`] for a rank outside that range.
+pub(super) fn checked_retained_rank(rank: usize, k: usize) -> Result<usize, SvdError> {
+    if rank > k || (rank == 0 && k > 0) {
+        return Err(SvdError::ComputationError(anyhow::anyhow!(
+            "retained SVD rank {rank} is outside 1..={k}"
+        )));
+    }
+    Ok(rank)
+}
+
+/// The columns `columns` of the column-major `[rows, _]` matrix `values`, in that order.
+///
+/// # Errors
+///
+/// Returns [`SvdError::ComputationError`] when a column lies outside `values`.
+pub(super) fn gather_columns<T: Copy>(
+    values: &[T],
+    rows: usize,
+    columns: &[usize],
+) -> Result<Vec<T>, SvdError> {
+    let mut gathered = Vec::with_capacity(rows.saturating_mul(columns.len()));
+    for &column in columns {
+        let start = column.checked_mul(rows).ok_or_else(|| {
+            SvdError::ComputationError(anyhow::anyhow!("SVD column offset overflows usize"))
+        })?;
+        let column_values = start
+            .checked_add(rows)
+            .and_then(|end| values.get(start..end))
+            .ok_or_else(|| {
+                SvdError::ComputationError(anyhow::anyhow!("SVD column {column} is out of bounds"))
+            })?;
+        gathered.extend_from_slice(column_values);
+    }
+    Ok(gathered)
+}
+
+/// The rows `row_indices` of the column-major `[rows, _]` matrix `values`, in that order, as a
+/// column-major `[row_indices.len(), _]` matrix.
+///
+/// # Errors
+///
+/// Returns [`SvdError::ComputationError`] when a row lies outside the matrix or `values` is not a
+/// whole number of columns.
+pub(super) fn gather_rows<T: Copy>(
+    values: &[T],
+    rows: usize,
+    row_indices: &[usize],
+) -> Result<Vec<T>, SvdError> {
+    if row_indices.iter().any(|&row| row >= rows)
+        || (rows > 0 && !values.len().is_multiple_of(rows))
+    {
+        return Err(SvdError::ComputationError(anyhow::anyhow!(
+            "SVD rows {row_indices:?} do not fit a matrix of {rows} rows and {} values",
+            values.len()
+        )));
+    }
+    let columns = values.len().checked_div(rows).unwrap_or(0);
+    let mut gathered = Vec::with_capacity(row_indices.len().saturating_mul(columns));
+    for column in values.chunks_exact(rows.max(1)).take(columns) {
+        gathered.extend(row_indices.iter().map(|&row| column[row]));
+    }
+    Ok(gathered)
+}
+
+/// The conjugate transpose `[columns, rows]` of the column-major `[rows, columns]` matrix.
+fn adjoint_col_major<T: ComplexFloat>(values: &[T], rows: usize, columns: usize) -> Vec<T> {
+    let mut adjoint = Vec::with_capacity(values.len());
+    for row in 0..rows {
+        adjoint.extend((0..columns).map(|column| values[row + rows * column].conj()));
+    }
+    adjoint
+}
+
+fn computation_error(error: impl std::error::Error + Send + Sync + 'static) -> SvdError {
+    SvdError::ComputationError(anyhow::Error::new(error))
+}
+
+/// Truncated SVD of the `m x n` host matrix `matrix`, with the rank chosen by `rank_of`.
+///
+/// `rank_of` receives the nonincreasing singular values and the full width `k = min(m, n)`, and
+/// returns the number of leading singular directions to keep, in `1..=k`. The operand must be one
+/// that [`householder_truncated_svd_applies`] accepts, resident on the host, and `engine` a CPU
+/// engine: the reflectors are applied by the CPU provider only.
+///
+/// # Errors
+///
+/// Returns the error of `rank_of`, and [`SvdError::ComputationError`] for a dtype other than `F64`
+/// and `C64`, for a rank outside `1..=k`, and when the QR, the SVD of `R`, the application of `Q`
+/// or a host read of a factor fails.
+pub(super) fn householder_truncated_svd(
+    matrix: TensorRead<'_>,
+    engine: &mut dyn Engine,
+    rank_of: impl FnOnce(&[f64], usize) -> Result<usize, SvdError>,
+) -> Result<HostTruncatedSvd, SvdError> {
+    #[cfg(test)]
+    HOUSEHOLDER_ROUTE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    match matrix.dtype() {
+        DType::F64 => householder_truncated_svd_typed::<f64>(matrix, engine, rank_of),
+        DType::C64 => householder_truncated_svd_typed::<Complex64>(matrix, engine, rank_of),
+        other => Err(SvdError::ComputationError(anyhow::anyhow!(
+            "Householder truncated SVD serves F64 and C64 operands, not {other:?}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`householder_truncated_svd`] on this thread, so a test can tell which route ran:
+    /// both routes return the same factors up to rounding.
+    pub(super) static HOUSEHOLDER_ROUTE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests;
