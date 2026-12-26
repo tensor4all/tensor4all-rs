@@ -980,8 +980,15 @@ where
 }
 
 /// Reject NaN and infinite function values.
+///
+/// The real and imaginary parts are tested separately: the modulus of a finite
+/// complex number can overflow.
 pub(crate) fn require_finite<T: InterpolativeScalar>(values: &[T]) -> Result<()> {
-    if values.iter().all(|value| value.abs_val().is_finite()) {
+    let is_finite = |value: &T| {
+        let (re, im) = value.widened_parts();
+        re.is_finite() && im.is_finite()
+    };
+    if values.iter().all(is_finite) {
         Ok(())
     } else {
         Err(InterpolativeQttError::NonFinite)

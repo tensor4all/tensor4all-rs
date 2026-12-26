@@ -901,3 +901,38 @@ fn single_scale_rejects_non_finite_samples() {
         assert!(matches!(result, Err(InterpolativeQttError::NonFinite)));
     }
 }
+
+#[test]
+fn finite_samples_with_an_overflowing_modulus_are_accepted() {
+    let options = InterpolativeQttOptions {
+        tolerance: 0.0,
+        ..InterpolativeQttOptions::default()
+    };
+    let large = Complex64::new(1.7e308, 1.7e308);
+    assert!(large.norm().is_infinite());
+    interpolate_single_scale(|_| large, 0.0, 1.0, 3, 2, &options).unwrap();
+}
+
+#[test]
+fn adaptive_rejects_nan_when_no_interval_needs_refinement() {
+    // NaN never exceeds the tolerance, so the search for intervals to refine does
+    // not react to it and the single-scale construction samples it again.
+    for tolerance in [0.0, 1.0e-12] {
+        let options = InterpolativeQttOptions {
+            tolerance,
+            ..InterpolativeQttOptions::default()
+        };
+        let f = |x: f64| if x == 0.0 { f64::NAN } else { x };
+        let g = |x: &[f64]| f(x[0]) + x[1];
+        let results = [
+            interpolate_adaptive(f, 0.0, 1.0, 4, 2, 1.0e-6, &[], &options),
+            interpolate_adaptive_nd(g, &[0.0; 2], &[1.0; 2], 4, 2, 1.0e-6, &[], &options),
+        ];
+        for result in results {
+            assert!(
+                matches!(result, Err(InterpolativeQttError::NonFinite)),
+                "{result:?}"
+            );
+        }
+    }
+}
