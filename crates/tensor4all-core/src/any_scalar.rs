@@ -10,7 +10,7 @@ use num_complex::{Complex32, Complex64};
 use num_traits::{One, Zero};
 use tenferro::DType;
 use tensor4all_tensorbackend::{
-    BackendScalar, ScalarTensorElement, ScalarValue, Storage, SumFromStorage,
+    invariant_violated, BackendScalar, ScalarTensorElement, ScalarValue, Storage, SumFromStorage,
 };
 
 use crate::defaults::eager_session::{with_eager_session, with_eager_session_typed, EngineRoute};
@@ -147,11 +147,12 @@ impl AnyScalar {
             ScalarValue::C32(value) => initialize_tensor(value),
             ScalarValue::C64(value) => initialize_tensor(value),
             // Unreachable: see the invariant on `AnyScalar::value`.
-            other => Err(AnyScalarTensorError::Initialization {
-                source: Arc::new(std::io::Error::other(format!(
-                    "unsupported AnyScalar value {other:?}"
-                ))),
-            }),
+            other @ (ScalarValue::I32(_) | ScalarValue::I64(_) | ScalarValue::Bool(_)) => {
+                invariant_violated(
+                    "AnyScalar holds a floating-point value",
+                    format!("{other:?}"),
+                )
+            }
         })
     }
 
