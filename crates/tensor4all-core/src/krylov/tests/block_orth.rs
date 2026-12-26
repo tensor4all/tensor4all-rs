@@ -2004,7 +2004,8 @@ fn block_orthogonalization_is_as_orthogonal_as_mgs2_near_breakdown() {
     let one = || AnyScalar::new_real(1.0);
     let mut basis: Vec<IdxTensor> = Vec::new();
     for _ in 0..12 {
-        let (v, _) = orthogonalize_gmres(&mut DefaultKrylovOps, random(), &basis, None).unwrap();
+        let (v, _) =
+            orthogonalize_gmres(&mut DefaultKrylovOps, random(), &basis, &mut true, None).unwrap();
         let norm = v.norm().unwrap();
         basis.push(v.scale(AnyScalar::new_real(1.0 / norm)).unwrap());
     }
@@ -2034,7 +2035,8 @@ fn block_orthogonalization_is_as_orthogonal_as_mgs2_near_breakdown() {
         }
         let refs: Vec<&IdxTensor> = basis.iter().collect();
         assert!(w.try_orthogonalize_cgs2_complex(&refs).unwrap().is_some());
-        let (block, h) = orthogonalize_gmres(&mut DefaultKrylovOps, w, &basis, None).unwrap();
+        let (block, h) =
+            orthogonalize_gmres(&mut DefaultKrylovOps, w, &basis, &mut true, None).unwrap();
         assert_eq!(h.len(), basis.len());
         let (block_loss, mgs2_loss) = (loss(&block), loss(&mgs2));
         assert!(
@@ -2111,4 +2113,65 @@ fn session_gmres_uses_the_block_orthogonalization() {
         .iter()
         .zip(default.solution.to_vec::<f64>().unwrap())
         .all(|(x, y)| (x - y).abs() < 1.0e-13));
+}
+
+#[test]
+fn gmres_stops_asking_for_the_block_path_once_it_is_refused() {
+    let index = DynIndex::new_dyn(4);
+    let dense = |data: Vec<f64>| IdxTensor::from_dense(vec![index.clone()], data).unwrap();
+    let unit = dense(vec![1.0, 0.0, 0.0, 0.0]);
+    let w = dense(vec![3.0, 4.0, 0.0, 0.0]);
+
+    let mut try_block = true;
+    let basis = [unit];
+    orthogonalize_gmres(&mut DefaultKrylovOps, w, &basis, &mut try_block, None).unwrap();
+    assert!(try_block);
+
+    // This vector type has no block path.
+    let basis = [PlainVector {
+        data: vec![1.0, 0.0, 0.0, 0.0],
+    }];
+    let (residual, h) = orthogonalize_gmres(
+        &mut DefaultKrylovOps,
+        PlainVector {
+            data: vec![3.0, 4.0, 0.0, 0.0],
+        },
+        &basis,
+        &mut try_block,
+        None,
+    )
+    .unwrap();
+    assert!(!try_block);
+    assert_eq!(h[0].real(), 3.0);
+    assert_eq!(residual.data, vec![0.0, 4.0, 0.0, 0.0]);
+}
+
+#[test]
+fn session_block_path_takes_transposed_double_precision_only() {
+    use tensor4all_tensorbackend::explicit::Session;
+    fn block<T: tensor4all_tensorbackend::TensorElement>(
+        one: T,
+        zero: T,
+    ) -> Option<(IdxTensor, Vec<Complex64>)> {
+        let (a, b) = (DynIndex::new_dyn(2), DynIndex::new_dyn(3));
+        let unit = vec![zero, one, zero, zero, zero, zero];
+        // The first is the element (1, 0); in the transposed `w` it is number 3.
+        let unit = IdxTensor::from_dense(vec![a.clone(), b.clone()], unit).unwrap();
+        let w = vec![one, one, zero, one, zero, zero];
+        let w = IdxTensor::from_dense(vec![b, a], w).unwrap();
+        let mut backend = CpuBackend::with_threads(1).unwrap();
+        let mut session = Session::new(backend.engine_mut());
+        let mut ops = SessionKrylovOps::new(&mut session);
+        // As in the solvers, a session operation makes the basis vector.
+        let basis = [ops.scale(&unit, AnyScalar::new_real(1.0)).unwrap()];
+        ops.try_block_orthogonalize(&w, &basis).unwrap()
+    }
+    let (residual, h) = block(1.0_f64, 0.0).unwrap();
+    assert_eq!(h, vec![Complex64::new(1.0, 0.0)]);
+    assert_eq!(
+        residual.to_vec::<f64>().unwrap(),
+        vec![1.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    );
+    assert!(block(Complex64::new(1.0, 0.0), Complex64::new(0.0, 0.0)).is_some());
+    assert!(block(1.0_f32, 0.0).is_none());
 }

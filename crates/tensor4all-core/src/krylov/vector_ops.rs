@@ -152,6 +152,10 @@ impl KrylovOps<IdxTensor> for SessionKrylovOps<'_, '_> {
         let Some(first) = basis.first() else {
             return Ok(None);
         };
+        // Permute only what the block path can take.
+        if !w.is_block_host_dtype() || !basis.iter().all(IdxTensor::has_block_host_storage) {
+            return Ok(None);
+        }
         // The per-vector route reports an operand that cannot be aligned.
         let Ok(w) = permute_indices_on_session(self.session, w, first.indices()) else {
             return Ok(None);

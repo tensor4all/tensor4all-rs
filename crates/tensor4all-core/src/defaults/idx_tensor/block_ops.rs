@@ -1275,6 +1275,17 @@ impl IdxTensor {
         Ok(None)
     }
 
+    /// Whether [`Self::try_orthogonalize_cgs2_complex_host`] takes this element type.
+    pub(crate) fn is_block_host_dtype(&self) -> bool {
+        matches!(self.storage.dtype(), Some(DType::F64 | DType::C64))
+    }
+
+    /// Whether this can be a basis vector of
+    /// [`Self::try_orthogonalize_cgs2_complex_host`], apart from its shape and layout.
+    pub(crate) fn has_block_host_storage(&self) -> bool {
+        self.is_block_host_dtype() && self.existing_compact_storage().is_some()
+    }
+
     /// [`Self::try_orthogonalize_cgs2_complex_batched`] for operands in
     /// runtime-free double-precision host storage, as explicit sessions use them.
     /// Single precision is left to the per-vector route, which computes in double

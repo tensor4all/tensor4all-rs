@@ -1696,6 +1696,7 @@ where
             krylov_workspace(checked_krylov_capacity(cycle_max_iter, "gmres")?, "gmres")?;
         g.push(AnyScalar::new_real(r_norm));
         let mut solution_already_updated = false;
+        let mut try_block = true;
 
         for j in 0..cycle_max_iter {
             total_iters += 1;
@@ -1710,6 +1711,7 @@ where
                 ops,
                 w,
                 &v_basis[..=j],
+                &mut try_block,
                 profile_enabled.then_some(&mut profile),
             )?;
 
@@ -2080,6 +2082,7 @@ where
             krylov_workspace(checked_krylov_capacity(cycle_max_iter, "gmres")?, "gmres")?;
         g.push(AnyScalar::new_real(r_norm)); // residual in upper Hessenberg space
         let mut solution_already_updated = false;
+        let mut try_block = true;
 
         for j in 0..cycle_max_iter {
             total_iters += 1;
@@ -2087,7 +2090,8 @@ where
             // w = A * v_j
             let w = apply_a(ops, &v_basis[j])?;
 
-            let (w_orth, mut h_col) = orthogonalize_gmres(ops, w, &v_basis[..=j], None)?;
+            let (w_orth, mut h_col) =
+                orthogonalize_gmres(ops, w, &v_basis[..=j], &mut try_block, None)?;
 
             let h_jp1_j_real = ops.norm(&w_orth)?;
             let h_jp1_j = AnyScalar::new_real(h_jp1_j_real);
@@ -3368,19 +3372,28 @@ fn block_orthogonalize<T: TensorVectorSpace>(
 /// Returns the remaining vector and its projections, with capacity for one more
 /// entry. Operands without a block path get two passes of modified Gram-Schmidt.
 /// The second pass is important for long Krylov bases and complex non-Hermitian
-/// local problems.
+/// local problems. `try_block` is cleared when the block path refuses the operands,
+/// so that a restart cycle whose vectors have none asks only once.
 fn orthogonalize_gmres<T: Clone, Ops: KrylovOps<T>>(
     ops: &mut Ops,
     w: T,
     basis: &[T],
+    try_block: &mut bool,
     mut profile: Option<&mut GmresOpProfile>,
 ) -> Result<(T, Vec<AnyScalar>)> {
     let mut h_col: Vec<AnyScalar> = krylov_workspace(basis.len() + 1, "gmres")?;
-    let started = Instant::now();
-    let block = ops.try_block_orthogonalize(&w, basis)?;
-    if let Some(profile) = profile.as_deref_mut() {
-        profile.block_orth += started.elapsed();
-        profile.block_orth_calls += usize::from(block.is_some());
+    let timed = profile.is_some();
+    let start = || timed.then(Instant::now);
+    let elapsed = |started: Option<Instant>| started.map_or(Duration::ZERO, |t| t.elapsed());
+    let mut block = None;
+    if *try_block {
+        let started = start();
+        block = ops.try_block_orthogonalize(&w, basis)?;
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.block_orth += elapsed(started);
+            profile.block_orth_calls += usize::from(block.is_some());
+        }
+        *try_block = block.is_some();
     }
     if let Some((w_orth, projections)) = block {
         // Real vectors have real projections, and the small problem stays real.
@@ -3398,10 +3411,10 @@ fn orthogonalize_gmres<T: Clone, Ops: KrylovOps<T>>(
     let mut w_orth = w;
     for pass in 0..2 {
         for (i, v_i) in basis.iter().enumerate() {
-            let started = Instant::now();
+            let started = start();
             let projection = ops.inner_product(v_i, &w_orth)?;
             if let Some(profile) = profile.as_deref_mut() {
-                profile.inner_product += started.elapsed();
+                profile.inner_product += elapsed(started);
                 profile.inner_product_calls += 1;
             }
             if pass == 0 {
@@ -3410,10 +3423,10 @@ fn orthogonalize_gmres<T: Clone, Ops: KrylovOps<T>>(
                 h_col[i] = h_col[i].clone() + projection.clone();
             }
             let neg_projection = AnyScalar::new_real(0.0) - projection;
-            let started = Instant::now();
+            let started = start();
             w_orth = ops.axpby(&w_orth, AnyScalar::new_real(1.0), v_i, neg_projection)?;
             if let Some(profile) = profile.as_deref_mut() {
-                profile.axpby += started.elapsed();
+                profile.axpby += elapsed(started);
                 profile.axpby_calls += 1;
             }
         }
