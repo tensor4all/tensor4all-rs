@@ -1485,7 +1485,9 @@ where
     /// [`PartitionedTreeTNError::InvalidOptions`] for forbidden dense/reference
     /// options, or [`PartitionedTreeTNError::TreeTN`] for contraction failures.
     /// The latter wraps `TreeTNOperationError::InvalidConfiguration` for invalid
-    /// initialization, RSVD, or SRC options, preserving the typed source.
+    /// initialization, RSVD, SRC, or residual-check options, and
+    /// `TreeTNOperationError::FitResidualCheckFailed` for a Fit that fails its
+    /// residual check, preserving the typed source.
     /// Returns `Ok(None)` when the projector regions conflict.
     ///
     /// # Examples
