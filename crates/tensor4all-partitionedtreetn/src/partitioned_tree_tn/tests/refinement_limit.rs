@@ -69,8 +69,8 @@ fn add_refines_at_the_limit_and_rejects_one_atom_more() {
 #[test]
 fn contract_refines_at_the_limit_and_rejects_one_atom_more() {
     // `k` is contracted. The right patches fix the uncontracted `x` and `y`,
-    // whose outputs `{x=0}` and `{y=0}` overlap, so the refinement grid has
-    // 2 * 2 atoms.
+    // whose outputs `{x=0}` and `{y=0}` overlap, so the common refinement has
+    // 3 atoms (`{x=0, y=0}`, `{x=0, y=1}`, `{x=1, y=0}`), not 4.
     let k = DynIndex::new_dyn(2);
     let x = DynIndex::new_dyn(2);
     let y = DynIndex::new_dyn(2);
@@ -84,15 +84,49 @@ fn contract_refines_at_the_limit_and_rejects_one_atom_more() {
     );
 
     let (refined_left, refined_right) = left
-        .refined_for_contract(&right, &0, 4)
+        .refined_for_contract(&right, &0, 3)
         .unwrap()
         .expect("overlapping outputs are refined");
     assert_eq!(refined_left.len(), 2);
     assert_eq!(refined_right.len(), 4);
     assert!(matches!(
-        left.refined_for_contract(&right, &0, 3),
-        Err(PartitionedTreeTNError::RefinementTooLarge { atoms: 4, limit: 3 })
+        left.refined_for_contract(&right, &0, 2),
+        Err(PartitionedTreeTNError::RefinementTooLarge { atoms: 3, limit: 2 })
     ));
+}
+
+#[test]
+fn common_refinement_of_projectors_stops_before_exponential_expansion() {
+    // 20 orthogonal single-coordinate projectors have 2^20 - 1 exact cells;
+    // the bounded split must stop as soon as the count passes the limit.
+    let projectors: Vec<Projector> = (0..20)
+        .map(|_| {
+            let bit = DynIndex::new_dyn(2);
+            Projector::from_pairs([(bit, 0)]).unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        common_refinement_of_projectors(&projectors, Some(16)),
+        Err(PartitionedTreeTNError::RefinementTooLarge { atoms, limit: 16 }) if atoms > 16
+    ));
+}
+
+#[test]
+fn common_refinement_of_projectors_avoids_false_positive_for_covered_dim_one_split() {
+    // `{x=0..1, y=0..1}` already covers `{y=0, z=0}` when `dim(z) == 1`.
+    // The exact common refinement has 4 cells and must not fail at limit 4.
+    let x = DynIndex::new_dyn(2);
+    let y = DynIndex::new_dyn(2);
+    let z = DynIndex::new_dyn(1);
+    let projectors = vec![
+        Projector::from_pairs([(x.clone(), 0), (y.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(x.clone(), 0), (y.clone(), 1)]).unwrap(),
+        Projector::from_pairs([(x.clone(), 1), (y.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(x, 1), (y.clone(), 1)]).unwrap(),
+        Projector::from_pairs([(y, 0), (z, 0)]).unwrap(),
+    ];
+    let cells = common_refinement_of_projectors(&projectors, Some(4)).unwrap();
+    assert_eq!(cells.len(), 4);
 }
 
 #[test]

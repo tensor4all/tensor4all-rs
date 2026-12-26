@@ -257,14 +257,15 @@ fn complex_overlap_and_selection_match_analytical_values_on_branched_and_edgeles
 
 #[test]
 fn oversized_overlap_grid_returns_typed_error_but_single_selected_key_needs_no_refinement() {
-    let fixture = Fixture::new(false, 65, |value| value);
-    assert!(fixture.x.dim * fixture.y.dim > AUTOMATIC_REFINEMENT_LIMIT);
+    let fixture = Fixture::new(false, 2049, |value| value);
+    let expected_atoms = 2 * fixture.x.dim - 1;
+    assert!(expected_atoms > AUTOMATIC_REFINEMENT_LIMIT);
     let method = ContractionOptions::zipup();
     let options = options(&fixture, None, SumEngine::Binary);
     assert!(matches!(
         contract_adaptive(&fixture.left, &fixture.right, &0, &method, &options),
         Err(PartitionedTreeTNError::RefinementTooLarge { atoms, limit })
-            if atoms == fixture.x.dim * fixture.y.dim && limit == AUTOMATIC_REFINEMENT_LIMIT
+            if atoms == expected_atoms && limit == AUTOMATIC_REFINEMENT_LIMIT
     ));
     // y has the same dimension as x. Selecting x=0 leaves y free and must
     // exclude the original y=0 group's contribution at x=y=0.

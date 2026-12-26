@@ -404,16 +404,17 @@ Two operations accept operands whose patch layouts differ, instead of the v1
 `add` refines both operands onto their common refinement and then runs the
 unchanged patch-wise sum, which keeps each operand's part that the other does not
 cover. `contract` first predicts each pair's output projector; only when two of
-them overlap without being equal does it refine both operands, on the
-uncontracted external indices that any patch of either operand fixes, restricted
-to the indices each operand's tree carries. Every output projector then fixes
-that same index set, so any two are equal or disjoint. When the layouts are
-already equal or disjoint, neither operation refines and the result is unchanged.
-A patch count can grow with the product of the refined indices' dimensions;
-refinement is not recompressed here. The automatic refinement in `add`,
-`add_truncated`, and `contract` is limited to `AUTOMATIC_REFINEMENT_LIMIT`
-(4096) atoms (#1095): the common refinement's atom count, or for `contract` the
-larger operand grid, is checked before any patch is refined, and a larger
+them overlap without being equal does it refine each operand onto the common
+refinement of its own filtered output projectors (falling back to the Cartesian
+product for a side in `contract_on_lanes` when `item_sites` names an index that
+some common-refinement cell leaves unprojected). Every output projector then
+lies in a pairwise-disjoint layout, so any two are equal or disjoint. When the
+layouts are already equal or disjoint, neither operation refines and the result
+is unchanged. Refinement is not recompressed here. The automatic refinement in
+`add`, `add_truncated`, and `contract` is limited to
+`AUTOMATIC_REFINEMENT_LIMIT` (4096) atoms (#1095): the common refinement's atom
+count (or a count already above `limit` when splitting stops early to avoid
+unbounded allocation) is checked before any patch is refined, and a larger
 refinement returns `RefinementTooLarge { atoms, limit }`. A refined operand then
 holds at most its patch count times `limit` patches. `common_refinement` and
 `refine_to` are the explicit opt-in and are not limited.

@@ -12,10 +12,9 @@ use tensor4all_tensorbackend::explicit::Session;
 
 use super::lanes_map::PatchRunner;
 use super::{
-    derive_contraction_coverage, ensure_covered, ensure_refinement_within, fixed_projector_indices,
-    grid_len, has_overlapping_pair, nonempty_templates, prepare_contraction,
-    truncation_options_from_contraction, value_grid, PartitionedContractionOptions,
-    PartitionedTreeTN, ProjectorIndex, AUTOMATIC_REFINEMENT_LIMIT,
+    derive_contraction_coverage, ensure_covered, nonempty_templates, prepare_contraction,
+    truncation_options_from_contraction, PartitionedContractionOptions, PartitionedTreeTN,
+    AUTOMATIC_REFINEMENT_LIMIT,
 };
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
@@ -278,12 +277,17 @@ where
         validate_session_contraction_options(&options.contraction)?;
         self.validate_contents()?;
         other.validate_contents()?;
-        if let Some((left, right)) =
-            self.refined_for_contract_on_lanes(other, center, AUTOMATIC_REFINEMENT_LIMIT, lanes)?
-        {
-            return left.contract_with_selection_on_lanes(
+        if let Some((left, right, derived_coverage)) = self.refined_for_contract_on_lanes(
+            other,
+            center,
+            item_sites,
+            AUTOMATIC_REFINEMENT_LIMIT,
+            lanes,
+        )? {
+            let result = left.contract_with_selection_on_lanes(
                 &right, center, options, None, item_sites, lanes,
-            );
+            )?;
+            return Ok(result.with_canonical_coverage(derived_coverage));
         }
         self.contract_with_selection_on_lanes(other, center, options, None, item_sites, lanes)
     }
@@ -476,83 +480,27 @@ where
         )
     }
 
-    /// Explicit-session counterpart of [`Self::refined_for_contract`]: detects
-    /// overlapping non-identical pair output projectors from metadata alone,
-    /// then refines both operands on `lanes` via `project_on_session` so no
-    /// refinement projection enters the process-global backend.
+    /// Explicit-session counterpart of `contract`'s refinement step: detects
+    /// overlapping non-identical pair output projectors from metadata alone via
+    /// [`Self::contract_refinement_layouts`], then refines both operands on
+    /// `lanes` via `project_on_session` so no refinement projection enters the
+    /// process-global backend.
     fn refined_for_contract_on_lanes(
         &self,
         other: &Self,
         center: &V,
+        item_sites: Option<&[DynIndex]>,
         limit: usize,
         lanes: &mut TenferroLanes,
-    ) -> Result<Option<(Self, Self)>> {
-        let Some((left_template, right_template, output_sites)) =
-            prepare_contraction(self, other, center)?
+    ) -> Result<Option<(Self, Self, Option<Vec<Projector>>)>> {
+        let Some((left_atoms, right_atoms, derived_coverage)) =
+            self.contract_refinement_layouts(other, center, item_sites, limit)?
         else {
             return Ok(None);
         };
-
-        let rights: Vec<&SubDomainTreeTN<V>> = other.data.values().collect();
-        let right_projectors: Vec<&Projector> =
-            rights.iter().map(|right| right.projector()).collect();
-        let right_index = ProjectorIndex::new(&right_projectors);
-        let mut outputs: Vec<Projector> = Vec::new();
-        let any_implicit =
-            self.has_implicit_identity_patches() || other.has_implicit_identity_patches();
-        for left in self.data.values() {
-            for position in right_index.overlapping(left.projector()) {
-                let Some(merged) = left.projector().intersection(right_projectors[position]) else {
-                    continue;
-                };
-                if any_implicit {
-                    let pair_out = crate::subdomain_tree_tn::contraction_output_site_indices(
-                        left.data(),
-                        rights[position].data(),
-                    )?;
-                    outputs.push(merged.filter_indices(&pair_out));
-                } else {
-                    outputs.push(merged.filter_indices(&output_sites));
-                }
-            }
-        }
-        let output_references: Vec<&Projector> = outputs.iter().collect();
-        if !has_overlapping_pair(&output_references, true) {
-            return Ok(None);
-        }
-
-        let fixed = fixed_projector_indices(&outputs);
-        let left_sites: Vec<DynIndex> = if any_implicit {
-            self.union_node_sites().into_values().flatten().collect()
-        } else {
-            left_template
-                .data()
-                .all_site_indices()
-                .map_err(PartitionedTreeTNError::from)?
-                .0
-        };
-        let right_sites: Vec<DynIndex> = if any_implicit {
-            other.union_node_sites().into_values().flatten().collect()
-        } else {
-            right_template
-                .data()
-                .all_site_indices()
-                .map_err(PartitionedTreeTNError::from)?
-                .0
-        };
-        let on = |sites: &[DynIndex]| -> Vec<DynIndex> {
-            fixed
-                .iter()
-                .filter(|index| sites.contains(index))
-                .cloned()
-                .collect()
-        };
-        let left_fixed = on(&left_sites);
-        let right_fixed = on(&right_sites);
-        ensure_refinement_within(grid_len(&left_fixed).max(grid_len(&right_fixed)), limit)?;
-        let left_refined = self.refine_to_on_lanes(&value_grid(&left_fixed), lanes)?;
-        let right_refined = other.refine_to_on_lanes(&value_grid(&right_fixed), lanes)?;
-        Ok(Some((left_refined, right_refined)))
+        let left_refined = self.refine_to_on_lanes(&left_atoms, lanes)?;
+        let right_refined = other.refine_to_on_lanes(&right_atoms, lanes)?;
+        Ok(Some((left_refined, right_refined, derived_coverage)))
     }
 
     fn contract_with_selection_on_lanes(

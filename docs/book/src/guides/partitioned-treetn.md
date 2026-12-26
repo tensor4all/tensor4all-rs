@@ -234,24 +234,27 @@ partition onto a layout, keeping every value that layout covers, and dropping a
 region that no layout projector covers. `add` refines both operands onto
 the common refinement, so each operand keeps the part of its region that the
 other does not cover. `contract` refines both operands only when two predicted
-output projectors would overlap without being equal, and then on the
-uncontracted indices that the input patches fix, so any two outputs are equal or
-disjoint. Equal or disjoint layouts take the old path and are unchanged.
+output projectors would overlap without being equal, and then onto the common
+refinement of each operand's own filtered output projectors (falling back to the
+Cartesian product for a side in `contract_on_lanes` when `item_sites` names an
+index left unprojected by some cell of the common refinement), so any two
+outputs are equal or disjoint. Equal or disjoint layouts take the old path and
+are unchanged.
 `add_truncated` refines like `add`. This automatic refinement is limited to
 `AUTOMATIC_REFINEMENT_LIMIT` atoms; a larger one returns
 `PartitionedTreeTNError::RefinementTooLarge` before anything is refined, and
-callers who need it call `common_refinement` and `refine_to` explicitly, which
-are not limited. `contract_selected` and `add_with_patching` do not refine.
+callers who need it refine explicitly with `common_refinement` and `refine_to`,
+which are not limited. `contract_selected` and `add_with_patching` do not
+refine.
 
 `contract_adaptive` and `contract_adaptive_selected` group compatible pairs by
 their predicted output projector before contracting anything. When two
 predicted output projectors overlap without being equal, the pairs are refined
-onto a disjoint grid of the fixed output indices, under the same
-`AUTOMATIC_REFINEMENT_LIMIT`; here the limit applies to the whole candidate
-output grid, which is more conservative than `contract`'s per-operand count.
+onto the common refinement of the overlapping output projectors, under the same
+`AUTOMATIC_REFINEMENT_LIMIT`, excluding uncovered cells.
 Before this refinement, overlapping output projectors made `contract_adaptive`
 return `PartitionedTreeTNError::OverlappingProjectors`; such inputs are now
-accepted, and a candidate grid above the limit returns `RefinementTooLarge`.
+accepted, and a common refinement above the limit returns `RefinementTooLarge`.
 `contract_adaptive_selected` selects by the original pair output keys first, so
 a returned key can be a refinement of a wanted key, and a pair whose key
 overlaps a wanted key without being equal to it is not formed. With a

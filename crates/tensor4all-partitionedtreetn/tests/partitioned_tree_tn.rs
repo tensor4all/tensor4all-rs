@@ -1550,10 +1550,11 @@ fn add_rejects_an_automatic_refinement_above_the_limit() {
 #[test]
 fn contract_rejects_an_automatic_refinement_above_the_limit() {
     // `k1` and `a` are contracted. The right patches fix the uncontracted `k2`
-    // and `k3`, whose outputs `{k2=0}` and `{k3=0}` overlap, so the refinement
-    // grid has `dim * dim` atoms although each index alone is under the limit.
-    let dim = 65;
-    assert!(dim <= AUTOMATIC_REFINEMENT_LIMIT && dim * dim > AUTOMATIC_REFINEMENT_LIMIT);
+    // and `k3`, whose outputs `{k2=0}` and `{k3=0}` overlap, so their common
+    // refinement has `1 + (dim - 1) + (dim - 1) = 2 * dim - 1` atoms.
+    let dim = 2049;
+    let expected_atoms = 2 * dim - 1;
+    assert!(dim <= AUTOMATIC_REFINEMENT_LIMIT && expected_atoms > AUTOMATIC_REFINEMENT_LIMIT);
     let k1 = DynIndex::new_dyn(2);
     let k2 = DynIndex::new_dyn(dim);
     let k3 = DynIndex::new_dyn(dim);
@@ -1577,7 +1578,7 @@ fn contract_rejects_an_automatic_refinement_above_the_limit() {
         matches!(
             error,
             PartitionedTreeTNError::RefinementTooLarge { atoms, limit }
-                if atoms == dim * dim && limit == AUTOMATIC_REFINEMENT_LIMIT
+                if atoms == expected_atoms && limit == AUTOMATIC_REFINEMENT_LIMIT
         ),
         "{error:?}"
     );

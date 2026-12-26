@@ -422,27 +422,30 @@ thread_local! {
 ///
 /// The non-adaptive methods refine operands whose patch layouts overlap without being
 /// equal onto a layout of disjoint projectors, the atoms: the common
-/// refinement for `add`, and for `contract` the grid of the uncontracted
-/// indices that the patches fix, whose size is the product of their
-/// dimensions. A refined operand holds at most its patch count times the
+/// refinement of the operands' layouts for `add`, and for `contract` the common
+/// refinement of each operand's filtered output projectors (falling back to the
+/// Cartesian product for a side in [`PartitionedTreeTN::contract_on_lanes`] when
+/// `item_sites` names an index that some cell of the common refinement leaves
+/// unprojected). A refined operand holds at most its patch count times the
 /// number of atoms. When the atoms would exceed this limit, those methods
 /// return [`PartitionedTreeTNError::RefinementTooLarge`] before refining
 /// anything.
 ///
-/// Adaptive contraction checks the full candidate **output** grid after
-/// selecting original pair keys, counting the product of all fixed output
-/// dimensions before removing uncovered cells. This is more conservative than
-/// `contract`, which checks each operand's grid separately. Disjoint selected
-/// output layouts need no refinement and are not limited by this constant.
-/// The bound limits layout expansion, not tensor bytes or the number of input
-/// pairs; adaptive rank-triggered splitting has its separate patching policy.
+/// Adaptive contraction checks the common refinement of the overlapping
+/// **output** projectors after selecting original pair keys, excluding
+/// uncovered cells. Disjoint selected output layouts need no refinement and are
+/// not limited by this constant. The bound limits layout expansion, not tensor
+/// bytes or the number of input pairs; adaptive rank-triggered splitting has
+/// its separate patching policy.
 ///
 /// The explicit [`PartitionedTreeTN::common_refinement`] and
 /// [`PartitionedTreeTN::refine_to`] are not limited. To combine operands
 /// that need more atoms, refine them explicitly: operands with equal layouts
-/// are combined without a further refinement. For adaptive selected calls,
-/// explicit operand refinement changes the original keys that `wanted` must
-/// name; select the intended refined pair keys explicitly.
+/// are combined without a further refinement. When operands fix disjoint
+/// uncontracted site indices, refine each operand onto its own per-side layout
+/// before contracting. For adaptive selected calls, explicit operand refinement
+/// changes the original keys that `wanted` must name; select the intended
+/// refined pair keys explicitly.
 ///
 /// # Where the number comes from
 ///
@@ -1672,78 +1675,11 @@ where
         for operand in operands {
             operand.validate_contents()?;
         }
-        // A fixed, canonical patch order makes the result a function of the
-        // projector sets rather than of the operand or hash-map iteration order.
-        let mut patches: Vec<Projector> = operands
+        let patches: Vec<Projector> = operands
             .iter()
             .flat_map(|operand| operand.data.keys().cloned())
             .collect();
-        patches.sort_by(Projector::canonical_cmp);
-
-        // `DynIndex` equality excludes the dimension, so an identity-matching
-        // index with two dimensions would otherwise enumerate different
-        // complements depending on which operand came first.
-        let mut dimensions: FxHashMap<DynIndex, usize> = FxHashMap::default();
-        for patch in &patches {
-            for (index, _) in patch.iter() {
-                match dimensions.get(index) {
-                    Some(dim) if *dim != index.dim => {
-                        return Err(PartitionedTreeTNError::SiteIndexMismatch);
-                    }
-                    Some(_) => {}
-                    None => {
-                        dimensions.insert(index.clone(), index.dim);
-                    }
-                }
-            }
-        }
-
-        // Accumulate every patch's uncovered part, so the cells always hold a
-        // disjoint cover of all operands' regions and no part is added twice.
-        let mut cells: Vec<Projector> = Vec::new();
-        for patch in &patches {
-            let mut pending = vec![patch.clone()];
-            for cell in &cells {
-                pending = pending
-                    .into_iter()
-                    .flat_map(|piece| match piece.split_by(cell) {
-                        Some(pieces) => pieces.into_iter().skip(1).collect(),
-                        None => vec![piece],
-                    })
-                    .collect();
-            }
-            cells.extend(pending);
-        }
-
-        // Split until every cell lies inside or outside every patch. Splitting
-        // fixes at least one more index per cell, so this terminates, and a split
-        // keeps the cells disjoint.
-        loop {
-            let mut split = false;
-            let mut next = Vec::with_capacity(cells.len());
-            for cell in cells {
-                // A split can also change the cell without producing a second
-                // piece, when the newly fixed index has dimension one.
-                let refinement = patches.iter().find_map(|patch| {
-                    let pieces = cell.split_by(patch)?;
-                    (pieces.first() != Some(&cell)).then_some(pieces)
-                });
-                match refinement {
-                    Some(pieces) => {
-                        split = true;
-                        next.extend(pieces);
-                    }
-                    None => next.push(cell),
-                }
-            }
-            cells = next;
-            if !split {
-                break;
-            }
-        }
-
-        cells.sort_by(Projector::canonical_cmp);
-        Ok(cells)
+        common_refinement_of_projectors(&patches, None)
     }
 
     /// Add two partitions patch-wise, exactly.
@@ -2437,14 +2373,13 @@ where
     /// projectors without equal keys can arise from individually valid, internally
     /// disjoint input partitions, because regions such as `{a=0}` and `{b=0}` are
     /// distinct keys that still intersect in the full site space. When that
-    /// happens, both operands are first refined on every uncontracted external
-    /// index that any patch of either operand fixes, so every output projector
-    /// fixes the same indices and any two are equal or disjoint. A patch count can
-    /// grow with the product of those indices' dimensions, and the refinement is
-    /// exact: it masks sites and truncates nothing. When the predicted output
-    /// projectors are already equal or disjoint, no refinement runs and the result
-    /// is unchanged. A grid with more than [`AUTOMATIC_REFINEMENT_LIMIT`] atoms
-    /// is rejected before either operand is refined.
+    /// happens, both operands are first refined onto the common refinement of
+    /// their own uncontracted output projectors, so any two resulting output
+    /// projectors are equal or disjoint. The refinement is exact: it masks
+    /// sites and truncates nothing. When the predicted output projectors are
+    /// already equal or disjoint, no refinement runs and the result is
+    /// unchanged. A refinement with more than [`AUTOMATIC_REFINEMENT_LIMIT`]
+    /// atoms is rejected before either operand is refined.
     ///
     /// # Errors
     ///
@@ -2461,8 +2396,9 @@ where
     /// [`PartitionedTreeTNError::InvalidOptions`],
     /// [`PartitionedTreeTNError::OverlappingProjectors`] for an operand whose own
     /// stored layout is invalid, [`PartitionedTreeTNError::RefinementTooLarge`]
-    /// when the refinement grid has more than [`AUTOMATIC_REFINEMENT_LIMIT`]
-    /// atoms, [`PartitionedTreeTNError::GroupSumLimit`] when an exact group sum
+    /// when a per-operand common refinement has more than
+    /// [`AUTOMATIC_REFINEMENT_LIMIT`] atoms,
+    /// [`PartitionedTreeTNError::GroupSumLimit`] when an exact group sum
     /// would exceed the configured limit,
     /// [`PartitionedTreeTNError::OutsideCoverage`] under the conservative
     /// contraction coverage rule when either operand's coverage constrains a
@@ -2487,31 +2423,34 @@ where
         validate_contraction_options(&options.contraction)?;
         self.validate_contents()?;
         other.validate_contents()?;
-        if let Some((left, right)) =
-            self.refined_for_contract(other, center, AUTOMATIC_REFINEMENT_LIMIT)?
+        if let Some((left_atoms, right_atoms, derived_coverage)) =
+            self.contract_refinement_layouts(other, center, None, AUTOMATIC_REFINEMENT_LIMIT)?
         {
-            return left.contract_with_selection(&right, center, options, None, None);
+            let left = self.refine_to(&left_atoms)?;
+            let right = other.refine_to(&right_atoms)?;
+            let result = left.contract_with_selection(&right, center, options, None, None)?;
+            return Ok(result.with_canonical_coverage(derived_coverage));
         }
         self.contract_with_selection(other, center, options, None, None)
     }
 
-    /// Refine both operands if some pair output projector overlaps another
-    /// without being equal, and return `None` when refining is unnecessary.
+    /// Detect overlapping non-identical pair output projectors from metadata
+    /// alone and return the bounded per-operand common-refinement layouts plus
+    /// the original contraction's derived output coverage, or `None` when
+    /// refining is unnecessary.
     ///
-    /// The predicted output projectors are the patch intersections restricted to
-    /// the contraction's output site space, so this decides exactly what the
-    /// final output partition validation would reject, without contracting a
-    /// pair. The operands are then refined on the uncontracted output indices that
-    /// any patch of either operand fixes, each operand restricted to the indices
-    /// its own tree carries, which makes every pair output projector fix that same
-    /// index set. A grid with more than `limit` atoms is rejected before it is
-    /// built.
-    fn refined_for_contract(
+    /// When `item_sites` is given and names an index fixed in a side's outputs
+    /// that some cell of that side's common refinement leaves unprojected, that
+    /// side falls back to the full Cartesian product (bounded by `limit`) so
+    /// lane calls that succeed on the Cartesian grid keep working with the same
+    /// bits.
+    pub(super) fn contract_refinement_layouts(
         &self,
         other: &Self,
         center: &V,
+        item_sites: Option<&[DynIndex]>,
         limit: usize,
-    ) -> Result<Option<(Self, Self)>> {
+    ) -> Result<Option<(Vec<Projector>, Vec<Projector>, Option<Vec<Projector>>)>> {
         let Some((left_template, right_template, output_sites)) =
             prepare_contraction(self, other, center)?
         else {
@@ -2546,7 +2485,18 @@ where
             return Ok(None);
         }
 
-        let fixed = fixed_projector_indices(&outputs);
+        // Validate coverage and derived regions on the original operands before
+        // `refine_to` narrows coverage or ignores derived regions outside the
+        // output atoms.
+        let derived_coverage =
+            derive_contraction_coverage(self.coverage(), other.coverage(), &output_sites)?;
+        ensure_contraction_derived_allowed(
+            self.derived_regions(),
+            other.derived_regions(),
+            &output_sites,
+            None,
+        )?;
+
         let left_sites: Vec<DynIndex> = if any_implicit {
             self.union_node_sites().into_values().flatten().collect()
         } else {
@@ -2565,19 +2515,45 @@ where
                 .map_err(PartitionedTreeTNError::from)?
                 .0
         };
-        let on = |sites: &[DynIndex]| -> Vec<DynIndex> {
-            fixed
+        let side_layout = |sites: &[DynIndex]| -> Result<Vec<Projector>> {
+            let side_outputs: Vec<Projector> = outputs
                 .iter()
-                .filter(|index| sites.contains(index))
-                .cloned()
-                .collect()
+                .map(|output| output.filter_indices(sites))
+                .collect();
+            let atoms = common_refinement_of_projectors(&side_outputs, Some(limit))?;
+            if let Some(requested_sites) = item_sites {
+                let fixed = fixed_projector_indices(&side_outputs);
+                let needs_full_grid = requested_sites.iter().any(|site| {
+                    fixed.contains(site) && !atoms.iter().all(|atom| atom.is_projected_at(site))
+                });
+                if needs_full_grid {
+                    return bounded_value_grid(&fixed, limit);
+                }
+            }
+            Ok(atoms)
         };
-        let left_fixed = on(&left_sites);
-        let right_fixed = on(&right_sites);
-        ensure_refinement_within(grid_len(&left_fixed).max(grid_len(&right_fixed)), limit)?;
+        let left_atoms = side_layout(&left_sites)?;
+        let right_atoms = side_layout(&right_sites)?;
+        Ok(Some((left_atoms, right_atoms, derived_coverage)))
+    }
+
+    /// Refine both operands if some pair output projector overlaps another
+    /// without being equal, and return `None` when refining is unnecessary.
+    #[cfg(test)]
+    fn refined_for_contract(
+        &self,
+        other: &Self,
+        center: &V,
+        limit: usize,
+    ) -> Result<Option<(Self, Self)>> {
+        let Some((left_atoms, right_atoms, _)) =
+            self.contract_refinement_layouts(other, center, None, limit)?
+        else {
+            return Ok(None);
+        };
         Ok(Some((
-            self.refine_to(&value_grid(&left_fixed))?,
-            other.refine_to(&value_grid(&right_fixed))?,
+            self.refine_to(&left_atoms)?,
+            other.refine_to(&right_atoms)?,
         )))
     }
 
@@ -3249,6 +3225,194 @@ fn grid_len(indices: &[DynIndex]) -> usize {
     indices
         .iter()
         .fold(1usize, |len, index| len.saturating_mul(index.dim))
+}
+
+/// Compute the canonical common refinement of `projectors`.
+///
+/// When `limit` is `Some(max_cells)`, accumulation and splitting stop with
+/// [`PartitionedTreeTNError::RefinementTooLarge`] before allocating past
+/// `max_cells` cells.
+pub(crate) fn common_refinement_of_projectors(
+    projectors: &[Projector],
+    limit: Option<usize>,
+) -> Result<Vec<Projector>> {
+    // A fixed, canonical patch order makes the result a function of the
+    // projector sets rather than of the operand or hash-map iteration order.
+    let mut patches: Vec<Projector> = projectors.to_vec();
+    patches.sort_by(Projector::canonical_cmp);
+    patches.dedup();
+
+    // `DynIndex` equality excludes the dimension, so an identity-matching
+    // index with two dimensions would otherwise enumerate different
+    // complements depending on which operand came first.
+    let mut dimensions: FxHashMap<DynIndex, usize> = FxHashMap::default();
+    for patch in &patches {
+        for (index, _) in patch.iter() {
+            match dimensions.get(index) {
+                Some(dim) if *dim != index.dim => {
+                    return Err(PartitionedTreeTNError::SiteIndexMismatch);
+                }
+                Some(_) => {}
+                None => {
+                    dimensions.insert(index.clone(), index.dim);
+                }
+            }
+        }
+    }
+
+    // Extra cells `piece.split_by(other)` would add without allocating them.
+    // Returns `None` when the two projectors conflict.
+    let split_growth = |piece: &Projector, other: &Projector| -> Option<usize> {
+        if !piece.is_compatible_with(other) {
+            return None;
+        }
+        let extra = other
+            .iter()
+            .filter(|(index, _)| !piece.is_projected_at(index))
+            .fold(0usize, |acc, (index, _)| {
+                acc.saturating_add(index.dim.saturating_sub(1))
+            });
+        Some(extra)
+    };
+
+    // Accumulate every patch's uncovered part, so the cells always hold a
+    // disjoint cover of all operands' regions and no part is added twice.
+    let mut cells: Vec<Projector> = Vec::new();
+    for patch in &patches {
+        let mut pending = vec![patch.clone()];
+        for (cell_pos, cell) in cells.iter().enumerate() {
+            let Some(max_cells) = limit else {
+                pending = pending
+                    .into_iter()
+                    .flat_map(|piece| match piece.split_by(cell) {
+                        Some(pieces) => pieces.into_iter().skip(1).collect(),
+                        None => vec![piece],
+                    })
+                    .collect();
+                continue;
+            };
+            let later = &cells[cell_pos + 1..];
+            let mut next_pending = Vec::new();
+            for piece in pending {
+                let Some(extra) = split_growth(&piece, cell) else {
+                    next_pending.push(piece);
+                    continue;
+                };
+                // Skipping the intersection leaves `extra` uncovered pieces.
+                let projected = cells
+                    .len()
+                    .saturating_add(next_pending.len())
+                    .saturating_add(extra);
+                if projected <= max_cells {
+                    if let Some(pieces) = piece.split_by(cell) {
+                        next_pending.extend(pieces.into_iter().skip(1));
+                    } else {
+                        next_pending.push(piece);
+                    }
+                } else if !later.iter().any(|other| other.is_compatible_with(&piece)) {
+                    return Err(PartitionedTreeTNError::RefinementTooLarge {
+                        atoms: projected,
+                        limit: max_cells,
+                    });
+                } else {
+                    let free: Vec<(DynIndex, usize)> = cell
+                        .canonical_entries()
+                        .into_iter()
+                        .filter(|(index, _)| !piece.is_projected_at(index))
+                        .map(|(index, value)| (index.clone(), value))
+                        .collect();
+                    let base: Vec<(DynIndex, usize)> = piece
+                        .iter()
+                        .map(|(index, &value)| (index.clone(), value))
+                        .collect();
+                    let mut prefix: Vec<(DynIndex, usize)> = Vec::new();
+                    for (index, value) in free {
+                        for alternative in 0..index.dim {
+                            if alternative == value {
+                                continue;
+                            }
+                            let candidate = Projector::from_entries(
+                                base.iter()
+                                    .cloned()
+                                    .chain(prefix.iter().cloned())
+                                    .chain([(index.clone(), alternative)]),
+                            );
+                            if later.iter().any(|other| candidate.is_subset_of(other)) {
+                                continue;
+                            }
+                            next_pending.push(candidate);
+                            ensure_refinement_within(
+                                cells.len().saturating_add(next_pending.len()),
+                                max_cells,
+                            )?;
+                        }
+                        prefix.push((index, value));
+                    }
+                }
+            }
+            pending = next_pending;
+        }
+        if let Some(max_cells) = limit {
+            ensure_refinement_within(cells.len().saturating_add(pending.len()), max_cells)?;
+        }
+        cells.extend(pending);
+    }
+
+    // Split until every cell lies inside or outside every patch. Splitting
+    // fixes at least one more index per cell, so this terminates, and a split
+    // keeps the cells disjoint.
+    loop {
+        let mut split = false;
+        let total = cells.len();
+        let mut next = Vec::with_capacity(total);
+        for (position, cell) in cells.into_iter().enumerate() {
+            // A split can also change the cell without producing a second
+            // piece, when the newly fixed index has dimension one.
+            let remaining = total - position - 1;
+            let mut chosen = None;
+            for patch in &patches {
+                let Some(extra) = split_growth(&cell, patch) else {
+                    continue;
+                };
+                if extra == 0 {
+                    let changes = patch
+                        .projected_indices()
+                        .any(|index| !cell.is_projected_at(index));
+                    if !changes {
+                        continue;
+                    }
+                } else if let Some(max_cells) = limit {
+                    // Splitting replaces `cell` with `1 + extra` pieces.
+                    let projected = next
+                        .len()
+                        .saturating_add(1)
+                        .saturating_add(remaining)
+                        .saturating_add(extra);
+                    ensure_refinement_within(projected, max_cells)?;
+                }
+                if let Some(pieces) = cell.split_by(patch) {
+                    if pieces.first() != Some(&cell) {
+                        chosen = Some(pieces);
+                        break;
+                    }
+                }
+            }
+            match chosen {
+                Some(pieces) => {
+                    split = true;
+                    next.extend(pieces);
+                }
+                None => next.push(cell),
+            }
+        }
+        cells = next;
+        if !split {
+            break;
+        }
+    }
+
+    cells.sort_by(Projector::canonical_cmp);
+    Ok(cells)
 }
 
 fn ensure_refinement_within(atoms: usize, limit: usize) -> Result<()> {
