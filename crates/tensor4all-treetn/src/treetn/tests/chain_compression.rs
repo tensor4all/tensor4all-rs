@@ -239,3 +239,126 @@ fn compression_cores_are_bit_identical_to_the_index_select_path_f64() {
 fn compression_cores_are_bit_identical_to_the_index_select_path_c64() {
     all_cases::<Complex64>();
 }
+
+/// Compress a chain whose center is already on node 0 and compare with the
+/// QR route on the same tensor.
+fn assert_first_center_route<T: TensorElement + StorageScalar + Bits>(
+    conj_mul: impl Fn(T, T) -> Complex64,
+) {
+    let (tree, sites) = decaying_chain::<T>(5, 3, 6);
+    let exact = tree.contract_to_tensor().unwrap();
+    let norm = exact.norm().unwrap();
+    let bonds = (sites.len() - 1) as f64;
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let mut centered = tree.clone();
+    centered
+        .canonicalize_impl_on_session([0], CanonicalForm::Unitary, "test", &mut session)
+        .unwrap();
+    for (tolerance, cap) in [
+        (0.0, None),
+        (1e-2, None),
+        (1e-6, None),
+        (0.0, Some(2)),
+        (1e-3, Some(4)),
+        (0.5, Some(1)),
+    ] {
+        let mut run = |tree: &TreeTN<IdxTensor, usize>| {
+            tree.clone()
+                .compress_chain_on_session(tolerance, cap, &mut session)
+                .unwrap()
+        };
+        let (backward, forward) = (run(&tree), run(&centered));
+        let label = format!("tolerance {tolerance:e}, cap {cap:?}");
+        assert_eq!(backward.canonical_region(), &[0].into(), "{label}");
+        assert_eq!(forward.canonical_region(), &[4].into(), "{label}");
+        assert_eq!(forward.canonical_form(), Some(CanonicalForm::Unitary));
+        forward.validate_ortho_consistency().unwrap();
+
+        let cores = forward.chain_cores::<T>(&sites).unwrap();
+        for (core, reference) in cores.iter().zip(backward.chain_cores::<T>(&sites).unwrap()) {
+            assert_eq!(core.shape(), reference.shape(), "{label}");
+        }
+        // Each bond of `backward` has the same rank, so its error is at least
+        // the best error of every single cut; a sweep loses at most their sum.
+        let error = |tree: &TreeTN<IdxTensor, usize>| {
+            let approximation = tree.contract_to_tensor().unwrap();
+            exact.sub(&approximation).unwrap().norm().unwrap()
+        };
+        let (got, reference) = (error(&forward), error(&backward));
+        assert!(
+            got <= bonds.sqrt() * reference + 1e-12 * norm,
+            "{label}: {got:e} against {reference:e}"
+        );
+        // All cores before the center are isometries from their right bond.
+        for (position, core) in cores[..4].iter().enumerate() {
+            let columns: Vec<_> = core
+                .data()
+                .chunks_exact(core.shape()[0] * core.shape()[1])
+                .collect();
+            for (i, a) in columns.iter().enumerate() {
+                for (j, b) in columns.iter().enumerate() {
+                    let overlap: Complex64 = a.iter().zip(*b).map(|(&x, &y)| conj_mul(x, y)).sum();
+                    let deviation = (overlap - f64::from(u8::from(i == j))).norm();
+                    assert!(deviation < 1e-12, "{label}: core {position}, {deviation:e}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_center_on_the_first_node_is_moved_to_the_last_f64() {
+    assert_first_center_route::<f64>(|x, y| Complex64::new(x * y, 0.0));
+}
+
+#[test]
+fn a_center_on_the_first_node_is_moved_to_the_last_c64() {
+    assert_first_center_route::<Complex64>(|x, y| x.conj() * y);
+}
+
+#[test]
+fn incomplete_gauge_records_take_the_full_sweep() {
+    // The tensors are not canonical, so every incomplete record must be ignored.
+    let (tree, sites) = decaying_chain::<f64>(4, 3, 5);
+    let recorded = |region: &[usize], form, towards: &dyn Fn(usize) -> Option<usize>| {
+        let mut tree = tree.clone();
+        for left in 0..3 {
+            let edge = tree.edge_between(&left, &(left + 1)).unwrap();
+            tree.set_edge_ortho_towards(edge, towards(left)).unwrap();
+        }
+        tree.set_canonical_region(region.iter().copied()).unwrap();
+        tree.set_canonical_form(form);
+        tree
+    };
+    let unitary = Some(CanonicalForm::Unitary);
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let mut compress = |tree: TreeTN<IdxTensor, usize>| {
+        let tree = tree
+            .compress_chain_on_session(1e-3, None, &mut session)
+            .unwrap();
+        assert_eq!(tree.canonical_region(), &[0].into());
+        tree.chain_cores::<f64>(&sites).unwrap()
+    };
+    let expected = compress(tree.clone());
+    for (case, incomplete) in [
+        ("no form", recorded(&[0], None, &Some)),
+        ("LU form", recorded(&[0], Some(CanonicalForm::LU), &Some)),
+        ("no region", recorded(&[], unitary, &Some)),
+        ("other center", recorded(&[3], unitary, &Some)),
+        ("wide region", recorded(&[0, 1], unitary, &Some)),
+        (
+            "missing direction",
+            recorded(&[0], unitary, &|left| (left != 1).then_some(left)),
+        ),
+        (
+            "reversed direction",
+            recorded(&[0], unitary, &|left| {
+                Some(if left == 2 { 3 } else { left })
+            }),
+        ),
+    ] {
+        assert_eq!(compress(incomplete), expected, "{case}");
+    }
+}

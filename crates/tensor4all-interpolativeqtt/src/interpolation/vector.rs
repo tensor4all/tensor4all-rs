@@ -141,7 +141,17 @@ pub(crate) fn unfuse_external_index<T: InterpolativeScalar>(
     };
     let replacement = IdxTensor::from_dense_compact(new_indices, data)
         .map_err(|err| invalid_argument(err.to_string()))?;
+    // Splitting and reordering legs keeps node 0 an isometry towards its
+    // neighbor, so a center elsewhere stays valid. `replace_tensor` keeps the
+    // recorded gauge only for a node of the canonical region.
+    let outside = tree.is_canonicalized() && !tree.canonical_region().contains(&0);
+    if outside {
+        tree.add_to_canonical_region(0)?;
+    }
     tree.replace_tensor(node0, replacement)?;
+    if outside {
+        tree.remove_from_canonical_region(&0);
+    }
     Ok(())
 }
 

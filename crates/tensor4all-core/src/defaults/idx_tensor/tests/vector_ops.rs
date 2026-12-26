@@ -289,7 +289,7 @@ fn complex_coefficients_and_dtype_promotion() {
     )
     .unwrap();
     let alpha = AnyScalar::new_complex(2.0, -1.0);
-    assert!(real.try_dense_scale(&alpha).is_none());
+    assert!(real.try_dense_scale(&alpha).is_some());
     assert_eq!(
         real.scale(alpha.clone())
             .unwrap()
@@ -601,4 +601,318 @@ fn coefficients_published_without_a_runtime_use_general_adoption() {
             .unwrap(),
         vec![9.0, 12.0]
     );
+}
+
+/// A payload of `len` values of the dtype `T`, with signs and magnitudes mixed.
+fn sample<T: StorageScalar>(len: usize, seed: f64) -> Vec<T> {
+    (0..len)
+        .map(|n| {
+            let x = n as f64 + seed;
+            T::from_widened_parts((1.7 * x).sin() * 3.0, (0.9 * x).cos() / 7.0)
+        })
+        .collect()
+}
+
+/// Dtype, storage form and bit patterns of a dense result.
+fn fingerprint(tensor: &IdxTensor) -> (DType, bool, Vec<DynIndex>, Vec<(u64, u64)>) {
+    fn bits<T: StorageScalar>(tensor: &IdxTensor) -> Vec<(u64, u64)> {
+        let values = tensor.dense_host_values::<T>().unwrap();
+        values
+            .iter()
+            .map(|value| {
+                let (re, im) = value.widened_parts();
+                (re.to_bits(), im.to_bits())
+            })
+            .collect()
+    }
+    let dtype = tensor.scalar_dtype().unwrap();
+    let bits = match dtype {
+        DType::F32 => bits::<f32>(tensor),
+        DType::F64 => bits::<f64>(tensor),
+        DType::C32 => bits::<Complex32>(tensor),
+        DType::C64 => bits::<Complex64>(tensor),
+        other => panic!("unexpected dtype {other:?}"),
+    };
+    let compact = matches!(tensor.storage, IdxTensorStorage::Compact(_));
+    (dtype, compact, tensor.indices().to_vec(), bits)
+}
+
+/// The kernel's result, or `None` when the operands go to the engine.
+fn outer_without_engine(lhs: &IdxTensor, rhs: &IdxTensor) -> Option<EagerTensor> {
+    let (lhs, rhs) = (lhs.as_inner().unwrap(), rhs.as_inner().unwrap());
+    let target = IdxTensor::common_eager_dtype(&[lhs.dtype(), rhs.dtype()]).unwrap();
+    super::super::vector_ops::dense_outer_payload(lhs, rhs, target).map(|result| result.unwrap())
+}
+
+/// The outer product as the engine computes it.
+fn outer_on_engine(lhs: &IdxTensor, rhs: &IdxTensor) -> IdxTensor {
+    let (a, b) =
+        IdxTensor::promote_eager_operands(lhs.as_inner().unwrap(), rhs.as_inner().unwrap())
+            .unwrap();
+    let subscripts = IdxTensor::build_binary_einsum_subscripts(
+        lhs.indices().len(),
+        &[],
+        rhs.indices().len(),
+        &[],
+    )
+    .unwrap();
+    let result = with_eager_session(a.runtime(), EngineRoute::Legacy, |session| {
+        session.einsum(&[&a, &b], &subscripts)
+    })
+    .unwrap();
+    IdxTensor::from_inner([lhs.indices(), rhs.indices()].concat(), result).unwrap()
+}
+
+/// Eager, runtime-free and compact-eager forms of one dense tensor.
+fn dense_forms<T: StorageScalar>(indices: &[DynIndex], values: &[T]) -> Vec<IdxTensor> {
+    let host = IdxTensor::from_dense_compact(indices.to_vec(), values.to_vec()).unwrap();
+    let compact = host.scale(1.0.into()).unwrap();
+    assert!(matches!(compact.storage, IdxTensorStorage::Compact(_)));
+    vec![
+        IdxTensor::from_dense(indices.to_vec(), values.to_vec()).unwrap(),
+        host,
+        compact,
+    ]
+}
+
+fn check_outer_product<A: StorageScalar, B: StorageScalar>(expected_dtype: DType) {
+    let shapes: [(&[usize], &[usize]); 10] = [
+        (&[2], &[3, 5]),
+        (&[4], &[7]),
+        (&[2, 3], &[4]),
+        (&[3, 2, 5], &[1]),
+        (&[1], &[3, 4]),
+        (&[1, 1], &[1]),
+        (&[], &[3]),
+        (&[3], &[]),
+        (&[], &[]),
+        (&[33, 5], &[17, 2]),
+    ];
+    for (lhs_dims, rhs_dims) in shapes {
+        let new_indices = |dims: &[usize]| -> Vec<DynIndex> {
+            dims.iter().map(|&d| DynIndex::new_dyn(d)).collect()
+        };
+        let (left, right) = (new_indices(lhs_dims), new_indices(rhs_dims));
+        let x = sample::<A>(lhs_dims.iter().product(), 0.3);
+        let y = sample::<B>(rhs_dims.iter().product(), 5.1);
+        for lhs in dense_forms(&left, &x) {
+            for rhs in dense_forms(&right, &y) {
+                assert!(outer_without_engine(&lhs, &rhs).is_some());
+                let public = crate::outer_product(&lhs, &rhs).unwrap();
+                assert_eq!(public.scalar_dtype().unwrap(), expected_dtype);
+                assert_eq!(
+                    fingerprint(&public),
+                    fingerprint(&outer_on_engine(&lhs, &rhs)),
+                    "{lhs_dims:?} x {rhs_dims:?}"
+                );
+                assert!(!public.tracks_grad());
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_outer_product_matches_the_engine_for_all_dtype_pairs() {
+    check_outer_product::<f64, f64>(DType::F64);
+    check_outer_product::<f64, Complex64>(DType::C64);
+    check_outer_product::<Complex64, f64>(DType::C64);
+    check_outer_product::<Complex64, Complex64>(DType::C64);
+    check_outer_product::<f32, f32>(DType::F32);
+    check_outer_product::<f32, f64>(DType::F64);
+    check_outer_product::<Complex32, f32>(DType::C32);
+    check_outer_product::<Complex32, Complex32>(DType::C32);
+    check_outer_product::<Complex32, f64>(DType::C64);
+    check_outer_product::<f32, Complex64>(DType::C64);
+}
+
+#[test]
+fn dense_outer_product_matches_the_engine_on_special_values() {
+    let (i, j) = (DynIndex::new_dyn(5), DynIndex::new_dyn(5));
+    let special = vec![0.0, -0.0, f64::INFINITY, f64::NAN, -1.5];
+    let complex: Vec<Complex64> = special
+        .iter()
+        .zip(special.iter().rev())
+        .map(|(&re, &im)| Complex64::new(re, im))
+        .collect();
+    // NaN payload bits are not part of any contract.
+    let canonical = |tensor: &IdxTensor| -> Vec<(u64, u64)> {
+        let bits = |x: f64| if x.is_nan() { f64::NAN } else { x }.to_bits();
+        let (_, _, _, values) = fingerprint(tensor);
+        values
+            .iter()
+            .map(|&(re, im)| (bits(f64::from_bits(re)), bits(f64::from_bits(im))))
+            .collect()
+    };
+    let real = IdxTensor::from_dense(vec![i.clone()], special).unwrap();
+    let complex = IdxTensor::from_dense(vec![j.clone()], complex).unwrap();
+    let real_j = real.replaceind(&i, &j).unwrap();
+    for (lhs, rhs) in [(&real, &real_j), (&real, &complex), (&complex, &real)] {
+        assert_eq!(
+            canonical(&crate::outer_product(lhs, rhs).unwrap()),
+            canonical(&outer_on_engine(lhs, rhs))
+        );
+    }
+}
+
+#[test]
+fn outer_product_leaves_other_operands_to_the_general_path() {
+    let i = DynIndex::new_dyn(2);
+    let (j, k) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let dense = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 2.0]).unwrap();
+    let probe = outer_without_engine;
+
+    // A tracked operand keeps its gradient.
+    let tracked = IdxTensor::from_dense(vec![j.clone()], vec![3.0_f64, 4.0])
+        .unwrap()
+        .enable_grad()
+        .unwrap();
+    assert!(probe(&dense, &tracked).is_none());
+    let product = crate::outer_product(&dense, &tracked).unwrap();
+    assert!(product.tracks_grad());
+    product.sum().unwrap().backward().unwrap();
+    let gradient = tracked.grad().unwrap().unwrap();
+    assert_eq!(gradient.to_vec::<f64>().unwrap(), vec![3.0, 3.0]);
+
+    // A diagonal operand keeps its axis classes.
+    let diagonal = IdxTensor::from_diag(vec![j.clone(), k], vec![3.0_f64, 4.0]).unwrap();
+    let product = crate::outer_product(&dense, &diagonal).unwrap();
+    assert_eq!(product.axis_classes(), &[0, 1, 1]);
+
+    // Operands of two contexts are refused.
+    let context = ExecutionContext::Cpu(Arc::new(
+        tensor4all_tensorbackend::CpuExecutionContext::from_backend(
+            tensor4all_tensorbackend::CpuBackend::with_threads(1).unwrap(),
+        ),
+    ));
+    let foreign = IdxTensor::from_dense_in(&context, vec![j.clone()], vec![3.0_f64, 4.0]).unwrap();
+    let host = IdxTensor::from_dense_compact(vec![i.clone()], vec![1.0_f64, 2.0]).unwrap();
+    for lhs in [&dense, &host] {
+        assert!(probe(lhs, &foreign).is_none());
+        assert!(crate::outer_product(lhs, &foreign).is_err());
+        assert!(crate::outer_product(&foreign, lhs).is_err());
+    }
+
+    // The same index twice, and an operand that repeats one of its own.
+    assert!(crate::outer_product(&dense, &dense).is_err());
+    let repeated = IdxTensor::from_dense(vec![i.clone(), j.clone()], vec![1.0_f64; 4])
+        .unwrap()
+        .replaceind(&i, &j)
+        .unwrap();
+    assert!(crate::outer_product(&dense, &repeated).is_err());
+
+    // A lazily permuted payload is not contiguous.
+    let matrix = IdxTensor::from_dense(vec![i.clone(), j.clone()], vec![1.0_f64, 2.0, 3.0, 4.0]);
+    let permuted = matrix.unwrap().permute(&[1, 0]).unwrap();
+    let scalar = IdxTensor::scalar(2.0_f64).unwrap();
+    assert!(probe(&permuted, &scalar).is_none());
+    let product = crate::outer_product(&permuted, &scalar).unwrap();
+    assert_eq!(product.to_vec::<f64>().unwrap(), vec![2.0, 6.0, 4.0, 8.0]);
+
+    // The same id at another prime level or with other tags is another index.
+    let mut tagged = i.clone();
+    tagged.tags = crate::TagSet::from_tags(&["other"]).unwrap();
+    for other in [i.prime(), tagged] {
+        let rhs = IdxTensor::from_dense(vec![other.clone()], vec![3.0_f64, 4.0]).unwrap();
+        let product = crate::outer_product(&dense, &rhs).unwrap();
+        assert_eq!(product.indices(), &[i.clone(), other]);
+        assert_eq!(product.to_vec::<f64>().unwrap(), vec![3.0, 6.0, 4.0, 8.0]);
+    }
+}
+
+fn check_scale<T: StorageScalar>(expected_dtype: DType) {
+    let shapes: [&[usize]; 5] = [&[], &[1], &[5], &[3, 4], &[37, 1, 29]];
+    for dims in shapes {
+        let indices: Vec<DynIndex> = dims.iter().map(|&d| DynIndex::new_dyn(d)).collect();
+        let values = sample::<T>(dims.iter().product(), 0.3);
+        for scalar in [
+            AnyScalar::new_complex(0.3, -1.7),
+            AnyScalar::new_complex(1.0, 0.0),
+            AnyScalar::from_value(Complex32::new(0.3, -1.7)),
+        ] {
+            for tensor in dense_forms(&indices, &values) {
+                let direct = tensor
+                    .try_dense_scale(&scalar)
+                    .expect("a dense tensor needs no engine")
+                    .unwrap();
+                assert_eq!(direct.scalar_dtype().unwrap(), expected_dtype);
+                let oracle = IdxTensor {
+                    indices: indices.clone(),
+                    storage: tensor.storage.scale_eager_payload(&scalar).unwrap(),
+                    eager_cache: IdxTensor::empty_eager_cache(),
+                };
+                assert_eq!(fingerprint(&direct), fingerprint(&oracle), "{dims:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn scale_by_a_complex_scalar_matches_the_engine_for_all_dtypes() {
+    check_scale::<f64>(DType::C64);
+    check_scale::<f32>(DType::C32);
+    check_scale::<Complex64>(DType::C64);
+    check_scale::<Complex32>(DType::C32);
+}
+
+#[test]
+fn scale_by_a_complex_scalar_leaves_other_operands_to_the_general_path() {
+    let (i, j) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let alpha = AnyScalar::new_complex(2.0, -1.0);
+    let expected = vec![Complex64::new(6.0, -3.0), Complex64::new(8.0, -4.0)];
+
+    let tracked = IdxTensor::from_dense(vec![i.clone()], vec![3.0_f64, 4.0])
+        .unwrap()
+        .enable_grad()
+        .unwrap();
+    assert!(tracked.try_dense_scale(&alpha).is_none());
+    let scaled = tracked.scale(alpha.clone()).unwrap();
+    assert!(scaled.tracks_grad());
+    assert_eq!(scaled.to_vec::<Complex64>().unwrap(), expected);
+
+    let dense = IdxTensor::from_dense(vec![i.clone()], vec![3.0_f64, 4.0]).unwrap();
+    let tracked_alpha = alpha.clone().enable_grad().unwrap();
+    assert!(dense.try_dense_scale(&tracked_alpha).is_none());
+    let scaled = dense.scale(tracked_alpha).unwrap();
+    assert!(scaled.tracks_grad());
+    assert_eq!(scaled.to_vec::<Complex64>().unwrap(), expected);
+
+    let diagonal = IdxTensor::from_diag(vec![i, j], vec![3.0_f64, 4.0]).unwrap();
+    assert!(diagonal.try_dense_scale(&alpha).is_none());
+    let scaled = diagonal.scale(alpha).unwrap();
+    assert_eq!(scaled.axis_classes(), &[0, 0]);
+}
+
+#[test]
+fn large_results_of_another_dtype_and_large_products_use_the_engine() {
+    // 2^15 Complex64 values are the largest result computed without it.
+    let small = IdxTensor::from_dense(
+        vec![DynIndex::new_dyn(1 << 15)],
+        sample::<f64>(1 << 15, 0.3),
+    );
+    let large = IdxTensor::from_dense(
+        vec![DynIndex::new_dyn(1 << 16)],
+        sample::<f64>(1 << 16, 0.3),
+    );
+    let (small, large): (IdxTensor, IdxTensor) = (small.unwrap(), large.unwrap());
+    let one =
+        IdxTensor::from_dense(vec![DynIndex::new_dyn(1)], vec![Complex64::new(0.6, -0.8)]).unwrap();
+    let alpha = AnyScalar::new_complex(0.6, -0.8);
+    assert_eq!(large.scalar_dtype().unwrap(), DType::F64);
+    for (tensor, direct) in [(&small, true), (&large, false)] {
+        assert_eq!(outer_without_engine(tensor, &one).is_some(), direct);
+        assert_eq!(tensor.try_dense_scale(&alpha).is_some(), direct);
+        // Both routes give the same values.
+        let product = crate::outer_product(tensor, &one).unwrap();
+        let scaled = tensor.scale(alpha.clone()).unwrap();
+        let expected: Vec<Complex64> = tensor
+            .to_vec::<f64>()
+            .unwrap()
+            .iter()
+            .map(|&x| Complex64::new(x, 0.0) * Complex64::new(0.6, -0.8))
+            .collect();
+        assert_eq!(product.to_vec::<Complex64>().unwrap(), expected);
+        assert_eq!(scaled.to_vec::<Complex64>().unwrap(), expected);
+    }
+    // A scaling that keeps the dtype never used the engine.
+    assert!(large.try_dense_scale(&2.0.into()).is_some());
 }

@@ -503,6 +503,51 @@ fn lpt_dispatch_heaviest_first_stable_and_bitwise_identical_across_lanes() {
     }
 }
 
+#[test]
+fn partitions_map_orders_the_patches_of_every_partition_in_one_dispatch() {
+    // Bond dimensions [1, 6] and [2, 6]: items 0 and 1 are the patches of the
+    // first partition, items 2 and 3 those of the second. The heaviest patches
+    // of both partitions start first, ties in canonical order.
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let s2 = DynIndex::new_dyn(2);
+    let partitions = [[1usize, 6], [2, 6]].map(|bond_dims| {
+        PartitionedTreeTN::from_subdomains(
+            bond_dims
+                .iter()
+                .enumerate()
+                .map(|(coord, &d)| make_state_patch(&s0, &s1, &s2, coord, d))
+                .collect(),
+        )
+        .expect("state partition")
+    });
+
+    for (lane_count, expected_order) in [
+        (1usize, vec![0usize, 1, 2, 3]),
+        (2, vec![1, 3, 2, 0]),
+        (4, vec![1, 3, 2, 0]),
+    ] {
+        let mut lanes = make_lanes(lane_count);
+        let (mapped, trace) = dispatch_trace::capture(|| {
+            PartitionedTreeTN::try_map_partitions_on_lanes(
+                &partitions,
+                |_, patch, _| Ok(patch.clone()),
+                &mut lanes,
+            )
+            .expect("try_map_partitions_on_lanes")
+        });
+        assert_eq!(trace, vec![expected_order], "lanes={lane_count}");
+        for (actual, expected) in mapped.iter().zip(&partitions) {
+            assert_partitions_bit_identical(
+                actual,
+                expected,
+                &format!("try_map_partitions lanes={lane_count}"),
+                false,
+            );
+        }
+    }
+}
+
 /// Build a 3-node chain `0 - 1 - 2` projected onto `(s0 = c0, s1 = c1)` with
 /// internal bond dimension `bond_dim`.
 fn make_two_site_state_patch(

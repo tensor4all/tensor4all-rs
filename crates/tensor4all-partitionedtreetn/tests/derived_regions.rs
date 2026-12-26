@@ -633,6 +633,20 @@ fn carries_derived_regions_on_conj_scale_and_projector_preserving_map() {
         .try_map_patches_on_lanes(|patch, _| Ok(patch.clone()), &mut l)
         .unwrap();
     assert_eq!(mapped_lanes.derived_regions(), base.derived_regions());
+    let mapped_partitions = PartitionedTreeTN::try_map_partitions_on_lanes(
+        &[
+            base.clone(),
+            base.clone().without_derived_tag(DerivedTag(42)),
+        ],
+        |_, patch, _| Ok(patch.clone()),
+        &mut l,
+    )
+    .unwrap();
+    assert_eq!(
+        mapped_partitions[0].derived_regions(),
+        base.derived_regions()
+    );
+    assert!(mapped_partitions[1].derived_regions().is_empty());
 
     // Projector-changing try_map_patches refuses rather than silently dropping
     let new_s0 = DynIndex::new_dyn(2);
@@ -738,7 +752,7 @@ fn rejects_partial_derived_overlap_and_insert_append_into_derived() {
 #[test]
 fn refuses_inner_adaptive_groups_map_rename_and_linsolve() {
     use tensor4all_partitionedtreetn::{
-        contract_adaptive, contract_adaptive_selected, partitioned_linsolve,
+        contract_adaptive, contract_adaptive_selected, linsolve_route, partitioned_linsolve,
         partitioned_linsolve_on_lanes, truncate_adaptive, truncate_adaptive_on_lanes,
         BudgetAllocation, PatchingOptions,
     };
@@ -889,7 +903,17 @@ fn refuses_inner_adaptive_groups_map_rename_and_linsolve() {
         DerivationKind::Exact,
     );
 
-    // 6. partitioned_linsolve & partitioned_linsolve_on_lanes (operator-derived and rhs-derived)
+    // 6. linsolve_route, partitioned_linsolve & partitioned_linsolve_on_lanes (operator-derived
+    // and rhs-derived)
+    for (operator, rhs) in [(&derived, &clean), (&clean, &derived)] {
+        assert_derived_err(
+            linsolve_route(operator, rhs, None, None),
+            &p1_s10,
+            DerivedTag(88),
+            "extra_holes",
+            DerivationKind::Exact,
+        );
+    }
     assert_derived_err(
         partitioned_linsolve(
             &derived,

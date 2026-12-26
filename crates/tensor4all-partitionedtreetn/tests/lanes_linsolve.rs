@@ -20,9 +20,9 @@ use tenferro_cpu::CpuEngine;
 use tensor4all_core::krylov::{CgOptions, KrylovError};
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorVectorSpace};
 use tensor4all_partitionedtreetn::{
-    partitioned_linsolve, partitioned_linsolve_on_lanes, partitioned_linsolve_on_session,
-    LinsolveRoute, PartitionedLinsolveResult, PartitionedTreeTN, PartitionedTreeTNError, Projector,
-    SubDomainTreeTN,
+    linsolve_route, partitioned_linsolve, partitioned_linsolve_on_lanes,
+    partitioned_linsolve_on_session, LinsolveRoute, PartitionedLinsolveResult, PartitionedTreeTN,
+    PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
 use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::with_default_backend;
@@ -815,6 +815,10 @@ fn global_krylov_fallback_agrees_bit_for_bit_with_serial() {
     )
     .unwrap();
     assert_eq!(serial.route, LinsolveRoute::GlobalKrylov);
+    assert_eq!(
+        linsolve_route(&op_coupled, &rhs, Some(&in_map), Some(&out_map)).unwrap(),
+        serial.route
+    );
     assert!(serial.converged);
 
     for lane_count in [1usize, 2, 4] {
@@ -1807,6 +1811,16 @@ fn patch_local_on_session_matches_lanes_bit_for_bit_and_serial() {
     )
     .unwrap();
     assert_eq!(on_session.route, LinsolveRoute::PatchLocal);
+    assert_eq!(
+        linsolve_route(
+            &case.op_diag,
+            &case.rhs,
+            Some(&case.in_map),
+            Some(&case.out_map)
+        )
+        .unwrap(),
+        on_session.route
+    );
     assert_results_bit_identical(&on_session, &on_lanes, 2);
 
     let serial = partitioned_linsolve(

@@ -156,7 +156,12 @@ impl TreeTN<IdxTensor, usize> {
     /// Compress an ordered, one-site-per-node host chain on the supplied session.
     ///
     /// A full-rank QR sweep goes towards the last node, then an SVD sweep
-    /// truncates each bond going back towards node zero. It retains singular
+    /// truncates each bond going back towards node zero, which becomes the
+    /// orthogonality center. A chain that is already recorded as unitary with
+    /// its center on node zero needs no QR sweep: the SVD sweep then goes
+    /// towards the last node, and the center ends there. Read the resulting
+    /// center from [`Self::canonical_region`]. As in [`Self::canonicalize`],
+    /// the recorded gauge is trusted and not checked. The sweep retains singular
     /// values at least `tolerance` times the largest value on their bond.
     /// `max_bond_dim` caps retained ranks. Zero tolerance retains the available
     /// SVD width up to the cap. Each bond keeps at least one direction.
@@ -217,19 +222,22 @@ impl TreeTN<IdxTensor, usize> {
         }
 
         let operation = "compress_chain_on_session";
-        self.canonicalize_impl_on_session(
-            [nodes.len() - 1],
-            CanonicalForm::Unitary,
-            operation,
-            session,
-        )?;
+        let last = nodes.len() - 1;
+        let mut steps: Vec<_> = nodes.windows(2).map(|edge| (edge[0], edge[1])).collect();
+        let center = if self.is_unitary_around_first(&steps) {
+            last
+        } else {
+            self.canonicalize_impl_on_session([last], CanonicalForm::Unitary, operation, session)?;
+            steps = steps.into_iter().rev().map(|(a, b)| (b, a)).collect();
+            0
+        };
 
-        for edge in nodes.windows(2).rev() {
+        for (source, destination) in steps {
             // With the destination bond on the right of the split, the kept
             // source factor is isometric towards the destination.
             self.sweep_edge_with_on_session(
-                edge[1],
-                edge[0],
+                source,
+                destination,
                 FactorizeAlg::SVD,
                 operation,
                 session,
@@ -256,8 +264,23 @@ impl TreeTN<IdxTensor, usize> {
                 },
             )?;
         }
-        self.set_canonical_region([0])?;
+        self.set_canonical_region([center])?;
         Ok(self)
+    }
+
+    /// Whether the recorded gauge is unitary with its center exactly on node 0
+    /// and every `(left, right)` bond in `edges` oriented towards it.
+    fn is_unitary_around_first(&self, edges: &[(NodeIndex, NodeIndex)]) -> bool {
+        self.canonical_form() == Some(CanonicalForm::Unitary)
+            && self.canonical_region().len() == 1
+            && self.canonical_region().contains(&0)
+            && edges.iter().all(|&(left, right)| {
+                self.graph
+                    .graph()
+                    .find_edge_undirected(left, right)
+                    .and_then(|(edge, _)| self.ortho_towards_node_index(edge))
+                    == Some(left)
+            })
     }
 
     fn chain_layout(&self) -> Result<Vec<ChainCore<'_>>, TreeTNOperationError> {

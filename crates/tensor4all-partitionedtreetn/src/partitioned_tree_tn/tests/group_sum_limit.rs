@@ -5,14 +5,6 @@
 
 use super::*;
 use crate::patching::add_with_patching;
-use crate::subdomain_tree_tn::EXACT_SUMS_BUILT;
-
-/// Run `operation` and count the exact sums it builds.
-fn count_sums<T>(operation: impl FnOnce() -> T) -> (T, usize) {
-    EXACT_SUMS_BUILT.with(|count| count.set(0));
-    let result = operation();
-    (result, EXACT_SUMS_BUILT.with(|count| count.get()))
-}
 
 /// The term count and estimate of a `GroupSumLimit` error.
 fn refused(result: Result<PartitionedTreeTN>) -> (usize, usize) {
@@ -27,23 +19,6 @@ fn refused(result: Result<PartitionedTreeTN>) -> (usize, usize) {
             other.map(|partition| partition.len())
         ),
     }
-}
-
-/// Keep the patches of `patches` whose `mid` coordinate is not 2, and those
-/// whose `other` coordinate is 2.
-fn without_mid_2(
-    patches: &PartitionedTreeTN,
-    mid: &DynIndex,
-    other: &DynIndex,
-) -> PartitionedTreeTN {
-    let kept = patches
-        .values()
-        .filter(|patch| {
-            patch.projector().get(mid) != Some(2) || patch.projector().get(other) == Some(2)
-        })
-        .cloned()
-        .collect();
-    PartitionedTreeTN::from_subdomains(kept).unwrap()
 }
 
 #[test]

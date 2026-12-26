@@ -361,10 +361,16 @@ fn shared_multiscale_values_are_unchanged() {
         })
         .unwrap()
         .unwrap();
-    assert_eq!(
-        patch_cores::<f64>(&patches[0]),
-        expected.0.chain_cores::<f64>(&expected.1).unwrap()
-    );
+    assert_eq!(patches[0].tree.link_dims(), expected.0.link_dims());
+    let expected_values = expected.0.contract_to_tensor().unwrap();
+    let values = patches[0]
+        .tree
+        .contract_to_tensor()
+        .unwrap()
+        .replace_indices(&patches[0].site_indices, &expected.1)
+        .unwrap();
+    let residual = expected_values.sub(&values).unwrap().maxabs().unwrap();
+    assert!(residual < 1e-12, "maxabs residual {residual:e}");
 }
 
 #[test]
