@@ -38,6 +38,9 @@ you only import other tensor4all crates. Without it, a context-free operation re
 error that asks for an execution context instead of choosing one. Code that passes a
 caller-owned `CpuExecutionContext` to the `*_in` entry points does not need the feature.
 
+If your program calls tensor4all-rs from several threads of its own, give each thread its
+own engine; see [Calling from your own threads](guides/tensor-basics.md#calling-from-your-own-threads).
+
 When working from a local checkout, use path dependencies instead. Paths are
 relative to your project's `Cargo.toml`; adjust `../tensor4all-rs` as needed:
 

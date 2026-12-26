@@ -265,3 +265,82 @@ structs. Use `.with_svd_policy(policy)` for SVD and `.with_qr_rtol(tol)` for
 QR-specific rank control. `with_max_bond_dim(n)` remains available as an
 algorithm-independent hard cap. For SVD, `result.singular_values` holds the
 retained singular values.
+
+## Calling from your own threads
+
+The context-free API runs on one process-global engine, and an engine serves one
+caller at a time. If your program starts its own threads (for example with
+`std::thread`) and calls `contract`, `factorize`, or `norm` from all of them, the
+calls wait for each other. The results are correct, but many small operations can
+take longer than on a single thread
+([#1934](https://github.com/tensor4all/tensor4all-rs/issues/1934)).
+
+Give each thread its own engine instead: create one `CpuBackend` per thread, open
+a `Session` on it, and call the `*_on_session` functions. This needs
+`tensor4all-tensorbackend` as a direct dependency.
+
+```rust
+use tensor4all_core::{
+    contract_pair_on_session, norm_on_session, IdxTensor, Index, PairwiseContractionOptions,
+};
+use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let i = Index::new_dyn(2);
+let j = Index::new_dyn(2);
+let k = Index::new_dyn(2);
+
+// One input per thread: A_n = n * identity. All threads share B, whose norm is 5.
+let inputs = (1..=4)
+    .map(|n| {
+        let n = n as f64;
+        IdxTensor::from_dense(vec![i.clone(), j.clone()], vec![n, 0.0, 0.0, n])
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+let b = IdxTensor::from_dense(vec![j, k], vec![3.0, 0.0, 0.0, 4.0])?;
+
+let norms = std::thread::scope(|scope| {
+    let handles: Vec<_> = inputs
+        .iter()
+        .map(|a| {
+            let b = &b;
+            scope.spawn(move || -> Result<f64, Box<dyn std::error::Error + Send + Sync>> {
+                // This thread's own engine. Reuse it for all work of the thread.
+                let mut backend = CpuBackend::with_threads(1)?;
+                let mut session = Session::new(backend.engine_mut());
+
+                let options = PairwiseContractionOptions::new();
+                let c = contract_pair_on_session(&mut session, a, b, options)?;
+                Ok(norm_on_session(&mut session, &c)?)
+            })
+        })
+        .collect();
+    handles
+        .into_iter()
+        .map(|handle| handle.join().expect("worker thread panicked"))
+        .collect::<Result<Vec<_>, _>>()
+})
+.map_err(|error| error.to_string())?;
+
+// norm(A_n * B) = n * norm(B)
+for (norm, expected) in norms.iter().zip([5.0, 10.0, 15.0, 20.0]) {
+    assert!((norm - expected).abs() < 1e-12);
+}
+assert_eq!(norms.len(), 4);
+# Ok(())
+# }
+```
+
+- Create the engine once per thread, not once per operation.
+- Inside the thread, use only `*_on_session` functions. A context-free call there
+  still waits for the process-global engine.
+- `CpuBackend::with_threads(n)` sets the threads of one engine. Keep the number of
+  your threads times `n` within the number of cores.
+- Tree tensor networks have the same kind of entry points, for example
+  `contraction::contract_on_session` and `TreeTN::truncate_on_session` in
+  `tensor4all-treetn`.
+
+The library's own parallel code already works this way: in the `*_on_lanes`
+functions, each lane has its own engine. Most context-free calls from Rayon worker
+threads do not wait for the process-global engine either: each runs on a temporary
+single-threaded engine.
