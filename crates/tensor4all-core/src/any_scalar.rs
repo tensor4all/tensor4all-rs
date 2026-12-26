@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Sub};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Result};
 use num_complex::{Complex32, Complex64};
@@ -108,8 +108,9 @@ fn operation_error_from_anyhow(op: &'static str, source: anyhow::Error) -> anyho
 /// Dynamic scalar compatibility wrapper for tensor4all-core.
 /// This owns a rank-0 [`IdxTensor`] so that scalar values can participate in
 /// the same eager autodiff graph as tensors while preserving the existing
-/// dynamic scalar API shape. The infallible scalar constructors retain a
-/// tensor-initialization failure for later fallible tensor or AD operations.
+/// dynamic scalar API shape. The rank-0 tensor of a plain value is built when a
+/// tensor or AD operation first needs it. If that fails, the failure is retained
+/// for later fallible tensor or AD operations.
 /// Infallible arithmetic also retains typed backend diagnostics when an eager
 /// operation fails. The result of a failed operation carries a primal-only
 /// fallback `value` and is **detached**: [`AnyScalar::tracks_grad`] is derived
@@ -118,7 +119,10 @@ fn operation_error_from_anyhow(op: &'static str, source: anyhow::Error) -> anyho
 /// return it instead of computing.
 #[derive(Clone)]
 pub struct AnyScalar {
-    tensor: std::result::Result<IdxTensor, AnyScalarTensorError>,
+    /// Empty while the scalar is an untracked value that nothing has needed as a
+    /// tensor. The tensor goes into the process-wide default runtime, so building
+    /// it later gives the same tensor. Clones share it, whichever builds it.
+    tensor: Arc<OnceLock<std::result::Result<IdxTensor, AnyScalarTensorError>>>,
     /// Holds only the four [`ScalarTensorElement`] kinds. Values arrive through
     /// [`AnyScalar::from_value`] and [`AnyScalar::from_published`] (both bound to
     /// that trait), [`AnyScalar::scalar_value_from_tensor`] (which rejects every
@@ -129,6 +133,41 @@ pub struct AnyScalar {
 }
 
 impl AnyScalar {
+    fn slot(
+        tensor: std::result::Result<IdxTensor, AnyScalarTensorError>,
+    ) -> Arc<OnceLock<std::result::Result<IdxTensor, AnyScalarTensorError>>> {
+        Arc::new(OnceLock::from(tensor))
+    }
+
+    /// The tensor slot, filled from `value` if it is empty.
+    fn tensor_slot(&self) -> &std::result::Result<IdxTensor, AnyScalarTensorError> {
+        self.tensor.get_or_init(|| match self.value {
+            ScalarValue::F32(value) => initialize_tensor(value),
+            ScalarValue::F64(value) => initialize_tensor(value),
+            ScalarValue::C32(value) => initialize_tensor(value),
+            ScalarValue::C64(value) => initialize_tensor(value),
+            // Unreachable: see the invariant on `AnyScalar::value`.
+            other => Err(AnyScalarTensorError::Initialization {
+                source: Arc::new(std::io::Error::other(format!(
+                    "unsupported AnyScalar value {other:?}"
+                ))),
+            }),
+        })
+    }
+
+    /// Return the retained failure, if any, without building a tensor.
+    fn ensure_no_error(&self) -> Result<()> {
+        match self.tensor.get() {
+            Some(Err(error)) => Err(anyhow::Error::new(error.clone())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether this is an untracked value without a tensor or a retained failure.
+    pub(crate) fn is_plain_value(&self) -> bool {
+        self.tensor.get().is_none()
+    }
+
     fn wrap_tensor(tensor: IdxTensor) -> Result<Self> {
         let dims = tensor.dims();
         anyhow::ensure!(
@@ -138,7 +177,7 @@ impl AnyScalar {
         );
         let value = Self::scalar_value_from_tensor(&tensor)?;
         Ok(Self {
-            tensor: Ok(tensor),
+            tensor: Self::slot(Ok(tensor)),
             value,
         })
     }
@@ -164,7 +203,7 @@ impl AnyScalar {
                     },
                 };
                 Self {
-                    tensor: Err(error),
+                    tensor: Self::slot(Err(error)),
                     value: fallback(),
                 }
             }
@@ -307,7 +346,7 @@ impl AnyScalar {
     /// carried only so the scalar still behaves like one.
     pub(crate) fn from_published<T: ScalarTensorElement>(value: T, tensor: IdxTensor) -> Self {
         Self {
-            tensor: Ok(tensor),
+            tensor: Self::slot(Ok(tensor)),
             value: T::scalar_value(value),
         }
     }
@@ -332,7 +371,7 @@ impl AnyScalar {
     }
 
     pub(crate) fn as_tensor(&self) -> Result<&IdxTensor> {
-        self.tensor
+        self.tensor_slot()
             .as_ref()
             .map_err(|error| anyhow::Error::new(error.clone()))
     }
@@ -368,7 +407,13 @@ impl AnyScalar {
     /// ```
     pub fn from_value<T: ScalarTensorElement>(value: T) -> Self {
         Self {
-            tensor: initialize_tensor(value),
+            // Without `global-defaults` there is no runtime for the tensor, and
+            // the fallible operations report that from the start.
+            tensor: if cfg!(feature = "global-defaults") {
+                Arc::default()
+            } else {
+                Self::slot(initialize_tensor(value))
+            },
             value: T::scalar_value(value),
         }
     }
@@ -522,7 +567,7 @@ impl AnyScalar {
     /// assert!(scalar.tracks_grad());
     /// ```
     pub fn enable_grad(self) -> std::result::Result<Self, AnyScalarError> {
-        let tensor = self.tensor.map_err(anyhow::Error::new)?;
+        let tensor = self.as_tensor()?.clone();
         Self::from_tensor(tensor.enable_grad().map_err(anyhow::Error::from)?)
             .map_err(AnyScalarError::from)
     }
@@ -545,7 +590,9 @@ impl AnyScalar {
     /// assert!(!scalar.tracks_grad());
     /// ```
     pub fn tracks_grad(&self) -> bool {
-        self.tensor.as_ref().is_ok_and(IdxTensor::tracks_grad)
+        self.tensor
+            .get()
+            .is_some_and(|tensor| tensor.as_ref().is_ok_and(IdxTensor::tracks_grad))
     }
 
     /// Returns the stored gradient, if any.
@@ -867,7 +914,7 @@ impl AnyScalar {
     /// assert_eq!(scalar.as_c64().map(|z| (z.re, z.im)), Some((3.0, 4.0)));
     /// ```
     pub fn try_conj(&self) -> std::result::Result<Self, AnyScalarError> {
-        self.as_tensor()?;
+        self.ensure_no_error()?;
         if !self.tracks_grad() {
             return Ok(Self::from_backend_scalar(self.to_backend_scalar().conj()));
         }
@@ -1041,8 +1088,8 @@ impl AnyScalar {
     }
 
     pub(crate) fn try_add(&self, rhs: &Self) -> Result<Self> {
-        self.as_tensor()?;
-        rhs.as_tensor()?;
+        self.ensure_no_error()?;
+        rhs.ensure_no_error()?;
         if !self.tracks_grad() && !rhs.tracks_grad() {
             return Ok(Self::from_backend_scalar(
                 self.to_backend_scalar() + rhs.to_backend_scalar(),
@@ -1052,8 +1099,8 @@ impl AnyScalar {
     }
 
     pub(crate) fn try_mul(&self, rhs: &Self) -> Result<Self> {
-        self.as_tensor()?;
-        rhs.as_tensor()?;
+        self.ensure_no_error()?;
+        rhs.ensure_no_error()?;
         if !self.tracks_grad() && !rhs.tracks_grad() {
             return Ok(Self::from_backend_scalar(
                 self.to_backend_scalar() * rhs.to_backend_scalar(),
@@ -1063,8 +1110,8 @@ impl AnyScalar {
     }
 
     pub(crate) fn try_div(&self, rhs: &Self) -> Result<Self> {
-        self.as_tensor()?;
-        rhs.as_tensor()?;
+        self.ensure_no_error()?;
+        rhs.ensure_no_error()?;
         if !self.tracks_grad() && !rhs.tracks_grad() {
             return Ok(Self::from_backend_scalar(
                 self.to_backend_scalar() / rhs.to_backend_scalar(),
@@ -1074,7 +1121,7 @@ impl AnyScalar {
     }
 
     pub(crate) fn try_neg(&self) -> Result<Self> {
-        self.as_tensor()?;
+        self.ensure_no_error()?;
         if !self.tracks_grad() {
             return Ok(Self::from_backend_scalar(-self.to_backend_scalar()));
         }
@@ -1082,7 +1129,7 @@ impl AnyScalar {
     }
 
     fn try_real_part(&self) -> Result<Self> {
-        self.as_tensor()?;
+        self.ensure_no_error()?;
         if !self.tracks_grad() {
             return Ok(Self::from_real(self.real()));
         }
@@ -1096,7 +1143,7 @@ impl AnyScalar {
     }
 
     fn try_imag_part(&self) -> Result<Self> {
-        self.as_tensor()?;
+        self.ensure_no_error()?;
         if !self.tracks_grad() {
             return Ok(Self::from_real(self.imag()));
         }
@@ -1115,7 +1162,7 @@ impl AnyScalar {
     }
 
     fn try_sqrt(&self) -> Result<Self> {
-        self.as_tensor()?;
+        self.ensure_no_error()?;
         if !self.tracks_grad() {
             return Ok(Self::from_backend_scalar(self.to_backend_scalar().sqrt()));
         }
@@ -1135,7 +1182,7 @@ impl AnyScalar {
     }
 
     fn try_powf(&self, exponent: f64) -> Result<Self> {
-        self.as_tensor()?;
+        self.ensure_no_error()?;
         if !self.tracks_grad() {
             return Ok(Self::from_backend_scalar(
                 self.to_backend_scalar().powf(exponent),
@@ -1165,7 +1212,7 @@ impl AnyScalar {
     }
 
     fn try_powi(&self, exponent: i32) -> Result<Self> {
-        self.as_tensor()?;
+        self.ensure_no_error()?;
         if exponent == 0 {
             if self.tracks_grad() {
                 // Build 1 as `self * 0 + 1`, rather than evaluating x^0.
