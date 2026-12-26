@@ -2424,6 +2424,7 @@ where
     reset_contract_profile();
     reset_native_einsum_profile();
 
+    validate_fit_residual_check(&options.residual_check)?;
     if !tn_a.same_topology(tn_b) {
         return Err(
             anyhow::anyhow!("TreeTNs must have the same topology for fit contraction").into(),
@@ -2433,7 +2434,6 @@ where
     if options.initial_max_bond_dim == Some(0) {
         return Err(anyhow::anyhow!("fit: initial_max_bond_dim must be at least 1").into());
     }
-    validate_fit_residual_check(&options.residual_check)?;
 
     let zipup_started = profile_enabled.then(Instant::now);
     let tn_c = tn_a.contract_zipup_impl_with_center_ops(
@@ -2517,6 +2517,7 @@ where
     reset_contract_profile();
     reset_native_einsum_profile();
 
+    validate_fit_residual_check(&options.residual_check)?;
     // Validate topologies match
     if !tn_a.same_topology(tn_b) {
         return Err(
@@ -2527,7 +2528,6 @@ where
     if options.initial_max_bond_dim == Some(0) {
         return Err(anyhow::anyhow!("fit: initial_max_bond_dim must be at least 1").into());
     }
-    validate_fit_residual_check(&options.residual_check)?;
 
     // Initialize C using the SVD-based zipup contraction while preserving
     // the input topology required by variational sweeps.

@@ -3,8 +3,8 @@
 Isolated test package for the configuration a downstream crate gets from the
 default features since
 [tensor4all-rs#1403](https://github.com/tensor4all/tensor4all-rs/issues/1403):
-`tensor4all-aci`, `tensor4all-core`, `tensor4all-itensorlike` and `tensor4all-tensorbackend` built
-with the platform CPU provider and **without** `global-defaults`, so there is no
+`tensor4all-aci`, `tensor4all-core`, `tensor4all-itensorlike`,
+`tensor4all-tensorbackend` and `tensor4all-treetn` built with the platform CPU provider and **without** `global-defaults`, so there is no
 process-global execution context.
 
 ## Why it lives here
@@ -51,4 +51,7 @@ CI runs the same command in the Lint job of `.github/workflows/CI_rs.yml`.
   refuses with `NoContext` instead of falling back to a host loop;
 - a chain of host-only storage (`IdxTensor::from_dense_compact`) refuses already
   at the read step that packs its sites (`to_vec` needs a runtime), so there is
-  no host computation a norm fallback could use.
+  no host computation a norm fallback could use;
+- the random-probe residual check of a sum fit and of a Fit on a caller's session
+  or context, and that of `square_linsolve_on_session`, run on host-only inputs
+  and return the known estimate or verdict (#1908).

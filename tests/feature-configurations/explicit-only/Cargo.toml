@@ -8,8 +8,8 @@ publish = false
 # library's dev-dependencies enable `tensor4all-core/global-defaults`, and Cargo
 # unifies features across a build, so no workspace test target can observe the
 # explicit-only configuration users get from the default features. Here core,
-# itensorlike and tensorbackend are built exactly as a downstream crate builds
-# them by default. See README.md.
+# itensorlike, tensorbackend and treetn are built exactly as a downstream crate
+# builds them by default. See README.md.
 [workspace]
 resolver = "2"
 
@@ -30,5 +30,7 @@ tensor4all-core = { path = "../../../crates/tensor4all-core" }
 tensor4all-itensorlike = { path = "../../../crates/tensor4all-itensorlike" }
 tensor4all-simplett = { path = "../../../crates/tensor4all-simplett" }
 tensor4all-tensorbackend = { path = "../../../crates/tensor4all-tensorbackend" }
+tensor4all-treetn = { path = "../../../crates/tensor4all-treetn" }
+num-complex = "0.4"
 rand = "0.9"
 rand_chacha = "0.9"

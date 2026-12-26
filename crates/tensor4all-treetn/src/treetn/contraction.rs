@@ -52,7 +52,8 @@ use tensor4all_core::{
     contract_pair_on_session, contract_with_options_on_session, factorize_in, factorize_on_session,
     validate_svd_truncation_options, AnyScalar, Canonical, DenseBudgetError, DenseElementBudget,
     FactorizeAlg, FactorizeOptions, IndexLike, PairwiseContractionOptions, SvdTruncationPolicy,
-    TensorContractionLike, TensorFactorizationLike, TensorIndex, TensorLike,
+    TensorConstructionLike, TensorContractionLike, TensorFactorizationLike, TensorIndex,
+    TensorLike,
 };
 use tensor4all_tensorbackend::ExecutionContext;
 
@@ -231,6 +232,12 @@ fn zipup_factorize_options(
 // Zip-up leaf execution strategy (issue #859 F7)
 // ---------------------------------------------------------------------------
 
+/// Column-major host values of a dense tensor, for [`LeafOps::dense_from_values`].
+pub(crate) enum DenseValues {
+    Real(Vec<f64>),
+    Complex(Vec<num_complex::Complex64>),
+}
+
 /// Per-leaf execution strategy for the contraction schedules (zip-up and fit).
 ///
 /// `GlobalLeaves` keeps every existing call site unchanged (process-global
@@ -264,6 +271,20 @@ where
     /// Build an all-ones tensor on `indices`.
     fn ones(&self, indices: &[T::Index]) -> Result<T> {
         T::ones(indices).map_err(anyhow::Error::from)
+    }
+
+    /// Build a dense tensor on `indices` from column-major host values.
+    fn dense_from_values(&self, indices: Vec<T::Index>, values: DenseValues) -> Result<T> {
+        match values {
+            DenseValues::Real(values) => T::from_dense(indices, values),
+            DenseValues::Complex(values) => T::from_dense(indices, values),
+        }
+        .map_err(anyhow::Error::from)
+    }
+
+    /// The value of a rank-zero `tensor`.
+    fn read_scalar(&self, tensor: &T) -> Result<AnyScalar> {
+        tensor.to_scalar().map_err(anyhow::Error::from)
     }
 
     /// Scale `tensor` by `scalar`.
@@ -402,7 +423,8 @@ impl SessionLeaves {
     /// Adopt an operand into the session's own eager runtime.
     ///
     /// This is an explicit **dense readback and rebuild**: the operand's dense
-    /// payload is read (`to_vec`) and reconstructed inside the context
+    /// payload is read (`dense_host_values`, which enters no runtime for the host
+    /// tensors that session operations return) and reconstructed inside the context
     /// (`from_dense_in`), so it costs the operand's dense size per leaf. It is
     /// required because the plain helpers build some intermediates - for
     /// example the singleton boundaries of `factorize_allowing_empty_side` -
@@ -424,13 +446,13 @@ impl SessionLeaves {
         let indices = tensor.external_indices().to_vec();
         if tensor.is_f64() {
             let values = tensor
-                .to_vec::<f64>()
+                .dense_host_values::<f64>()
                 .map_err(|error| anyhow::anyhow!("context adoption readback failed: {error}"))?;
             tensor4all_core::IdxTensor::from_dense_in(&self.0, indices, values)
                 .map_err(|error| anyhow::anyhow!("context adoption failed: {error}"))
         } else if tensor.is_c64() {
             let values = tensor
-                .to_vec::<num_complex::Complex64>()
+                .dense_host_values::<num_complex::Complex64>()
                 .map_err(|error| anyhow::anyhow!("context adoption readback failed: {error}"))?;
             tensor4all_core::IdxTensor::from_dense_in(&self.0, indices, values)
                 .map_err(|error| anyhow::anyhow!("context adoption failed: {error}"))
@@ -469,6 +491,36 @@ fn host_ones(indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::I
     })?;
     tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
         .map_err(anyhow::Error::from)
+}
+
+/// Build a dense tensor from host values as a runtime-free host tensor, for the
+/// same reasons as [`host_ones`].
+fn host_dense(
+    indices: Vec<tensor4all_core::DynIndex>,
+    values: DenseValues,
+) -> Result<tensor4all_core::IdxTensor> {
+    match values {
+        DenseValues::Real(values) => {
+            tensor4all_core::IdxTensor::from_dense_compact(indices, values)
+        }
+        DenseValues::Complex(values) => {
+            tensor4all_core::IdxTensor::from_dense_compact(indices, values)
+        }
+    }
+    .map_err(anyhow::Error::from)
+}
+
+/// The value of a rank-zero tensor, read on `session`.
+///
+/// `TensorConstructionLike::to_scalar` reads a runtime-free host tensor, which is
+/// what the session operations return, through the process-global runtime.
+pub(crate) fn read_scalar_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    tensor: &tensor4all_core::IdxTensor,
+) -> Result<AnyScalar> {
+    let rank = tensor.indices().len();
+    anyhow::ensure!(rank == 0, "expected a rank-zero tensor, got rank {rank}");
+    tensor4all_core::sum_on_session(session, tensor).map_err(anyhow::Error::from)
 }
 
 fn contract_all_on_session(
@@ -591,6 +643,18 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
     }
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
         host_ones(indices)
+    }
+
+    fn dense_from_values(
+        &self,
+        indices: Vec<tensor4all_core::DynIndex>,
+        values: DenseValues,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        host_dense(indices, values)
+    }
+
+    fn read_scalar(&self, tensor: &tensor4all_core::IdxTensor) -> Result<AnyScalar> {
+        read_scalar_on_session(&mut self.session.borrow_mut(), tensor)
     }
 
     fn scale(
@@ -764,6 +828,18 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
     }
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
         host_ones(indices)
+    }
+
+    fn dense_from_values(
+        &self,
+        indices: Vec<tensor4all_core::DynIndex>,
+        values: DenseValues,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        host_dense(indices, values)
+    }
+
+    fn read_scalar(&self, tensor: &tensor4all_core::IdxTensor) -> Result<AnyScalar> {
+        read_scalar_on_session(&mut self.session.borrow_mut(), tensor)
     }
 
     fn scale(
@@ -1110,6 +1186,20 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionLeaves {
     // implicit-engine sites (#1376 ratchet) for no behavioral gain.
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
         host_ones(indices)
+    }
+
+    fn dense_from_values(
+        &self,
+        indices: Vec<tensor4all_core::DynIndex>,
+        values: DenseValues,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        host_dense(indices, values)
+    }
+
+    fn read_scalar(&self, tensor: &tensor4all_core::IdxTensor) -> Result<AnyScalar> {
+        self.adopt_dense_readback(tensor)?
+            .to_scalar()
+            .map_err(anyhow::Error::from)
     }
 
     fn contract_pair(
@@ -4043,12 +4133,14 @@ fn fit_options_from(options: &ContractionOptions) -> FitContractionOptions {
 /// # Errors
 ///
 /// Returns [`TreeTNOperationError`] when the options are invalid (the shared
-/// truncation and SRC validation), when an operand does not validate against
+/// truncation, SRC and residual-check validation), when an operand does not validate against
 /// `context`, when the selected method's context-scoped twin refuses a
 /// contraction or factorization, or for the Naive method, which has no
 /// caller-owned route.
 /// Returns [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above
-/// the limit of [`SrcOptions::error_check`].
+/// the limit of [`SrcOptions::error_check`], and
+/// [`TreeTNOperationError::FitResidualCheckFailed`] when a Fit's
+/// [`ContractionOptions::residual_check`] probe reaches its `tol`.
 pub fn contract_in<V>(
     tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
     tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,

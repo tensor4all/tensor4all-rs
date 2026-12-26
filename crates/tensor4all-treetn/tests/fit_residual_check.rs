@@ -342,6 +342,10 @@ fn a_check_the_fit_cannot_run_is_refused_before_any_tensor_work() {
             options.clone(),
             start,
         ));
+        // Neither are operands of different topologies looked at.
+        let two_nodes = chain(&single_leg_sites(2), 2, 0);
+        let fit = contract_fit(&pair.a, &two_nodes, &CENTER, options.clone());
+        assert_invalid_configuration(fit);
         assert_invalid_configuration(contract_fit(&pair.a, &pair.b, &CENTER, options));
         assert_invalid_configuration(contract(
             &pair.a,

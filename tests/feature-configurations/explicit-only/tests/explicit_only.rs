@@ -364,3 +364,5 @@ fn ttcache_grouped_batch_crosses_the_gemm_threshold_without_the_global_route() {
 
 #[path = "explicit_only/hermitian_refusal.rs"]
 mod hermitian_refusal;
+#[path = "explicit_only/random_probe.rs"]
+mod random_probe;

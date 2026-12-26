@@ -13,6 +13,7 @@
 use std::hash::Hash;
 
 use anyhow::{Context, Result};
+use num_complex::Complex64;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -163,21 +164,23 @@ where
 {
     let mut rng = ChaCha8Rng::seed_from_u64(spec.seed);
     let probes = (0..spec.samples)
-        .map(|_| probe::random_probe_state(fitted, spec.rank, &mut rng))
+        .map(|_| probe::random_probe_state(fitted, spec.rank, &mut rng, leaves))
         .collect::<Result<Vec<_>>>()?;
-    let target_overlaps: Vec<AnyScalar> = match target {
+    let overlap =
+        |z: &TreeTN<T, V>, kets: &[&TreeTN<T, V>]| overlap(z, kets, leaves).map(Complex64::from);
+    let target_overlaps: Vec<Complex64> = match target {
         FitTarget::Product { a, b } => probes
             .iter()
-            .map(|z| overlap(z, &[a, b], leaves))
+            .map(|z| overlap(z, &[a, b]))
             .collect::<Result<_>>()?,
         FitTarget::Sum(terms) => {
-            let mut sums = vec![AnyScalar::new_real(0.0); probes.len()];
+            let mut sums = vec![Complex64::new(0.0, 0.0); probes.len()];
             // One term on the fitted site indices at a time, so the check holds
             // at most one extra copy of a term.
             for term in terms {
                 let term = term.reindex_site_space_like(fitted)?;
                 for (sum, z) in sums.iter_mut().zip(&probes) {
-                    *sum = &*sum + overlap(z, &[&term], leaves)?;
+                    *sum += overlap(z, &[&term])?;
                 }
             }
             sums
@@ -186,12 +189,7 @@ where
     let ratios = probes
         .iter()
         .zip(target_overlaps)
-        .map(|(z, target_overlap)| {
-            Ok(probe::probe_ratio(
-                overlap(z, &[fitted], leaves)?,
-                target_overlap,
-            ))
-        })
+        .map(|(z, target_overlap)| Ok(probe::probe_ratio(overlap(z, &[fitted])?, target_overlap)))
         .collect::<Result<Vec<f64>>>()?;
     Ok(probe::max_ratio(ratios))
 }
@@ -279,5 +277,5 @@ where
     if !environments.is_empty() {
         anyhow::bail!("overlap left unused environments");
     }
-    scalar.to_scalar().map_err(anyhow::Error::from)
+    leaves.read_scalar(&scalar)
 }
