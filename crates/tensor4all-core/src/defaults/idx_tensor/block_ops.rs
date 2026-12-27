@@ -11,9 +11,11 @@
 //! `try_orthogonalize_cgs2_complex` promises no exact agreement with the
 //! per-vector operations. For vectors of at least `LIBRARY_KERNEL_MIN_LEN`
 //! elements it uses the library kernels of [`HostVectorScalar`] in the same
-//! tiles: the dot product, and the update for complex scalars.
+//! tiles: the dot product, and the update for complex scalars. It also accepts a
+//! transposed dense host payload of the vector itself, as contractions return it,
+//! because it works on a copy anyway. The basis must be contiguous.
 //!
-//! Any operand outside that fast path (tracked AD tensors/scalars, structured
+//! Any other operand outside that fast path (tracked AD tensors/scalars, structured
 //! or diagonal storage, non-contiguous or device-resident payloads, permuted
 //! indices, duplicate indices, mismatched per-axis dimensions, mixed dtypes,
 //! mixed storage ownership or distinct eager runtimes, nonfinite inner
@@ -21,14 +23,18 @@
 //! validation, AD metadata, precision, ownership, and error semantics stay
 //! identical.
 
+use super::vector_ops::gather_strided;
 use super::{lassq_norm, IdxTensor, IdxTensorError};
 use crate::any_scalar::AnyScalar;
+use crate::IndexLike;
 use num_complex::{Complex32, Complex64};
 use num_traits::Zero;
 use std::sync::Arc;
 use tenferro::DType;
+use tenferro_tensor::{TensorView, TypedTensorView};
 use tensor4all_tensorbackend::{
-    HostVectorScalar, ScalarTensorElement, StorageScalar, VectorLengthMismatch,
+    HostVectorScalar, ScalarTensorElement, Storage, StorageKind, StorageScalar,
+    VectorLengthMismatch,
 };
 
 /// Tile length (in elements) chosen so a single `Complex64` tile (16 KiB)
@@ -52,6 +58,8 @@ trait BlockScalar: Copy + HostVectorScalar + ScalarTensorElement + StorageScalar
     fn mul_add_conj(acc: Self, lhs: Self, rhs: Self) -> Self;
     /// Compute `acc + coeff * val` with exact product grouping.
     fn mul_add(acc: Self, coeff: Self, val: Self) -> Self;
+    /// The typed view behind `view`, or `None` for another dtype.
+    fn typed_view<'a, 'v>(view: &'a TensorView<'v>) -> Option<&'a TypedTensorView<'v, Self>>;
 
     #[inline(always)]
     fn is_finite_scalar(self) -> bool {
@@ -93,6 +101,13 @@ impl BlockScalar for f32 {
     fn mul_add(acc: Self, coeff: Self, val: Self) -> Self {
         acc + (coeff * val)
     }
+
+    fn typed_view<'a, 'v>(view: &'a TensorView<'v>) -> Option<&'a TypedTensorView<'v, Self>> {
+        match view {
+            TensorView::F32(view) => Some(view),
+            _ => None,
+        }
+    }
 }
 
 impl BlockScalar for f64 {
@@ -121,6 +136,13 @@ impl BlockScalar for f64 {
     #[inline(always)]
     fn mul_add(acc: Self, coeff: Self, val: Self) -> Self {
         acc + (coeff * val)
+    }
+
+    fn typed_view<'a, 'v>(view: &'a TensorView<'v>) -> Option<&'a TypedTensorView<'v, Self>> {
+        match view {
+            TensorView::F64(view) => Some(view),
+            _ => None,
+        }
     }
 }
 
@@ -157,6 +179,13 @@ impl BlockScalar for Complex32 {
             acc.im + (coeff.re * val.im + coeff.im * val.re),
         )
     }
+
+    fn typed_view<'a, 'v>(view: &'a TensorView<'v>) -> Option<&'a TypedTensorView<'v, Self>> {
+        match view {
+            TensorView::C32(view) => Some(view),
+            _ => None,
+        }
+    }
 }
 
 impl BlockScalar for Complex64 {
@@ -191,6 +220,13 @@ impl BlockScalar for Complex64 {
             acc.re + (coeff.re * val.re - coeff.im * val.im),
             acc.im + (coeff.re * val.im + coeff.im * val.re),
         )
+    }
+
+    fn typed_view<'a, 'v>(view: &'a TensorView<'v>) -> Option<&'a TypedTensorView<'v, Self>> {
+        match view {
+            TensorView::C64(view) => Some(view),
+            _ => None,
+        }
     }
 }
 
@@ -248,21 +284,73 @@ fn collect_dense_slices<'a, T: BlockScalar>(
         return None;
     }
     let ref_slice = reference.dense_vector_slice::<T>()?;
-    let mut other_slices = Vec::with_capacity(others.len());
-    for &tensor in others {
-        if require_eager_storage && tensor.storage.eager().is_none() {
-            return None;
-        }
-        if !reference.compatible_vector_pair(tensor) {
-            return None;
-        }
-        let slice = tensor.dense_vector_slice::<T>()?;
-        if slice.len() != ref_slice.len() {
-            return None;
-        }
-        other_slices.push(slice);
+    let other_slices = collect_matching_slices(reference, others, require_eager_storage)?;
+    if other_slices
+        .iter()
+        .any(|slice| slice.len() != ref_slice.len())
+    {
+        return None;
     }
     Some((ref_slice, other_slices))
+}
+
+/// The slices of `others` in [`collect_dense_slices`], without reading
+/// `reference`'s payload.
+fn collect_matching_slices<'a, T: BlockScalar>(
+    reference: &IdxTensor,
+    others: &[&'a IdxTensor],
+    require_eager_storage: bool,
+) -> Option<Vec<&'a [T]>> {
+    let mut slices = Vec::with_capacity(others.len());
+    for &tensor in others {
+        if (require_eager_storage && tensor.storage.eager().is_none())
+            || !reference.compatible_vector_pair(tensor)
+        {
+            return None;
+        }
+        slices.push(tensor.dense_vector_slice::<T>()?);
+    }
+    Some(slices)
+}
+
+/// A column-major copy of `tensor`'s untracked, dense, eager host payload.
+///
+/// A contraction result in the caller's index order is usually a lazy
+/// transpose, which has no contiguous slice. It is gathered here without
+/// entering an engine. Structured, tracked, device-resident, and other strided
+/// payloads give `None`.
+fn copy_dense_eager_values<T: BlockScalar>(tensor: &IdxTensor) -> Option<Vec<T>> {
+    let eager = tensor.storage.eager()?;
+    if let Some(slice) = tensor.dense_vector_slice::<T>() {
+        return Some(slice.to_vec());
+    }
+    if tensor.tracks_grad()
+        || tensor.storage.storage_kind() != StorageKind::Dense
+        || !tensor.has_unique_indices()
+    {
+        return None;
+    }
+    let value = eager.value().ok()?;
+    let view = T::typed_view(value.as_tensor_view())?;
+    let dims = view.shape();
+    if !dims
+        .iter()
+        .copied()
+        .eq(tensor.indices.iter().map(IndexLike::dim))
+    {
+        return None;
+    }
+    let strides = view
+        .strides()
+        .iter()
+        .map(|&stride| usize::try_from(stride).ok())
+        .collect::<Option<Vec<_>>>()?;
+    // With the axes in memory order, a transposed payload is contiguous again.
+    // An axis of dimension one shares its stride with the next axis.
+    let mut memory_order: Vec<usize> = (0..dims.len()).collect();
+    memory_order.sort_by_key(|&axis| (strides[axis], dims[axis]));
+    let stored = view.transpose_view(&memory_order).ok()?;
+    Some(gather_strided(stored.as_slice().ok()?, dims, &strides))
 }
 
 fn collect_coefficients<T: BlockScalar>(coefficients: &[AnyScalar]) -> Option<Vec<T>> {
@@ -885,17 +973,23 @@ fn mgs2_in_place<T: BlockScalar>(out: &mut [T], basis: &[&[T]]) -> Vec<Complex64
     projections
 }
 
-fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
-    base: &IdxTensor,
-    basis: &[&IdxTensor],
-) -> Option<std::result::Result<(IdxTensor, Vec<Complex64>), IdxTensorError>> {
-    let (self_slice, basis_slices) = collect_dense_slices::<T>(base, basis, true)?;
-    let mut out = self_slice.to_vec();
-    let projections = match hermitian_cgs2_in_place(&mut out, &basis_slices) {
+/// Orthogonalize a copy of a vector against `basis`, with MGS2 near a breakdown.
+/// `copy` returns the vector's values. `None` means that the lengths differ or a
+/// result is not finite.
+#[allow(clippy::type_complexity)]
+fn orthogonalize_copy<T: BlockScalar>(
+    copy: impl Fn() -> Option<Vec<T>>,
+    basis: &[&[T]],
+) -> Option<std::result::Result<(Vec<T>, Vec<Complex64>), IdxTensorError>> {
+    let mut out = copy()?;
+    if basis.iter().any(|slice| slice.len() != out.len()) {
+        return None;
+    }
+    let projections = match hermitian_cgs2_in_place(&mut out, basis) {
         Ok(Some(projections)) => projections,
         Ok(None) => {
-            out.copy_from_slice(self_slice);
-            mgs2_in_place(&mut out, &basis_slices)
+            out = copy()?;
+            mgs2_in_place(&mut out, basis)
         }
         Err(error) => {
             return Some(Err(IdxTensorError::ShapeMismatch {
@@ -906,14 +1000,40 @@ fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
         }
     };
     let finite = |sum: &Complex64| sum.re.is_finite() && sum.im.is_finite();
-    if !projections.iter().all(finite) || !slice_all_finite(&out) {
+    (projections.iter().all(finite) && slice_all_finite(&out)).then_some(Ok((out, projections)))
+}
+
+fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
+    base: &IdxTensor,
+    basis: &[&IdxTensor],
+) -> Option<std::result::Result<(IdxTensor, Vec<Complex64>), IdxTensorError>> {
+    let basis_slices = collect_matching_slices::<T>(base, basis, true)?;
+    let orthogonalized = orthogonalize_copy(|| copy_dense_eager_values::<T>(base), &basis_slices)?;
+    Some(orthogonalized.and_then(|(out, projections)| {
+        let residual = base.publish_vector(base.indices.clone(), out)?;
+        Ok((residual, projections))
+    }))
+}
+
+/// The same for operands in runtime-free host storage. The result is host
+/// storage too, so no runtime is entered.
+fn orthogonalize_host_typed<T: BlockScalar>(
+    base: &IdxTensor,
+    basis: &[&IdxTensor],
+) -> Option<std::result::Result<(IdxTensor, Vec<Complex64>), IdxTensorError>> {
+    let is_host = |tensor: &IdxTensor| tensor.existing_compact_storage().is_some();
+    if !is_host(base) || !basis.iter().all(|tensor| is_host(tensor)) {
         return None;
     }
-    let residual = match base.publish_vector(base.indices.clone(), out) {
-        Ok(tensor) => tensor,
-        Err(err) => return Some(Err(err)),
-    };
-    Some(Ok((residual, projections)))
+    let basis_slices = collect_matching_slices::<T>(base, basis, false)?;
+    let values = base.dense_vector_slice::<T>()?;
+    let orthogonalized = orthogonalize_copy(|| Some(values.to_vec()), &basis_slices)?;
+    Some(orthogonalized.and_then(|(out, projections)| {
+        let storage =
+            Storage::from_dense_col_major(out, &base.dims()).map_err(IdxTensorError::from)?;
+        let residual = IdxTensor::from_storage(base.indices.clone(), Arc::new(storage))?;
+        Ok((residual, projections))
+    }))
 }
 
 impl IdxTensor {
@@ -1153,6 +1273,49 @@ impl IdxTensor {
         }
 
         Ok(None)
+    }
+
+    /// Whether [`Self::try_orthogonalize_cgs2_complex_host`] can take this vector
+    /// against `basis` once it has the index order of `basis`. Lets a caller decline
+    /// before it permutes the vector.
+    pub(crate) fn admits_host_block(&self, basis: &[Self]) -> bool {
+        fn admits<T: BlockScalar>(basis: &[IdxTensor]) -> bool {
+            basis.iter().all(|vector| {
+                vector.existing_compact_storage().is_some()
+                    && vector.dense_vector_slice::<T>().is_some()
+                    && vector.same_ordered_indices(&basis[0])
+            })
+        }
+        if self.tracks_grad() || self.storage.storage_kind() != StorageKind::Dense {
+            return false;
+        }
+        match self.storage.dtype() {
+            Some(DType::F64) => admits::<f64>(basis),
+            Some(DType::C64) => admits::<Complex64>(basis),
+            _ => false,
+        }
+    }
+
+    /// [`Self::try_orthogonalize_cgs2_complex_batched`] for operands in
+    /// runtime-free double-precision host storage, as explicit sessions use them.
+    /// Single precision is left to the per-vector route, which computes in double
+    /// precision.
+    ///
+    /// # Errors
+    /// Returns [`IdxTensorError`] if the result cannot be stored.
+    pub(crate) fn try_orthogonalize_cgs2_complex_host(
+        &self,
+        basis: &[&Self],
+    ) -> std::result::Result<Option<(Self, Vec<Complex64>)>, IdxTensorError> {
+        if basis.is_empty() || self.indices.is_empty() {
+            return Ok(None);
+        }
+        match self.storage.dtype() {
+            Some(DType::F64) => orthogonalize_host_typed::<f64>(self, basis),
+            Some(DType::C64) => orthogonalize_host_typed::<Complex64>(self, basis),
+            _ => None,
+        }
+        .transpose()
     }
 }
 
