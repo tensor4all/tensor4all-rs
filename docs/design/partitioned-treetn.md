@@ -147,6 +147,13 @@ caller's explicit center, copies a one-sided key unchanged, and does not bound
 the resulting error by its cutoff. Addition requires exact named topology,
 site-index assignment, and dtype compatibility.
 
+`PartitionedTreeTN::sum` (and `sum_on_lanes`) adds any number of partitions in
+one call, with the rules above for keys, layouts, and coverage. The patches that
+several terms hold under one key are summed together, not pair by pair:
+`PartitionedSumOptions::group_sum` chooses the sum of each key by its number of
+terms, and `PartitionedSumOptions::truncation` truncates it. A key held by one
+term is copied unchanged.
+
 Contraction likewise requires the two partitions to use the same named topology
 in v1; it does not call `restructure_to` or a mismatched-topology dense fallback.
 For each compatible projector pair, the ordinary partition operations
@@ -226,6 +233,7 @@ measurements on real data first.
 |---|---|---|
 | `contract`, `contract_selected`, and `_on_lanes` | contributions to one output projector | `PartitionedContractionOptions::group_sum` (`GroupSum`) |
 | `contract_adaptive`, `contract_adaptive_selected` | contributions to one output projector, before the probe truncation | `PatchingOptions::sum_engine` |
+| `sum`, `sum_on_lanes` | patches of all terms with an equal projector key | `PartitionedSumOptions::group_sum` (`GroupSum`) |
 | `add_with_patching` | input patches with an equal projector key | `PatchingOptions::sum_engine` |
 | `to_treetn_with` | every patch | its argument; `to_treetn` uses `Binary` |
 
@@ -252,7 +260,8 @@ when `group_sum` is left at its default):
 
 A plain `ContractionOptions` converts into `PartitionedContractionOptions` with
 `GroupSum::Exact(SumEngine::Binary)` and `DEFAULT_GROUP_SUM_LIMIT_BYTES`
-(4 GiB) as `group_sum_limit_bytes`, the default `PatchingOptions` shares. This
+(4 GiB) as `group_sum_limit_bytes`, the default that `PartitionedSumOptions` and
+`PatchingOptions` share. This
 limit applies to the estimated size of the exact sum (under `GroupSum::Exact`)
 or the pairwise seed upper bound (under `GroupSum::Pairwise` and
 `GroupSum::FitWithPairwiseSeed`, and under `GroupSum::ExactUpTo` for a group
@@ -412,8 +421,8 @@ leave an item site unprojected are bundled under the unprojected scheduling
 key). Every output projector then lies in a pairwise-disjoint layout, so any two
 are equal or disjoint. When the layouts are already equal or disjoint, neither
 operation refines and the result is unchanged. Refinement is not recompressed
-here. The automatic refinement in `add`, `add_truncated`, and `contract` is
-limited to `AUTOMATIC_REFINEMENT_LIMIT` (4096) atoms (#1095): the common
+here. The automatic refinement in `add`, `add_truncated`, `sum`, and `contract`
+is limited to `AUTOMATIC_REFINEMENT_LIMIT` (4096) atoms (#1095): the common
 refinement's atom count (or a lower bound already above `limit` when splitting
 stops early to avoid unbounded allocation) is checked before any patch is
 refined, and a larger refinement returns `RefinementTooLarge { atoms, limit }`.

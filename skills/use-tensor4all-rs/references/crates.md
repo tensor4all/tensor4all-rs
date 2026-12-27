@@ -243,6 +243,10 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   sum; every group is checked before any sum is built, and one above the cap
   returns `GroupSumLimit`. `to_treetn_with(engine) -> ExactSum` reports
   `used_nary` and `estimated_nary_bytes`; `to_treetn()` is `Binary`.
+  `PartitionedTreeTN::sum(&[&a, &b, &c], &center, &PartitionedSumOptions)`
+  (also `sum_on_lanes`) adds any number of partitions: `group_sum: GroupSum`
+  chooses how the patches of one key are summed, `truncation` truncates every
+  key held by two or more terms, and a key of one term is copied unchanged.
   `evaluate_batched(&indices, values)` evaluates points with the
   `TreeTN::evaluate` layout; each point goes to the patch that covers it, and
   uncovered points are zero.

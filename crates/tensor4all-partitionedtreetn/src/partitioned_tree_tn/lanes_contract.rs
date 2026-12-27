@@ -573,7 +573,8 @@ where
         if initial.is_some() {
             super::warm_start::ensure_fit_method(&options)?;
         }
-        validate_group_sum_options(group_sum, &options)?;
+        let truncation = truncation_options_from_contraction(&options);
+        validate_group_sum_options(group_sum, truncation, "contract")?;
         self.validate_contents()?;
         other.validate_contents()?;
         nonempty_templates(self, other)?;
@@ -643,7 +644,6 @@ where
                         })
                     })
             });
-        let duplicate_options = truncation_options_from_contraction(&options);
         let first_error_idx = AtomicUsize::new(usize::MAX);
         #[cfg(test)]
         let contracted_pairs = AtomicUsize::new(0);
@@ -712,11 +712,7 @@ where
                                             .max_bond_dim
                                             .is_some_and(|cap| single.max_bond_dim() > cap)
                                         {
-                                            single.truncate_on_session(
-                                                center,
-                                                duplicate_options,
-                                                session,
-                                            )?;
+                                            single.truncate_on_session(center, truncation, session)?;
                                         }
                                     }
                                     item_subdomains.push(single);
@@ -727,7 +723,7 @@ where
                             SubDomainTreeTN::ensure_group_sum_within(
                                 &terms,
                                 group_sum,
-                                &options,
+                                truncation,
                                 group_sum_limit_bytes,
                                 "contract",
                             )?;
@@ -735,7 +731,8 @@ where
                                 &terms,
                                 center,
                                 group_sum,
-                                &options,
+                                truncation,
+                                "contract",
                                 session,
                             )?;
                             item_subdomains.push(combined);

@@ -241,7 +241,8 @@ the layout depends neither on `DynIndex` allocation IDs nor on `item_sites`
 (in `contract_on_lanes`, output groups that leave an item site unprojected are
 scheduled under the unprojected key). Equal or disjoint layouts take the old
 path and are unchanged.
-`add_truncated` refines like `add`. This automatic refinement is limited to
+`add_truncated` refines like `add`, and `sum`, which adds any number of
+partitions in one call, refines all of them at once. This automatic refinement is limited to
 `AUTOMATIC_REFINEMENT_LIMIT` atoms; a larger one returns
 `PartitionedTreeTNError::RefinementTooLarge` before anything is refined, and
 callers who need it refine explicitly with `common_refinement` and `refine_to`,
