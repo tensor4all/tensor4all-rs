@@ -130,6 +130,93 @@ fn common_refinement_of_projectors_avoids_false_positive_for_covered_dim_one_spl
 }
 
 #[test]
+fn cell_counts_before_and_after_for_reproducers_and_three_level_adaptive_partitions() {
+    // Reproducer 1 (adaptive, 10+10 bits): {y0..y9=0} and {x0..x9=0}.
+    let x10: Vec<DynIndex> = (0..10).map(|_| DynIndex::new_dyn(2)).collect();
+    let y10: Vec<DynIndex> = (0..10).map(|_| DynIndex::new_dyn(2)).collect();
+    let repro1_outputs = vec![
+        Projector::from_pairs(y10.iter().map(|b| (b.clone(), 0))).unwrap(),
+        Projector::from_pairs(x10.iter().map(|b| (b.clone(), 0))).unwrap(),
+    ];
+    let repro1_before = grid_len(&fixed_projector_indices(&repro1_outputs));
+    let repro1_after = common_refinement_of_projectors(&repro1_outputs, None)
+        .unwrap()
+        .len();
+    assert_eq!((repro1_before, repro1_after), (1_048_576, 21));
+
+    // Reproducer 2 (plain contract, 13 bits on one side): {} and {x0..x12=0}.
+    let x13: Vec<DynIndex> = (0..13).map(|_| DynIndex::new_dyn(2)).collect();
+    let repro2_left = vec![
+        Projector::new(),
+        Projector::from_pairs(x13.iter().map(|b| (b.clone(), 0))).unwrap(),
+    ];
+    let repro2_before = grid_len(&fixed_projector_indices(&repro2_left));
+    let repro2_after = common_refinement_of_projectors(&repro2_left, None)
+        .unwrap()
+        .len();
+    assert_eq!((repro2_before, repro2_after), (8_192, 14));
+
+    // Three-level adaptive bisection: 8 patches on left, 8 on right (4 per k slice).
+    let x: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let y: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let bisection = |bits: &[DynIndex], keep_zero: bool| -> Vec<Projector> {
+        let a = if keep_zero { 0 } else { 1 };
+        let b = 1 - a;
+        vec![
+            Projector::from_pairs([(bits[0].clone(), b)]).unwrap(),
+            Projector::from_pairs([(bits[0].clone(), a), (bits[1].clone(), b)]).unwrap(),
+            Projector::from_pairs([
+                (bits[0].clone(), a),
+                (bits[1].clone(), a),
+                (bits[2].clone(), b),
+            ])
+            .unwrap(),
+            Projector::from_pairs([
+                (bits[0].clone(), a),
+                (bits[1].clone(), a),
+                (bits[2].clone(), a),
+            ])
+            .unwrap(),
+        ]
+    };
+    let left_k0 = bisection(&x[0..3], true);
+    let left_k1 = bisection(&x[3..6], true);
+    let right_k0 = bisection(&y[0..3], false);
+    let right_k1 = bisection(&y[3..6], false);
+    let mut outputs = Vec::new();
+    let mut left_outs = Vec::new();
+    let mut right_outs = Vec::new();
+    for (ls, rs) in [(&left_k0, &right_k0), (&left_k1, &right_k1)] {
+        for l in ls {
+            for r in rs {
+                outputs.push(l.intersection(r).unwrap());
+                left_outs.push(l.clone());
+                right_outs.push(r.clone());
+            }
+        }
+    }
+    let adaptive_before = grid_len(&fixed_projector_indices(&outputs));
+    let adaptive_after = common_refinement_of_projectors(&outputs, None)
+        .unwrap()
+        .len();
+    let side_before = grid_len(&fixed_projector_indices(&left_outs))
+        .max(grid_len(&fixed_projector_indices(&right_outs)));
+    let side_after = common_refinement_of_projectors(&left_outs, None)
+        .unwrap()
+        .len()
+        .max(
+            common_refinement_of_projectors(&right_outs, None)
+                .unwrap()
+                .len(),
+        );
+    assert_eq!((adaptive_before, adaptive_after), (4_096, 256));
+    assert_eq!((side_before, side_after), (64, 16));
+    println!(
+        "counts: repro1={repro1_before}->{repro1_after}, repro2={repro2_before}->{repro2_after}, adaptive_3lvl={adaptive_before}->{adaptive_after}, contract_3lvl_per_side={side_before}->{side_after}"
+    );
+}
+
+#[test]
 fn bounded_output_grid_handles_empty_dimension_one_and_saturating_counts() {
     assert_eq!(bounded_value_grid(&[], 1).unwrap(), vec![Projector::new()]);
     assert!(matches!(

@@ -102,9 +102,8 @@ fn bit_chain_with_values(
         .map(|_| DynIndex::new_bond(1).unwrap())
         .collect();
     let mut tensors = Vec::with_capacity(bits.len() + 1);
-    tensors.push(
-        IdxTensor::from_dense(vec![k.clone(), bonds[0].clone()], k_values.to_vec()).unwrap(),
-    );
+    tensors
+        .push(IdxTensor::from_dense(vec![k.clone(), bonds[0].clone()], k_values.to_vec()).unwrap());
     for (i, bit) in bits.iter().enumerate() {
         let mut inds = vec![bonds[i].clone(), bit.clone()];
         if i + 1 < bits.len() {
@@ -170,19 +169,18 @@ fn lane_contract_refines_unequal_depth_and_matches_serial_bit_for_bit() {
     .unwrap();
     let opts = ContractionOptions::zipup().with_max_bond_dim(4);
 
-    let serial = left.contract(&right, &0, opts.clone()).unwrap();
+    let serial = left.contract(&right, &1, opts.clone()).unwrap();
     assert_eq!(serial.len(), n_bits + 1);
 
     let mut lanes1 = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
     let on_1_lane = left
-        .contract_on_lanes(&right, &0, opts.clone(), None, &mut lanes1)
+        .contract_on_lanes(&right, &1, opts.clone(), None, &mut lanes1)
         .unwrap();
     assert_partitions_bit_identical(&on_1_lane, &serial);
 
-    let mut lanes2 =
-        TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let mut lanes2 = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
     let on_2_lanes = left
-        .contract_on_lanes(&right, &0, opts.clone(), None, &mut lanes2)
+        .contract_on_lanes(&right, &1, opts.clone(), None, &mut lanes2)
         .unwrap();
     assert_partitions_bit_identical(&on_2_lanes, &serial);
 
@@ -193,7 +191,7 @@ fn lane_contract_refines_unequal_depth_and_matches_serial_bit_for_bit() {
     let mut engine = CpuEngine::serial();
     let mut session = Session::new(&mut engine);
     let on_session = refined_left
-        .contract_selected_on_session(&right, &0, opts, &layout, &mut session)
+        .contract_selected_on_session(&right, &1, opts, &layout, &mut session)
         .unwrap();
     assert_partitions_bit_identical(&on_session, &serial);
 }
@@ -253,10 +251,12 @@ fn lane_contract_falls_back_to_full_grid_when_item_sites_needs_unprojected_index
         .unwrap();
 
     // Test both indices so the result does not depend on DynIndex ID ordering:
-    // the common refinement leaves the trailing index unprojected on the
-    // complement cell, so `contract_on_lanes` must fall back to the full grid
-    // to keep both calls succeeding with the same bits.
+    // the leading index is projected in all 3 common-refinement cells and stays
+    // on 3 patches; the trailing index is unprojected on the complement cell so
+    // `contract_on_lanes` falls back to the 4-cell Cartesian grid with the same
+    // bits as today.
     let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let mut counts = Vec::new();
     for site in [&x0, &x1] {
         let actual = left
             .contract_on_lanes(
@@ -267,7 +267,16 @@ fn lane_contract_falls_back_to_full_grid_when_item_sites_needs_unprojected_index
                 &mut lanes,
             )
             .unwrap();
-        assert_eq!(actual.len(), 4);
-        assert_partitions_bit_identical(&actual, &expected);
+        counts.push(actual.len());
+        if actual.len() == 4 {
+            assert_partitions_bit_identical(&actual, &expected);
+        } else {
+            let actual_dense = actual.to_treetn().unwrap().to_dense().unwrap();
+            let expected_dense = expected.to_treetn().unwrap().to_dense().unwrap();
+            let diff = actual_dense.sub(&expected_dense).unwrap().maxabs().unwrap();
+            assert!(diff <= 1e-12, "dense diff {diff:e}");
+        }
     }
+    counts.sort_unstable();
+    assert_eq!(counts, vec![3, 4]);
 }

@@ -289,15 +289,19 @@ fn bit_chain(k: &DynIndex, k_values: [f64; 2], bits: &[DynIndex]) -> TreeTN<IdxT
         .map(|_| DynIndex::new_bond(1).unwrap())
         .collect();
     let mut tensors = Vec::with_capacity(bits.len() + 1);
-    tensors.push(
-        IdxTensor::from_dense(vec![k.clone(), bonds[0].clone()], k_values.to_vec()).unwrap(),
-    );
+    tensors
+        .push(IdxTensor::from_dense(vec![k.clone(), bonds[0].clone()], k_values.to_vec()).unwrap());
     for (i, bit) in bits.iter().enumerate() {
         let mut inds = vec![bonds[i].clone(), bit.clone()];
         if i + 1 < bits.len() {
             inds.push(bonds[i + 1].clone());
         }
-        tensors.push(IdxTensor::from_dense(inds, vec![1.0_f64, 2.0]).unwrap());
+        let values = if bit.dim == 1 {
+            vec![1.0_f64]
+        } else {
+            vec![1.0_f64, 2.0]
+        };
+        tensors.push(IdxTensor::from_dense(inds, values).unwrap());
     }
     TreeTN::from_tensors(tensors, (0..=bits.len()).collect()).unwrap()
 }
@@ -340,15 +344,10 @@ fn adaptive_contract_refines_unequal_depth_ten_bit_partitions() {
         ..PatchingOptions::default()
     };
     let result =
-        contract_adaptive(&left, &right, &0, &ContractionOptions::zipup(), &options).unwrap();
+        contract_adaptive(&left, &right, &1, &ContractionOptions::zipup(), &options).unwrap();
     assert_eq!(result.len(), 2 * n_bits + 1);
 
-    let all_zero = Projector::from_pairs(
-        x.iter()
-            .chain(&y)
-            .map(|bit| (bit.clone(), 0)),
-    )
-    .unwrap();
+    let all_zero = Projector::from_pairs(x.iter().chain(&y).map(|bit| (bit.clone(), 0))).unwrap();
     let intersection_norm_sq = result.get(&all_zero).unwrap().norm_squared().unwrap();
     assert!(
         (intersection_norm_sq - 169.0).abs() < 1e-10,
@@ -380,11 +379,9 @@ fn adaptive_contract_equal_depth_full_domain_is_bit_identical_to_value_grid() {
     let x0 = DynIndex::new_dyn(2);
     let x1 = DynIndex::new_dyn(2);
     let left_tree = bit_chain(&k, [1.5, -2.25], &[x0.clone(), x1.clone()]);
-    let right_tree = TreeTN::from_tensors(
-        vec![IdxTensor::from_dense(vec![k.clone()], vec![3.0_f64, 5.0]).unwrap()],
-        vec![0usize],
-    )
-    .unwrap();
+    let d0 = DynIndex::new_dyn(1);
+    let d1 = DynIndex::new_dyn(1);
+    let right_tree = bit_chain(&k, [3.0, 5.0], &[d0, d1]);
     let patch = |tree: &TreeTN<IdxTensor, usize>, pairs: Vec<(DynIndex, usize)>| {
         SubDomainTreeTN::new(tree.clone(), Projector::from_pairs(pairs).unwrap()).unwrap()
     };
@@ -407,7 +404,7 @@ fn adaptive_contract_equal_depth_full_domain_is_bit_identical_to_value_grid() {
     };
 
     let actual =
-        contract_adaptive(&left, &right, &0, &ContractionOptions::zipup(), &options).unwrap();
+        contract_adaptive(&left, &right, &1, &ContractionOptions::zipup(), &options).unwrap();
     let grid = vec![
         Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 0)]).unwrap(),
         Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 1)]).unwrap(),
@@ -417,7 +414,7 @@ fn adaptive_contract_equal_depth_full_domain_is_bit_identical_to_value_grid() {
     let expected = contract_adaptive(
         &left.refine_to(&grid).unwrap(),
         &right,
-        &0,
+        &1,
         &ContractionOptions::zipup(),
         &options,
     )
@@ -447,4 +444,63 @@ fn adaptive_contract_equal_depth_full_domain_is_bit_identical_to_value_grid() {
             "bit mismatch on key {key:?}"
         );
     }
+}
+
+#[test]
+fn adaptive_contract_unequal_depth_within_limit_matches_value_grid_within_rounding() {
+    // Same unequal-depth case where patch keys differ (3 common-refinement
+    // cells vs 4 Cartesian-grid cells): dense values must match within rounding.
+    let k = DynIndex::new_dyn(2);
+    let x0 = DynIndex::new_dyn(2);
+    let x1 = DynIndex::new_dyn(2);
+    let d0 = DynIndex::new_dyn(1);
+    let d1 = DynIndex::new_dyn(1);
+    let left_tree = bit_chain(&k, [1.5, -2.25], &[x0.clone(), x1.clone()]);
+    let right_tree = bit_chain(&k, [3.0, 5.0], &[d0, d1]);
+    let patch = |tree: &TreeTN<IdxTensor, usize>, pairs: Vec<(DynIndex, usize)>| {
+        SubDomainTreeTN::new(tree.clone(), Projector::from_pairs(pairs).unwrap()).unwrap()
+    };
+    let left = PartitionedTreeTN::from_subdomains(vec![
+        patch(&left_tree, vec![(k.clone(), 0)]),
+        patch(
+            &left_tree,
+            vec![(k.clone(), 1), (x0.clone(), 0), (x1.clone(), 0)],
+        ),
+    ])
+    .unwrap();
+    let right = PartitionedTreeTN::from_subdomains(vec![
+        patch(&right_tree, vec![(k.clone(), 0)]),
+        patch(&right_tree, vec![(k.clone(), 1)]),
+    ])
+    .unwrap();
+    let options = PatchingOptions {
+        cutoff: 0.0,
+        max_bond_dim: None,
+        ..PatchingOptions::default()
+    };
+
+    let actual =
+        contract_adaptive(&left, &right, &1, &ContractionOptions::zipup(), &options).unwrap();
+    let grid = vec![
+        Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 1)]).unwrap(),
+        Projector::from_pairs([(x0.clone(), 1), (x1.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(x0.clone(), 1), (x1.clone(), 1)]).unwrap(),
+    ];
+    let old = contract_adaptive(
+        &left.refine_to(&grid).unwrap(),
+        &right,
+        &1,
+        &ContractionOptions::zipup(),
+        &options,
+    )
+    .unwrap();
+
+    assert_eq!(actual.len(), 3);
+    assert_eq!(old.len(), 4);
+    let actual_dense = actual.to_treetn().unwrap().to_dense().unwrap();
+    let old_dense = old.to_treetn().unwrap().to_dense().unwrap();
+    let scale = old_dense.maxabs().unwrap().max(1.0);
+    let diff = actual_dense.sub(&old_dense).unwrap().maxabs().unwrap();
+    assert!(diff <= 1e-12 * scale, "diff {diff:e} (scale {scale:e})");
 }

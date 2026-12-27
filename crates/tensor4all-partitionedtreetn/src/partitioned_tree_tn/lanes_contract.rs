@@ -13,8 +13,8 @@ use tensor4all_tensorbackend::explicit::Session;
 use super::lanes_map::PatchRunner;
 use super::{
     derive_contraction_coverage, ensure_covered, nonempty_templates, prepare_contraction,
-    truncation_options_from_contraction, PartitionedContractionOptions, PartitionedTreeTN,
-    AUTOMATIC_REFINEMENT_LIMIT,
+    truncation_options_from_contraction, ContractRefinementLayouts, PartitionedContractionOptions,
+    PartitionedTreeTN, AUTOMATIC_REFINEMENT_LIMIT,
 };
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
@@ -30,6 +30,11 @@ type OutputSitePositions<V> = FxHashMap<DynIndex, (V, u8, usize, usize)>;
 type LogicalKey<V> = Vec<(V, u8, usize, usize)>;
 type PairList<'a, V> = Vec<(&'a SubDomainTreeTN<V>, &'a SubDomainTreeTN<V>)>;
 type OutputGroup<'a, V> = (Projector, PairList<'a, V>);
+type RefinedContractOperands<V> = (
+    PartitionedTreeTN<V>,
+    PartitionedTreeTN<V>,
+    Option<Vec<Projector>>,
+);
 
 /// Map every uncontracted output site index to its logical `(node_name, side,
 /// axis, dim)` position across all patches of `left` and `right`.
@@ -492,9 +497,12 @@ where
         item_sites: Option<&[DynIndex]>,
         limit: usize,
         lanes: &mut TenferroLanes,
-    ) -> Result<Option<(Self, Self, Option<Vec<Projector>>)>> {
-        let Some((left_atoms, right_atoms, derived_coverage)) =
-            self.contract_refinement_layouts(other, center, item_sites, limit)?
+    ) -> Result<Option<RefinedContractOperands<V>>> {
+        let Some(ContractRefinementLayouts {
+            left: left_atoms,
+            right: right_atoms,
+            derived_coverage,
+        }) = self.contract_refinement_layouts(other, center, item_sites, limit)?
         else {
             return Ok(None);
         };

@@ -2423,8 +2423,11 @@ where
         validate_contraction_options(&options.contraction)?;
         self.validate_contents()?;
         other.validate_contents()?;
-        if let Some((left_atoms, right_atoms, derived_coverage)) =
-            self.contract_refinement_layouts(other, center, None, AUTOMATIC_REFINEMENT_LIMIT)?
+        if let Some(ContractRefinementLayouts {
+            left: left_atoms,
+            right: right_atoms,
+            derived_coverage,
+        }) = self.contract_refinement_layouts(other, center, None, AUTOMATIC_REFINEMENT_LIMIT)?
         {
             let left = self.refine_to(&left_atoms)?;
             let right = other.refine_to(&right_atoms)?;
@@ -2450,7 +2453,7 @@ where
         center: &V,
         item_sites: Option<&[DynIndex]>,
         limit: usize,
-    ) -> Result<Option<(Vec<Projector>, Vec<Projector>, Option<Vec<Projector>>)>> {
+    ) -> Result<Option<ContractRefinementLayouts>> {
         let Some((left_template, right_template, output_sites)) =
             prepare_contraction(self, other, center)?
         else {
@@ -2534,7 +2537,11 @@ where
         };
         let left_atoms = side_layout(&left_sites)?;
         let right_atoms = side_layout(&right_sites)?;
-        Ok(Some((left_atoms, right_atoms, derived_coverage)))
+        Ok(Some(ContractRefinementLayouts {
+            left: left_atoms,
+            right: right_atoms,
+            derived_coverage,
+        }))
     }
 
     /// Refine both operands if some pair output projector overlaps another
@@ -2546,14 +2553,12 @@ where
         center: &V,
         limit: usize,
     ) -> Result<Option<(Self, Self)>> {
-        let Some((left_atoms, right_atoms, _)) =
-            self.contract_refinement_layouts(other, center, None, limit)?
-        else {
+        let Some(layouts) = self.contract_refinement_layouts(other, center, None, limit)? else {
             return Ok(None);
         };
         Ok(Some((
-            self.refine_to(&left_atoms)?,
-            other.refine_to(&right_atoms)?,
+            self.refine_to(&layouts.left)?,
+            other.refine_to(&layouts.right)?,
         )))
     }
 
@@ -3227,6 +3232,14 @@ fn grid_len(indices: &[DynIndex]) -> usize {
         .fold(1usize, |len, index| len.saturating_mul(index.dim))
 }
 
+/// Per-operand refinement layouts and original derived coverage computed by
+/// [`PartitionedTreeTN::contract_refinement_layouts`].
+pub(super) struct ContractRefinementLayouts {
+    pub(super) left: Vec<Projector>,
+    pub(super) right: Vec<Projector>,
+    pub(super) derived_coverage: Option<Vec<Projector>>,
+}
+
 /// Compute the canonical common refinement of `projectors`.
 ///
 /// When `limit` is `Some(max_cells)`, accumulation and splitting stop with
@@ -3240,11 +3253,11 @@ pub(crate) fn common_refinement_of_projectors(
     // projector sets rather than of the operand or hash-map iteration order.
     let mut patches: Vec<Projector> = projectors.to_vec();
     patches.sort_by(Projector::canonical_cmp);
-    patches.dedup();
 
     // `DynIndex` equality excludes the dimension, so an identity-matching
     // index with two dimensions would otherwise enumerate different
-    // complements depending on which operand came first.
+    // complements depending on which operand came first. Deduplicate only after
+    // checking every entry's dimension.
     let mut dimensions: FxHashMap<DynIndex, usize> = FxHashMap::default();
     for patch in &patches {
         for (index, _) in patch.iter() {
@@ -3259,6 +3272,7 @@ pub(crate) fn common_refinement_of_projectors(
             }
         }
     }
+    patches.dedup();
 
     // Extra cells `piece.split_by(other)` would add without allocating them.
     // Returns `None` when the two projectors conflict.

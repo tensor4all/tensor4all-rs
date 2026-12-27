@@ -1594,9 +1594,8 @@ fn bit_chain_with_values(
         .map(|_| DynIndex::new_bond(1).unwrap())
         .collect();
     let mut tensors = Vec::with_capacity(bits.len() + 1);
-    tensors.push(
-        IdxTensor::from_dense(vec![k.clone(), bonds[0].clone()], k_values.to_vec()).unwrap(),
-    );
+    tensors
+        .push(IdxTensor::from_dense(vec![k.clone(), bonds[0].clone()], k_values.to_vec()).unwrap());
     for (i, bit) in bits.iter().enumerate() {
         let mut inds = vec![bonds[i].clone(), bit.clone()];
         if i + 1 < bits.len() {
@@ -1634,7 +1633,7 @@ fn contract_refines_unequal_depth_bit_partitions_via_common_refinement() {
     let right = layout(&right_tree, &[projector(&[(&k, 0)]), projector(&[(&k, 1)])]);
 
     let result = left
-        .contract(&right, &0, ContractionOptions::default())
+        .contract(&right, &1, ContractionOptions::default())
         .unwrap();
     assert_eq!(result.len(), n_bits + 1);
 
@@ -1700,7 +1699,12 @@ fn contract_equal_depth_full_domain_is_bit_identical_to_value_grid() {
     assert_eq!(actual.len(), expected.len());
     for (key, expected_patch) in &expected {
         let actual_patch = actual.get(key).expect("missing equal-depth output key");
-        let actual_vals = actual_patch.data().to_dense().unwrap().to_vec::<f64>().unwrap();
+        let actual_vals = actual_patch
+            .data()
+            .to_dense()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
         let expected_vals = expected_patch
             .data()
             .to_dense()
@@ -1748,5 +1752,53 @@ fn contract_refinement_preserves_derived_coverage_outside_outputs() {
     let result = left
         .contract(&right, &0, ContractionOptions::default())
         .unwrap();
-    assert_eq!(result.coverage(), Some(full_coverage.as_slice()));
+    assert_eq!(
+        sorted(result.coverage().expect("result coverage preserved")),
+        full_coverage
+    );
+}
+
+#[test]
+fn contract_unequal_depth_within_limit_matches_value_grid_within_rounding() {
+    // Two dim-2 bits with `{k=0}` and `{k=1, x0=0, x1=0}` fit inside
+    // AUTOMATIC_REFINEMENT_LIMIT. Common refinement produces 3 cells (leaving
+    // the trailing bit unprojected on the complement cell), while the old
+    // Cartesian grid produces 4, so bit-identity is impossible on the unsplit
+    // cell; the dense results must still agree within rounding.
+    let k = DynIndex::new_dyn(2);
+    let x0 = DynIndex::new_dyn(2);
+    let x1 = DynIndex::new_dyn(2);
+    let a = DynIndex::new_dyn(2);
+    let left_tree = chain(&[k.clone(), x0.clone(), x1.clone()], &a, 173);
+    let right_tree = chain(std::slice::from_ref(&k), &a, 179);
+    let left = layout(
+        &left_tree,
+        &[
+            projector(&[(&k, 0)]),
+            projector(&[(&k, 1), (&x0, 0), (&x1, 0)]),
+        ],
+    );
+    let right = layout(&right_tree, &[projector(&[(&k, 0)]), projector(&[(&k, 1)])]);
+    let options = ContractionOptions::default();
+
+    let actual = left.contract(&right, &0, options.clone()).unwrap();
+    let grid = vec![
+        projector(&[(&x0, 0), (&x1, 0)]),
+        projector(&[(&x0, 0), (&x1, 1)]),
+        projector(&[(&x0, 1), (&x1, 0)]),
+        projector(&[(&x0, 1), (&x1, 1)]),
+    ];
+    let old = left
+        .refine_to(&grid)
+        .unwrap()
+        .contract(&right, &0, options)
+        .unwrap();
+
+    assert_eq!(actual.len(), 3);
+    assert_eq!(old.len(), 4);
+    assert_close(
+        &dense_of(&actual),
+        &dense_of(&old),
+        "unequal-depth rounding",
+    );
 }
