@@ -571,6 +571,148 @@ fn einsum_reads_contracts_borrowed_inputs() {
     ));
 }
 
+#[test]
+fn einsum_reads_reuses_plans_by_labels_shapes_and_dtype() {
+    use crate::tenferro_bridge::concrete_einsum_preparation_count;
+    use num_complex::Complex64;
+
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let before = concrete_einsum_preparation_count();
+
+    check_einsum_reads_cache(&mut session, |x| x, |x: &f64| [x.to_bits(), 0]);
+    assert_eq!(concrete_einsum_preparation_count(), before + 1);
+    check_einsum_reads_cache(
+        &mut session,
+        |x| Complex64::new(x, 0.25 - x),
+        |x: &Complex64| [x.re.to_bits(), x.im.to_bits()],
+    );
+    assert_eq!(concrete_einsum_preparation_count(), before + 2);
+
+    let a = matrix();
+    let b = Tensor::from_vec_col_major(vec![2, 1], vec![0.25_f64, 0.875]).unwrap();
+    let reads = [&a, &a, &b].map(TensorRead::from_tensor);
+    session
+        .einsum_reads(&reads, &[&[0, 1], &[1, 2], &[2, 3]], &[0, 3])
+        .unwrap();
+    assert_eq!(concrete_einsum_preparation_count(), before + 3);
+
+    let reads = [&a, &a, &a].map(TensorRead::from_tensor);
+    session
+        .einsum_reads(&reads, &[&[0, 1], &[1, 2], &[2, 3]], &[3, 0])
+        .unwrap();
+    assert_eq!(concrete_einsum_preparation_count(), before + 4);
+}
+
+fn check_einsum_reads_cache<T: tenferro_tensor::TensorScalar>(
+    session: &mut Session<'_>,
+    scalar: impl Fn(f64) -> T,
+    bits: impl Fn(&T) -> [u64; 2],
+) {
+    use crate::tenferro_bridge::concrete_einsum_preparation_count;
+    use tenferro_tensor::TypedTensorView;
+
+    let values = [1.25, -2.0, 3.125, -0.5].map(scalar);
+    let a = Tensor::from_vec_col_major(vec![2, 2], values.to_vec()).unwrap();
+    let permuted = TypedTensorView::from_slice(vec![2, 2], vec![2, 1], 0, &values).unwrap();
+    let permuted = T::tensor_view(permuted);
+    assert!(!permuted.is_col_major_contiguous().unwrap());
+    let a_read = TensorRead::from_tensor(&a);
+    let subscripts: &[&[usize]] = &[&[0, 1], &[1, 2], &[2, 3]];
+    let before = concrete_einsum_preparation_count();
+    for first in [a_read.clone(), TensorRead::from_view(permuted)] {
+        let reads = [first, a_read.clone(), a_read.clone()];
+        let fresh = PreparedEinsum::prepare(&reads, subscripts, &[0, 3]).unwrap();
+        let expected = fresh.execute(session).unwrap();
+        for _ in 0..2 {
+            let actual = session.einsum_reads(&reads, subscripts, &[0, 3]).unwrap();
+            assert_eq!(actual.shape(), expected.shape());
+            assert!(actual
+                .as_slice::<T>()
+                .unwrap()
+                .iter()
+                .map(&bits)
+                .eq(expected.as_slice::<T>().unwrap().iter().map(&bits)));
+            assert_eq!(concrete_einsum_preparation_count(), before + 1);
+        }
+    }
+}
+
+#[test]
+fn einsum_reads_preserves_typed_planner_and_dtype_errors() {
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let a = matrix();
+    let b = Tensor::from_vec_col_major(vec![2, 2], vec![1.0_f32; 4]).unwrap();
+    let labels: &[&[usize]] = &[&[0, 1], &[1, 2]];
+    let reads = [&a, &a].map(TensorRead::from_tensor);
+    session.einsum_reads(&reads, labels, &[0, 2]).unwrap();
+
+    let expected = PreparedEinsum::prepare(&reads, labels, &[3]).unwrap_err();
+    let actual = session.einsum_reads(&reads, labels, &[3]).unwrap_err();
+    assert_eq!(
+        std::mem::discriminant(&actual),
+        std::mem::discriminant(&expected)
+    );
+    assert_eq!(actual.to_string(), expected.to_string());
+
+    let mixed = [&a, &b].map(TensorRead::from_tensor);
+    let expected = PreparedEinsum::prepare(&mixed, labels, &[0, 2])
+        .unwrap()
+        .execute(&mut session)
+        .unwrap_err();
+    let actual = session.einsum_reads(&mixed, labels, &[0, 2]).unwrap_err();
+    assert_eq!(
+        std::mem::discriminant(&actual),
+        std::mem::discriminant(&expected)
+    );
+    assert_eq!(actual.to_string(), expected.to_string());
+}
+
+#[test]
+fn contraction_into_reuses_a_plan_across_destinations() {
+    use crate::tenferro_bridge::concrete_einsum_preparation_count;
+    use tenferro_tensor::TensorWrite;
+
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let a = matrix();
+    let b = Tensor::from_vec_col_major(vec![2, 1], vec![0.125_f64, -0.75]).unwrap();
+    let reads = [&a, &b].map(TensorRead::from_tensor);
+    let fresh = PreparedEinsum::prepare(&reads, &[&[0, 1], &[1, 2]], &[0, 2]).unwrap();
+    let mut expected = Tensor::from_vec_col_major(vec![2, 1], vec![0.0_f64; 2]).unwrap();
+    fresh
+        .execute_into(&mut session, TensorWrite::Tensor(&mut expected))
+        .unwrap();
+
+    let before = concrete_einsum_preparation_count();
+    for fill in [f64::NAN, -7.0] {
+        let mut out = Tensor::from_vec_col_major(vec![2, 1], vec![fill; 2]).unwrap();
+        session
+            .contraction_into(&a, &[1], &b, &[0], TensorWrite::Tensor(&mut out))
+            .unwrap();
+        assert!(out
+            .as_slice::<f64>()
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(expected
+                .as_slice::<f64>()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())));
+        assert_eq!(concrete_einsum_preparation_count(), before + 1);
+    }
+
+    let mut bad = Tensor::from_vec_col_major(vec![2, 1], vec![9.0_f32; 2]).unwrap();
+    let error = session
+        .contraction_into(&a, &[1], &b, &[0], TensorWrite::Tensor(&mut bad))
+        .unwrap_err();
+    assert!(matches!(error, tenferro_einsum::Error::Tensor(_)));
+    assert_eq!(bad.as_slice::<f32>().unwrap(), &[9.0; 2]);
+    assert_eq!(concrete_einsum_preparation_count(), before + 1);
+}
+
 /// The output route writes a caller-provided destination, and reports mismatched axes
 /// typed.
 #[test]
