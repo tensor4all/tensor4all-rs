@@ -405,19 +405,21 @@ Two operations accept operands whose patch layouts differ, instead of the v1
 unchanged patch-wise sum, which keeps each operand's part that the other does not
 cover. `contract` first predicts each pair's output projector; only when two of
 them overlap without being equal does it refine each operand onto the common
-refinement of its own filtered output projectors (falling back to the Cartesian
-product for a side in `contract_on_lanes` when `item_sites` names an index that
-some common-refinement cell leaves unprojected). Every output projector then
-lies in a pairwise-disjoint layout, so any two are equal or disjoint. When the
-layouts are already equal or disjoint, neither operation refines and the result
-is unchanged. Refinement is not recompressed here. The automatic refinement in
-`add`, `add_truncated`, and `contract` is limited to
-`AUTOMATIC_REFINEMENT_LIMIT` (4096) atoms (#1095): the common refinement's atom
-count (or a count already above `limit` when splitting stops early to avoid
-unbounded allocation) is checked before any patch is refined, and a larger
-refinement returns `RefinementTooLarge { atoms, limit }`. A refined operand then
-holds at most its patch count times `limit` patches. `common_refinement` and
-`refine_to` are the explicit opt-in and are not limited.
+refinement of its own filtered output projectors ordered by logical
+`(node, side, axis)` position, so the layout is independent of `DynIndex`
+allocation IDs and `item_sites` (in `contract_on_lanes`, output groups that
+leave an item site unprojected are bundled under the unprojected scheduling
+key). Every output projector then lies in a pairwise-disjoint layout, so any two
+are equal or disjoint. When the layouts are already equal or disjoint, neither
+operation refines and the result is unchanged. Refinement is not recompressed
+here. The automatic refinement in `add`, `add_truncated`, and `contract` is
+limited to `AUTOMATIC_REFINEMENT_LIMIT` (4096) atoms (#1095): the common
+refinement's atom count (or a lower bound already above `limit` when splitting
+stops early to avoid unbounded allocation) is checked before any patch is
+refined, and a larger refinement returns `RefinementTooLarge { atoms, limit }`.
+A refined operand then holds at most its patch count times `limit` patches.
+`common_refinement` and `refine_to` are the explicit opt-in and are not
+limited.
 `contract_selected`, `contract_adaptive`, `contract_adaptive_selected`, and
 `add_with_patching` keep their exact-key behavior and do not refine.
 

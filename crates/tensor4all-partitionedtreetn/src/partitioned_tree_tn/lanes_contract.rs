@@ -1,6 +1,7 @@
 //! Fixed-layout patch-wise contraction on caller-owned scheduler lanes (#1495).
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -18,7 +19,7 @@ use super::{
 };
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
-use crate::projector::Projector;
+use crate::projector::{canonical_index_cmp, Projector};
 use crate::subdomain_tree_tn::{
     validate_group_sum_options, validate_session_contraction_options, SubDomainTreeTN,
 };
@@ -26,8 +27,9 @@ use crate::subdomain_tree_tn::{
 /// Logical position `(node_name, side, axis, dim)` of an output site index in
 /// the contraction's uncontracted site space (`side = 0` for left operand,
 /// `side = 1` for right operand), independent of `DynIndex` allocation IDs.
-type OutputSitePositions<V> = FxHashMap<DynIndex, (V, u8, usize, usize)>;
+pub(crate) type OutputSitePositions<V> = FxHashMap<DynIndex, (V, u8, usize, usize)>;
 type LogicalKey<V> = Vec<(V, u8, usize, usize)>;
+type ItemGroupKey<V> = Vec<(V, u8, usize, Option<usize>)>;
 type PairList<'a, V> = Vec<(&'a SubDomainTreeTN<V>, &'a SubDomainTreeTN<V>)>;
 type OutputGroup<'a, V> = (Projector, PairList<'a, V>);
 type RefinedContractOperands<V> = (
@@ -38,7 +40,7 @@ type RefinedContractOperands<V> = (
 
 /// Map every uncontracted output site index to its logical `(node_name, side,
 /// axis, dim)` position across all patches of `left` and `right`.
-fn output_site_positions<V>(
+pub(crate) fn output_site_positions<V>(
     left: &PartitionedTreeTN<V>,
     right: &PartitionedTreeTN<V>,
     output_sites: &[DynIndex],
@@ -53,18 +55,38 @@ where
     for (name, sites) in &left_union {
         for (axis, index) in sites.iter().enumerate() {
             if output_set.contains(index) {
-                positions.insert(index.clone(), (name.clone(), 0u8, axis, index.dim));
+                positions
+                    .entry(index.clone())
+                    .or_insert((name.clone(), 0u8, axis, index.dim));
             }
         }
     }
     for (name, sites) in &right_union {
         for (axis, index) in sites.iter().enumerate() {
             if output_set.contains(index) {
-                positions.insert(index.clone(), (name.clone(), 1u8, axis, index.dim));
+                positions
+                    .entry(index.clone())
+                    .or_insert((name.clone(), 1u8, axis, index.dim));
             }
         }
     }
     positions
+}
+
+/// Compare two output site indices by logical `(node_name, side, axis)`
+/// position, falling back to `canonical_index_cmp` only for indices absent from
+/// `positions`.
+pub(crate) fn compare_by_positions<V: Ord>(
+    positions: &OutputSitePositions<V>,
+    left: &DynIndex,
+    right: &DynIndex,
+) -> Ordering {
+    match (positions.get(left), positions.get(right)) {
+        (Some((ln, ls, la, _)), Some((rn, rs, ra, _))) => (ln, ls, la).cmp(&(rn, rs, ra)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => canonical_index_cmp(left, right),
+    }
 }
 
 /// Validate `item_sites` against the contraction's output site space and return
@@ -120,11 +142,12 @@ where
 /// - `item_sites == None`: one lane item per output projector, sorted by its
 ///   logical `(node_name, side, axis, coord)` key.
 /// - `item_sites == Some(sites)`: every site in `sites` must belong to the
-///   output site space with matching dimension and be projected by every
-///   planned output projector. Output groups sharing the projected coordinates
-///   on `sites` are bundled into one lane item; items are ordered by their
-///   sorted `(node_name, side, axis, coord)` tuple on `sites`, and output
-///   groups within each item keep their logical key order.
+///   output site space with matching dimension and (when there is at least one
+///   planned output) be projected by at least one output projector. Output groups
+///   sharing the projected coordinates on `sites` (with unprojected sites using
+///   the `None` key) are bundled into one lane item; items are ordered by their
+///   sorted `(node_name, side, axis, coord_or_none)` tuple on `sites`, and
+///   output groups within each item keep their logical key order.
 fn group_output_items<'a, V>(
     site_positions: &OutputSitePositions<V>,
     mut groups: Vec<OutputGroup<'a, V>>,
@@ -140,16 +163,20 @@ where
     };
 
     let resolved = resolve_output_item_sites(site_positions, sites)?;
-    let mut items: BTreeMap<LogicalKey<V>, Vec<OutputGroup<'a, V>>> = BTreeMap::new();
-    for group in groups {
-        let mut group_key: LogicalKey<V> = Vec::with_capacity(resolved.len());
-        for (node, side, axis, site) in &resolved {
-            let Some(coord) = group.0.get(site) else {
+    if !groups.is_empty() {
+        for (_, _, _, site) in &resolved {
+            if !groups.iter().any(|(proj, _)| proj.is_projected_at(site)) {
                 return Err(PartitionedTreeTNError::InvalidItemSites {
                     index: site.clone(),
                 });
-            };
-            group_key.push((node.clone(), *side, *axis, coord));
+            }
+        }
+    }
+    let mut items: BTreeMap<ItemGroupKey<V>, Vec<OutputGroup<'a, V>>> = BTreeMap::new();
+    for group in groups {
+        let mut group_key: ItemGroupKey<V> = Vec::with_capacity(resolved.len());
+        for (node, side, axis, site) in &resolved {
+            group_key.push((node.clone(), *side, *axis, group.0.get(site)));
         }
         items.entry(group_key).or_default().push(group);
     }
@@ -185,8 +212,10 @@ where
     /// - `Some(sites)` groups output projectors that agree on the projected
     ///   coordinates of `sites` into one lane item that runs sequentially on
     ///   one lane. Every index in `sites` must belong to the uncontracted
-    ///   output site space with matching dimension and be projected by every
-    ///   planned output projector.
+    ///   output site space with matching dimension and (when there is at least
+    ///   one planned output) be projected by at least one output projector;
+    ///   output groups that leave an item site unprojected are grouped under
+    ///   the unprojected key (`None`) without splitting or changing the layout.
     ///
     /// Results are bit-identical across 1, 2, and 4 lanes and independent of
     /// `item_sites` grouping, `item_sites` slice order, and `DynIndex`
@@ -228,8 +257,7 @@ where
     /// [`PartitionedTreeTNError::GroupSumLimit`],
     /// [`PartitionedTreeTNError::OutsideCoverage`] — as well as
     /// [`PartitionedTreeTNError::InvalidItemSites`] when `item_sites` names an
-    /// index outside the output site space or not projected by every output
-    /// group, [`PartitionedTreeTNError::LaneFanOut`] when the lane executor
+    /// index outside the output site space or projected by no output group, [`PartitionedTreeTNError::LaneFanOut`] when the lane executor
     /// fails, or [`PartitionedTreeTNError::TreeTN`] for contraction, sum,
     /// truncation, or unsupported session method (such as
     /// [`ContractionMethod::Src`](tensor4all_treetn::contraction::ContractionMethod::Src))
@@ -282,13 +310,9 @@ where
         validate_session_contraction_options(&options.contraction)?;
         self.validate_contents()?;
         other.validate_contents()?;
-        if let Some((left, right, derived_coverage)) = self.refined_for_contract_on_lanes(
-            other,
-            center,
-            item_sites,
-            AUTOMATIC_REFINEMENT_LIMIT,
-            lanes,
-        )? {
+        if let Some((left, right, derived_coverage)) =
+            self.refined_for_contract_on_lanes(other, center, AUTOMATIC_REFINEMENT_LIMIT, lanes)?
+        {
             let result = left.contract_with_selection_on_lanes(
                 &right, center, options, None, item_sites, lanes,
             )?;
@@ -494,7 +518,6 @@ where
         &self,
         other: &Self,
         center: &V,
-        item_sites: Option<&[DynIndex]>,
         limit: usize,
         lanes: &mut TenferroLanes,
     ) -> Result<Option<RefinedContractOperands<V>>> {
@@ -502,7 +525,7 @@ where
             left: left_atoms,
             right: right_atoms,
             derived_coverage,
-        }) = self.contract_refinement_layouts(other, center, item_sites, limit)?
+        }) = self.contract_refinement_layouts(other, center, limit)?
         else {
             return Ok(None);
         };

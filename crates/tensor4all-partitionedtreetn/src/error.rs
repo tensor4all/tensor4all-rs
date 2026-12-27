@@ -292,13 +292,11 @@ pub enum PartitionedTreeTNError {
          refine the operands explicitly with refine_to or use fewer projected indices"
     )]
     RefinementTooLarge {
-        /// Number of layout projectors the refinement needs (or a count already
-        /// above `limit` when splitting stops early to avoid unbounded
+        /// Number of layout projectors the refinement needs (or a lower bound
+        /// already above `limit` when splitting stops early to avoid unbounded
         /// allocation), saturating at `usize::MAX`. For `contract` this is the
-        /// per-operand common refinement (or the operand's full grid when
-        /// `contract_on_lanes` falls back for `item_sites`); for adaptive
-        /// contraction it is the common refinement of the selected overlapping
-        /// output projectors.
+        /// per-operand common refinement; for adaptive contraction it is the
+        /// common refinement of the selected overlapping output projectors.
         atoms: usize,
         /// The limit that `atoms` exceeds.
         limit: usize,

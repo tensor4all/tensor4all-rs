@@ -235,11 +235,12 @@ region that no layout projector covers. `add` refines both operands onto
 the common refinement, so each operand keeps the part of its region that the
 other does not cover. `contract` refines both operands only when two predicted
 output projectors would overlap without being equal, and then onto the common
-refinement of each operand's own filtered output projectors (falling back to the
-Cartesian product for a side in `contract_on_lanes` when `item_sites` names an
-index left unprojected by some cell of the common refinement), so any two
-outputs are equal or disjoint. Equal or disjoint layouts take the old path and
-are unchanged.
+refinement of each operand's own filtered output projectors ordered by logical
+`(node, side, axis)` position, so any two outputs are equal or disjoint and
+the layout depends neither on `DynIndex` allocation IDs nor on `item_sites`
+(in `contract_on_lanes`, output groups that leave an item site unprojected are
+scheduled under the unprojected key). Equal or disjoint layouts take the old
+path and are unchanged.
 `add_truncated` refines like `add`. This automatic refinement is limited to
 `AUTOMATIC_REFINEMENT_LIMIT` atoms; a larger one returns
 `PartitionedTreeTNError::RefinementTooLarge` before anything is refined, and
