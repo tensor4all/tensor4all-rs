@@ -1076,6 +1076,7 @@ where
 /// # Ok(())
 /// # }
 /// ```
+#[allow(clippy::type_complexity)]
 pub fn load_packed_treetns<V>(
     filepath: &str,
     name: &str,

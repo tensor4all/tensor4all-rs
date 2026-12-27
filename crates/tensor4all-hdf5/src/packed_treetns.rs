@@ -635,8 +635,10 @@ where
         let indices: Vec<DynIndex> = node.indices.iter().copied().cloned().collect();
         tensors.push(if node.is_complex {
             let values = values
-                .chunks_exact(2)
-                .map(|pair| Complex64::new(pair[0], pair[1]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[re, im]| Complex64::new(re, im))
                 .collect();
             IdxTensor::from_dense::<Complex64>(indices, values)?
         } else {
