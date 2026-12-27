@@ -8,7 +8,8 @@ This directory contains benchmark code for comparing Rust and Julia implementati
   harness is an `[[example]]` target of that package; add new harnesses there
   as examples instead of including them from a library crate's `examples/`.
   Two features are opt-in: `diagnostics` (TreeACI branch counters, used by
-  `benchmark_branch_cost`) and `hdf5` (`inspect_mps_inputs`). Every other
+  `benchmark_branch_cost`) and `hdf5` (`inspect_mps_inputs`,
+  `benchmark_packed_treetns`). Every other
   harness runs with the default feature set.
 - `julia/`: Julia benchmark code using `ITensors.jl`, `ITensorMPS.jl`, or
   `AlternatingCrossInterpolation.jl`.
@@ -53,7 +54,7 @@ feature.
 | `patched-fourier` | `benchmark_m6a_fourier`; `fourier` plus `patched_fourier_transform` (`quanticstransform/partitioned`) |
 | `legacy-comparisons` | `issue566_perf_candidates`, `issue566_perf_candidates2`; explicit SimpleTT, TCI, and TreeTN bridge comparisons |
 | `itensorlike` | `benchmark_tt_ops`; TreeTN-backed ITensors-style facade |
-| `hdf5` | `inspect_mps_inputs`; HDF5 plus the ITensors-style facade |
+| `hdf5` | `inspect_mps_inputs`, `benchmark_packed_treetns`; HDF5 plus the ITensors-style facade |
 | `diagnostics` | TreeACI branch counters (no legacy dependencies) |
 | `cuda` | `benchmark_treersi_cuda_step1` and optional CUDA mode of `benchmark_treersi_sketch`; CUDA sketch execution |
 
@@ -739,6 +740,15 @@ RAYON_NUM_THREADS=1 BLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
 T4A_MATRIX_LU_REPEATS=20 T4A_MATRIX_LU_SIZES=16,32,64,128 \
 cargo run --release -p tensor4all-benchmarks --example benchmark_matrix_lu
+```
+
+Save and load many TreeTNs in the `TreeTN` v1 and the packed HDF5 layout
+(arguments: trees, nodes, bond dimension, runs, directory for the files):
+
+```bash
+HDF5_USE_FILE_LOCKING=FALSE RAYON_NUM_THREADS=1 \
+cargo run --release -p tensor4all-benchmarks --features hdf5 \
+  --example benchmark_packed_treetns -- 600 60 2 3
 ```
 
 Inspect Julia-dumped local linsolve inputs:

@@ -39,3 +39,9 @@ tensor4all-tensorbackend = { path = "../tensor4all-tensorbackend", default-featu
 name = "test_hdf5"
 path = "tests/test_hdf5.rs"
 required-features = ["link"]
+
+[[test]]
+# Edits files through `hdf5-metno`, like `test_hdf5`.
+name = "packed_treetns_corruption"
+path = "tests/packed_treetns_corruption.rs"
+required-features = ["link"]

@@ -62,6 +62,7 @@
 //! | [`IdxTensor`] | `ITensor` | `ITensors.ITensor` |
 //! | [`TensorTrain`] | `MPS` | `ITensorMPS.MPS` |
 //! | [`TreeTN`] | `TreeTN` (tensor4all-rs schema) | — (no ITensorNetworks.jl equivalent) |
+//! | many [`TreeTN`]s | `PackedTreeTNs` (tensor4all-rs schema, [`append_packed_treetns`]) | — |
 //!
 //! Both `f64` and `Complex64` element types are supported for dense storage.
 //!
@@ -123,6 +124,7 @@ mod compat;
 mod index;
 mod itensor;
 mod mps;
+mod packed_treetns;
 mod schema;
 mod treetn;
 /// Error returned by tensor4all-hdf5 save/load operations.
@@ -685,6 +687,33 @@ fn validate_batch_group_paths<'a>(
     Ok(normalized)
 }
 
+/// Require that the group path `segments` can be created in `file`: it does not
+/// exist, and no existing ancestor holds a serialized object.
+fn require_free_group_path(
+    file: &File,
+    filepath: &str,
+    segments: &[&str],
+) -> std::result::Result<(), Hdf5Error> {
+    let joined = segments.join("/");
+    if file.link_exists(&joined) {
+        return Err(Hdf5Error::from(anyhow::anyhow!(
+            "HDF5 group {joined:?} already exists in {filepath:?}; choose a distinct group name"
+        )));
+    }
+    for depth in 1..segments.len() {
+        let ancestor_path = segments[..depth].join("/");
+        if file.link_exists(&ancestor_path) {
+            let ancestor = file.group(&ancestor_path)?;
+            if backend::attribute_exists(&ancestor, "type").map_err(Hdf5Error::from)? {
+                return Err(Hdf5Error::from(anyhow::anyhow!(
+                    "HDF5 ancestor group {ancestor_path:?} already holds a serialized object (has @type attribute); refusing to nest {joined:?} inside it"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Append multiple [`TreeTN`] objects to an HDF5 file using a single file handle.
 ///
 /// Opens `filepath` read/write once under a single `backend::hdf5_sync` lock
@@ -699,7 +728,8 @@ fn validate_batch_group_paths<'a>(
 /// write-heavy multi-hundred-tree workloads under the `TreeTN` v1 schema,
 /// single-handle batching measured ~11% slower on save (`0.90x`) due to
 /// per-node HDF5 metadata cache pressure, whereas [`load_treetns`] measured
-/// `1.65x` faster on read; write-heavy callers should prefer [`append_treetn`].
+/// `1.65x` faster on read; write-heavy callers should prefer [`append_treetn`],
+/// or [`append_packed_treetns`] when the trees need no group of their own.
 ///
 /// Calling `append_treetns(filepath, &[])` with an empty slice still opens
 /// (and creates if absent) `filepath` to validate path accessibility
@@ -770,36 +800,114 @@ where
     V: ToString + Clone + Hash + Eq + Send + Sync + Debug,
 {
     let normalized = validate_batch_group_paths(entries.iter().map(|&(name, _)| name))?;
-    let joined_paths: Vec<String> = normalized.iter().map(|segs| segs.join("/")).collect();
 
     backend::hdf5_sync(|| {
         let file = File::append(filepath)?;
 
         // Pre-validate against existing file contents before mutating anything.
-        for (segments, joined) in normalized.iter().zip(&joined_paths) {
-            if file.link_exists(joined) {
-                return Err(Hdf5Error::from(anyhow::anyhow!(
-                    "HDF5 group {joined:?} already exists in {filepath:?}; choose a distinct group name"
-                )));
-            }
-            for depth in 1..segments.len() {
-                let ancestor_path = segments[..depth].join("/");
-                if file.link_exists(&ancestor_path) {
-                    let ancestor = file.group(&ancestor_path)?;
-                    if backend::attribute_exists(&ancestor, "type").map_err(Hdf5Error::from)? {
-                        return Err(Hdf5Error::from(anyhow::anyhow!(
-                            "HDF5 ancestor group {ancestor_path:?} already holds a serialized object (has @type attribute); refusing to nest {joined:?} inside it"
-                        )));
-                    }
-                }
-            }
+        for segments in &normalized {
+            require_free_group_path(&file, filepath, segments)?;
         }
 
-        for (joined, &(_, tn)) in joined_paths.iter().zip(entries) {
-            let group = file.create_group(joined)?;
+        for (segments, &(_, tn)) in normalized.iter().zip(entries) {
+            let group = file.create_group(&segments.join("/"))?;
             treetn::write_treetn(&group, tn).map_err(Hdf5Error::from)?;
         }
         Ok(())
+    })
+}
+
+/// Append many [`TreeTN`] objects to an HDF5 file as one packed group.
+///
+/// Opens `filepath` read/write if it exists, or creates it otherwise, and
+/// writes all `entries` into the new group `name`. The group holds 16 flat
+/// datasets however many trees, nodes, and indices there are, whereas the
+/// `TreeTN` v1 schema of [`append_treetns`] creates several HDF5 objects per
+/// tensor index. Prefer this function for tens of trees or more; prefer
+/// [`append_treetn`] when each tree must be a group of its own. The schema is
+/// specific to tensor4all-rs, like `TreeTN` v1.
+///
+/// Index ids, dimensions, prime levels and tags, node names, the canonical
+/// region and form, and the bits of every `f64` and `Complex64` value are
+/// restored exactly by [`load_packed_treetns`].
+///
+/// A packed group cannot grow: append another batch under another `name`. One
+/// file can hold any number of batches beside other objects.
+///
+/// # Arguments
+///
+/// - `filepath`: path to the HDF5 file to open or create.
+/// - `name`: path of the group to create, such as `"trees"` or
+///   `"step_3/trees"`; missing parent groups are created. The root group is
+///   not allowed.
+/// - `entries`: `(tree_name, treetn)` pairs. A tree name is any text, not an
+///   HDF5 path, and must be unique within `entries`. An empty slice writes an
+///   empty batch.
+///
+/// # Returns
+///
+/// `Ok(())` once the whole batch has been written.
+///
+/// # Errors
+///
+/// Returns [`Hdf5Error`] when:
+/// - `name` is empty, refers to the root group, or contains a `..` segment; a
+///   tree name occurs twice; a node tensor is neither `f64` nor `Complex64`; or
+///   the only tag of an index is the empty string (all checked before
+///   `filepath` is opened).
+/// - The file cannot be opened or created.
+/// - The group `name` already exists, or one of its parent groups holds a
+///   serialized object (checked before the file is changed).
+/// - Reading a tensor or writing to the file fails. HDF5 writes are not
+///   transactional: an incomplete group can then remain in the file, and
+///   [`load_packed_treetns`] refuses it.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_hdf5::{append_packed_treetns, load_packed_treetns};
+/// use tensor4all_treetn::TreeTN;
+///
+/// # fn main() -> anyhow::Result<()> {
+/// let bond = DynIndex::new_dyn(2);
+/// let left = IdxTensor::from_dense(vec![DynIndex::new_dyn(1), bond.clone()], vec![1.0, 2.0])?;
+/// let right = IdxTensor::from_dense(vec![bond, DynIndex::new_dyn(1)], vec![3.0, 4.0])?;
+/// let tn = TreeTN::<IdxTensor, usize>::from_tensors(vec![left, right], vec![0, 1])?;
+///
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("packed.h5");
+/// let path = path.to_str().ok_or_else(|| anyhow::anyhow!("non-UTF-8 path"))?;
+///
+/// append_packed_treetns(path, "step_1/trees", &[("a", &tn), ("b", &tn)])?;
+/// append_packed_treetns(path, "step_2/trees", &[("a", &tn)])?;
+///
+/// let step_1 = load_packed_treetns::<usize>(path, "step_1/trees", None)?;
+/// assert_eq!(step_1.len(), 2);
+/// let (name, tree) = &step_1[1];
+/// assert_eq!(name, "b");
+/// assert_eq!(tree.edge_count(), 1);
+/// let node = tree.node_index(&1).unwrap();
+/// assert_eq!(tree.tensor(node).unwrap().to_vec::<f64>()?, vec![3.0, 4.0]);
+/// # Ok(())
+/// # }
+/// ```
+pub fn append_packed_treetns<V>(
+    filepath: &str,
+    name: &str,
+    entries: &[(&str, &TreeTN<IdxTensor, V>)],
+) -> std::result::Result<(), Hdf5Error>
+where
+    V: ToString + Clone + Hash + Eq + Send + Sync + Debug,
+{
+    let segments = normalize_group_path(name)?;
+    let tables = packed_treetns::PackedTables::from_trees(entries)?;
+
+    backend::hdf5_sync(|| {
+        let file = File::append(filepath)?;
+        require_free_group_path(&file, filepath, &segments)?;
+        let group = file.create_group(&segments.join("/"))?;
+        packed_treetns::write_packed_treetns(&group, &tables, entries).map_err(Hdf5Error::from)
     })
 }
 
@@ -905,5 +1013,82 @@ where
             result.push(treetn::read_treetn(&group).map_err(Hdf5Error::from)?);
         }
         Ok(result)
+    })
+}
+
+/// Load trees from a packed group written by [`append_packed_treetns`].
+///
+/// Opens `filepath` once in read-only mode. The tables that describe the batch
+/// are read and checked in full; tensor values are read for the requested
+/// trees only, with one read per tree.
+///
+/// # Arguments
+///
+/// - `filepath`: path to the HDF5 file to open.
+/// - `name`: path of the packed group.
+/// - `tree_names`: names of the trees to load, or `None` for every tree.
+///
+/// # Returns
+///
+/// `(tree_name, treetn)` pairs: in the order of `tree_names`, or in the order
+/// in which the batch was written when `tree_names` is `None`.
+///
+/// # Errors
+///
+/// Returns [`Hdf5Error`] when:
+/// - The file or the group cannot be opened, or the group is not a
+///   `PackedTreeTNs` group of version 1.
+/// - The batch has no tree of a requested name.
+/// - The group is incomplete or inconsistent: a dataset is missing, has another
+///   element type, or is longer than what the file stores; an offset or a row
+///   number is out of range; or a shape does not match its stored values. These
+///   checks precede any allocation of the declared size. Copies rewritten with
+///   compression fail them too.
+/// - A stored node name fails to parse as `V`, or the stored tensors do not
+///   form a consistent tree.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_hdf5::{append_packed_treetns, load_packed_treetns};
+/// use tensor4all_treetn::TreeTN;
+///
+/// # fn main() -> anyhow::Result<()> {
+/// let one_node_tree = |value: f64| -> anyhow::Result<TreeTN<IdxTensor, usize>> {
+///     let tensor = IdxTensor::from_dense(vec![DynIndex::new_dyn(1)], vec![value])?;
+///     Ok(TreeTN::from_tensors(vec![tensor], vec![0])?)
+/// };
+/// let (a, b, c) = (one_node_tree(1.0)?, one_node_tree(2.0)?, one_node_tree(3.0)?);
+///
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("load_packed.h5");
+/// let path = path.to_str().ok_or_else(|| anyhow::anyhow!("non-UTF-8 path"))?;
+/// append_packed_treetns(path, "trees", &[("a", &a), ("b", &b), ("c", &c)])?;
+///
+/// let chosen = load_packed_treetns::<usize>(path, "trees", Some(&["c", "a"]))?;
+/// let mut values = Vec::new();
+/// for (name, tree) in &chosen {
+///     let node = tree.node_index(&0).unwrap();
+///     values.push((name.as_str(), tree.tensor(node).unwrap().to_vec::<f64>()?));
+/// }
+/// assert_eq!(values, vec![("c", vec![3.0]), ("a", vec![1.0])]);
+/// # Ok(())
+/// # }
+/// ```
+pub fn load_packed_treetns<V>(
+    filepath: &str,
+    name: &str,
+    tree_names: Option<&[&str]>,
+) -> std::result::Result<Vec<(String, TreeTN<IdxTensor, V>)>, Hdf5Error>
+where
+    V: FromStr + Ord + Clone + Hash + Eq + Send + Sync + Debug,
+    V::Err: std::fmt::Display,
+{
+    backend::hdf5_sync(|| {
+        let file = File::open(filepath)?;
+        let group = file.group(name)?;
+        packed_treetns::read_packed_treetns(&group, file.size(), tree_names)
+            .map_err(Hdf5Error::from)
     })
 }
