@@ -102,7 +102,7 @@ impl<'a> NativeTensorReadInput<'a> {
     }
 }
 
-#[cfg(all(test, feature = "global-defaults"))]
+#[cfg(test)]
 use std::cell::Cell;
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
@@ -132,31 +132,30 @@ struct NativeEinsumProfileEntry {
     total_time: Duration,
 }
 
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct ConcreteEinsumSignature {
+    operands: Vec<(Vec<usize>, DType)>,
+    subscripts: EinsumSubscripts,
+}
+
 /// Entries kept before the cache is cleared. Real workloads cycle through
 /// hundreds to a few thousand distinct contraction signatures (#891: a
 /// 400-shape QTT cycle re-prepared every plan at 256), so the bound sits above
 /// that working set while still capping the per-thread cache.
 const CONCRETE_EINSUM_PLAN_CACHE_CAPACITY: usize = 4096;
 
-/// One parsed einsum expression, shared by every plan built from the same string.
-#[derive(Debug)]
-struct NativeEinsumSpec {
-    subscripts: Subscripts,
-    einsum_subscripts: EinsumSubscripts,
-}
-
 /// Distinct expression strings kept before the cache is cleared. The string form is used with
 /// literal expressions, so the working set is a few dozen entries.
 const NATIVE_EINSUM_SPEC_CACHE_CAPACITY: usize = 1024;
 
 thread_local! {
-    static NATIVE_EINSUM_SPEC_CACHE: RefCell<HashMap<String, Arc<NativeEinsumSpec>>> =
+    static NATIVE_EINSUM_SPEC_CACHE: RefCell<HashMap<String, Arc<EinsumSubscripts>>> =
         RefCell::new(HashMap::new());
     static NATIVE_EINSUM_PROFILE_STATE: RefCell<HashMap<NativeEinsumSignature, NativeEinsumProfileEntry>> =
         RefCell::new(HashMap::new());
     static NATIVE_EINSUM_TRACE_STATE: RefCell<HashSet<NativeEinsumSignature>> =
         RefCell::new(HashSet::new());
-    static CONCRETE_EINSUM_PLAN_CACHE: RefCell<HashMap<NativeEinsumSignature, Arc<ConcreteEinsumPlan>>> =
+    static CONCRETE_EINSUM_PLAN_CACHE: RefCell<HashMap<ConcreteEinsumSignature, Arc<ConcreteEinsumPlan>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -201,29 +200,8 @@ fn concrete_einsum_dtype_supported(dtype: DType) -> bool {
     matches!(dtype, DType::F32 | DType::F64 | DType::C32 | DType::C64)
 }
 
-fn concrete_einsum_signature(
-    inputs: &[TensorRead<'_>],
-    subscripts: &Subscripts,
-) -> NativeEinsumSignature {
-    // ConcreteEinsumPlan owns only dtype, shape, labels, and its contraction
-    // tree. Per-call TensorRead strides are validated and consumed at execute.
-    NativeEinsumSignature {
-        path: NativeEinsumPath::Borrowed,
-        operands: inputs
-            .iter()
-            .zip(subscripts.inputs.iter())
-            .map(|(tensor, ids)| NativeOperandSignature {
-                shape: tensor.shape().to_vec(),
-                ids: ids.clone(),
-                dtype: tensor.dtype(),
-            })
-            .collect(),
-        output_ids: subscripts.output.clone(),
-    }
-}
-
 /// Parse an einsum expression once per distinct string on this thread.
-fn cached_native_einsum_spec(subscripts: &str) -> Result<Arc<NativeEinsumSpec>> {
+fn cached_native_einsum_spec(subscripts: &str) -> Result<Arc<EinsumSubscripts>> {
     if let Some(spec) =
         NATIVE_EINSUM_SPEC_CACHE.with(|cache| cache.borrow().get(subscripts).cloned())
     {
@@ -231,10 +209,7 @@ fn cached_native_einsum_spec(subscripts: &str) -> Result<Arc<NativeEinsumSpec>> 
     }
     let parsed = Subscripts::parse(subscripts)
         .map_err(|error| anyhow!("invalid einsum subscripts '{subscripts}': {error}"))?;
-    let spec = Arc::new(NativeEinsumSpec {
-        einsum_subscripts: EinsumSubscripts::from(&parsed),
-        subscripts: parsed,
-    });
+    let spec = Arc::new(EinsumSubscripts::from(parsed));
     NATIVE_EINSUM_SPEC_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() >= NATIVE_EINSUM_SPEC_CACHE_CAPACITY {
@@ -245,22 +220,32 @@ fn cached_native_einsum_spec(subscripts: &str) -> Result<Arc<NativeEinsumSpec>> 
     Ok(spec)
 }
 
-fn cached_concrete_einsum_plan(
+/// Reuse a default-options plan across calls on this thread. Strides and the
+/// destination are validated and consumed at execution time.
+pub(crate) fn cached_concrete_einsum_plan(
     inputs: &[TensorRead<'_>],
-    subscripts: &Subscripts,
-    einsum_subscripts: &EinsumSubscripts,
-) -> Result<Arc<ConcreteEinsumPlan>> {
-    let signature = concrete_einsum_signature(inputs, subscripts);
+    subscripts: &EinsumSubscripts,
+) -> tenferro_einsum::Result<Arc<ConcreteEinsumPlan>> {
+    let signature = ConcreteEinsumSignature {
+        operands: inputs
+            .iter()
+            .map(|tensor| (tensor.shape().to_vec(), tensor.dtype()))
+            .collect(),
+        subscripts: subscripts.clone(),
+    };
     if let Some(plan) =
         CONCRETE_EINSUM_PLAN_CACHE.with(|cache| cache.borrow().get(&signature).cloned())
     {
         return Ok(plan);
     }
 
-    let plan = Arc::new(
-        ConcreteEinsumPlan::prepare(inputs, einsum_subscripts, &EinsumOptions::default())
-            .map_err(|error| anyhow!("native einsum session plan preparation failed: {error}"))?,
-    );
+    #[cfg(test)]
+    CONCRETE_EINSUM_PREPARATIONS.with(|count| count.set(count.get() + 1));
+    let plan = Arc::new(ConcreteEinsumPlan::prepare(
+        inputs,
+        subscripts,
+        &EinsumOptions::default(),
+    )?);
     CONCRETE_EINSUM_PLAN_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         // ponytail: bounded clear-on-full cache; use an LRU only if shape churn is measured.
@@ -272,8 +257,18 @@ fn cached_concrete_einsum_plan(
     Ok(plan)
 }
 
-#[cfg(all(test, feature = "global-defaults"))]
-fn reset_concrete_einsum_plan_cache() {
+#[cfg(test)]
+thread_local! {
+    static CONCRETE_EINSUM_PREPARATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn concrete_einsum_preparation_count() -> usize {
+    CONCRETE_EINSUM_PREPARATIONS.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_concrete_einsum_plan_cache() {
     CONCRETE_EINSUM_PLAN_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
@@ -782,20 +777,20 @@ fn cached_einsum_native_reads(
     subscripts: &Subscripts,
 ) -> Result<NativeTensor> {
     let einsum_subscripts = EinsumSubscripts::from(subscripts);
-    execute_native_einsum_reads(ctx, inputs, subscripts, &einsum_subscripts)
+    execute_native_einsum_reads(ctx, inputs, &einsum_subscripts)
 }
 
 fn execute_native_einsum_reads(
     ctx: &CpuExecutionContext,
     inputs: &[TensorRead<'_>],
-    subscripts: &Subscripts,
     einsum_subscripts: &EinsumSubscripts,
 ) -> Result<NativeTensor> {
     if inputs.first().is_some_and(|first| {
         concrete_einsum_dtype_supported(first.dtype())
             && inputs.iter().all(|input| input.dtype() == first.dtype())
     }) {
-        let plan = cached_concrete_einsum_plan(inputs, subscripts, einsum_subscripts)?;
+        let plan = cached_concrete_einsum_plan(inputs, einsum_subscripts)
+            .map_err(|error| anyhow!("native einsum session plan preparation failed: {error}"))?;
         // The plan reports `tenferro_einsum::Error`, so the session-entry
         // rejection is mapped here rather than through the tenferro-tensor-typed
         // session helper.
@@ -849,7 +844,8 @@ pub(crate) fn einsum_native_reads_on(
     let execute = |exec: &mut dyn tenferro_tensor::Engine,
                    reads: &[TensorRead<'_>]|
      -> Result<NativeTensor> {
-        cached_concrete_einsum_plan(reads, subscripts, &einsum_subscripts)?
+        cached_concrete_einsum_plan(reads, &einsum_subscripts)
+            .map_err(|error| anyhow!("native einsum session plan preparation failed: {error}"))?
             .execute(reads, exec)
             .map_err(|error| anyhow!("native einsum execution failed: {error}"))
     };
@@ -1579,7 +1575,7 @@ pub fn einsum_native_subscripts(
 /// ```
 #[derive(Debug)]
 pub struct NativeEinsumPlan {
-    spec: Arc<NativeEinsumSpec>,
+    spec: Arc<EinsumSubscripts>,
 }
 
 impl NativeEinsumPlan {
@@ -1668,16 +1664,16 @@ impl NativeEinsumPlan {
         inputs: &[TensorRead<'_>],
     ) -> Result<NativeTensor> {
         ensure!(
-            self.spec.subscripts.inputs.len() == inputs.len(),
+            self.spec.inputs.len() == inputs.len(),
             "einsum subscripts describe {} input term(s) but {} operand(s) were given",
-            self.spec.subscripts.inputs.len(),
+            self.spec.inputs.len(),
             inputs.len()
         );
         ensure!(
             !inputs.is_empty(),
             "native einsum requires at least one operand"
         );
-        for (tensor, ids) in inputs.iter().zip(&self.spec.subscripts.inputs) {
+        for (tensor, ids) in inputs.iter().zip(&self.spec.inputs) {
             ensure!(
                 tensor.shape().len() == ids.len(),
                 "einsum id list {:?} does not match tensor shape {:?}",
@@ -1685,12 +1681,7 @@ impl NativeEinsumPlan {
                 tensor.shape()
             );
         }
-        execute_native_einsum_reads(
-            ctx,
-            inputs,
-            &self.spec.subscripts,
-            &self.spec.einsum_subscripts,
-        )
+        execute_native_einsum_reads(ctx, inputs, &self.spec)
     }
 }
 

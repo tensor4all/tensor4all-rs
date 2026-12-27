@@ -60,6 +60,8 @@ use crate::einsum_ids::{
     signed_axes,
 };
 
+use crate::tenferro_bridge::cached_concrete_einsum_plan;
+
 /// One explicit concrete session over a caller-held CPU engine.
 ///
 /// The session borrows an engine for the whole of its life. Inside
@@ -271,25 +273,7 @@ impl<'operands> PreparedEinsum<'operands> {
         input_ids: &[&[usize]],
         output_ids: &[usize],
     ) -> tenferro_einsum::Result<Self> {
-        if operands.len() != input_ids.len() {
-            return Err(tenferro_einsum::Error::InvalidSubscripts {
-                message: format!(
-                    "einsum needs one label list per operand: {} operands, {} label lists",
-                    operands.len(),
-                    input_ids.len()
-                ),
-            });
-        }
-        let invalid = |error: anyhow::Error| tenferro_einsum::Error::InvalidSubscripts {
-            message: format!("{error}"),
-        };
-        let inputs = input_ids
-            .iter()
-            .map(|ids| checked_native_einsum_labels(ids))
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map_err(invalid)?;
-        let output = checked_native_einsum_labels(output_ids).map_err(invalid)?;
-        let subscripts = EinsumSubscripts { inputs, output };
+        let subscripts = read_einsum_subscripts(operands.len(), input_ids, output_ids)?;
         let plan = ConcreteEinsumPlan::prepare(operands, &subscripts, &EinsumOptions::default())?;
         Ok(Self {
             plan,
@@ -332,6 +316,32 @@ impl<'operands> PreparedEinsum<'operands> {
             tenferro_tensor::Dest::overwrite(out),
         )?)
     }
+}
+
+fn read_einsum_subscripts(
+    operand_count: usize,
+    input_ids: &[&[usize]],
+    output_ids: &[usize],
+) -> tenferro_einsum::Result<EinsumSubscripts> {
+    if operand_count != input_ids.len() {
+        return Err(tenferro_einsum::Error::InvalidSubscripts {
+            message: format!(
+                "einsum needs one label list per operand: {} operands, {} label lists",
+                operand_count,
+                input_ids.len()
+            ),
+        });
+    }
+    let invalid = |error: anyhow::Error| tenferro_einsum::Error::InvalidSubscripts {
+        message: format!("{error}"),
+    };
+    let inputs = input_ids
+        .iter()
+        .map(|ids| checked_native_einsum_labels(ids))
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(invalid)?;
+    let output = checked_native_einsum_labels(output_ids).map_err(invalid)?;
+    Ok(EinsumSubscripts { inputs, output })
 }
 
 /// Promote a heterogeneous operand set to the dtype both frontends contract in.
@@ -739,7 +749,8 @@ impl<'session> Session<'session> {
     ///
     /// Same contract as [`Session::einsum`], except that the operands are
     /// [`TensorRead`](tenferro_tensor::TensorRead) views: a non-contiguous or lazily
-    /// represented operand stays borrowed until the contract evaluates it.
+    /// represented operand stays borrowed until the contract evaluates it. Calls on the
+    /// same thread reuse the plan when labels, operand shapes and dtypes match.
     ///
     /// # Errors
     ///
@@ -771,26 +782,8 @@ impl<'session> Session<'session> {
         input_ids: &[&[usize]],
         output_ids: &[usize],
     ) -> tenferro_einsum::Result<NativeTensor> {
-        if operands.len() != input_ids.len() {
-            return Err(tenferro_einsum::Error::InvalidSubscripts {
-                message: format!(
-                    "einsum needs one label list per operand: {} operands, {} label lists",
-                    operands.len(),
-                    input_ids.len()
-                ),
-            });
-        }
-        let invalid = |error: anyhow::Error| tenferro_einsum::Error::InvalidSubscripts {
-            message: format!("{error}"),
-        };
-        let inputs = input_ids
-            .iter()
-            .map(|ids| checked_native_einsum_labels(ids))
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map_err(invalid)?;
-        let output = checked_native_einsum_labels(output_ids).map_err(invalid)?;
-        let subscripts = EinsumSubscripts { inputs, output };
-        let plan = ConcreteEinsumPlan::prepare(operands, &subscripts, &EinsumOptions::default())?;
+        let subscripts = read_einsum_subscripts(operands.len(), input_ids, output_ids)?;
+        let plan = cached_concrete_einsum_plan(operands, &subscripts)?;
         Ok(plan.execute(operands, self.engine)?)
     }
 
@@ -799,6 +792,7 @@ impl<'session> Session<'session> {
     /// The destination is fully written and is never zero-filled first. The operands
     /// and the destination must already share one dtype: this route does not convert
     /// into a caller-owned output, and a mismatch is rejected typed by the backend.
+    /// Calls on the same thread reuse the plan when axes, operand shapes and dtypes match.
     ///
     /// # Errors
     ///
@@ -845,8 +839,7 @@ impl<'session> Session<'session> {
             tenferro_tensor::TensorRead::from_tensor(lhs),
             tenferro_tensor::TensorRead::from_tensor(rhs),
         ];
-        let plan =
-            ConcreteEinsumPlan::prepare(&inputs[..], &subscripts, &EinsumOptions::default())?;
+        let plan = cached_concrete_einsum_plan(&inputs, &subscripts)?;
         Ok(plan.execute_into(
             &inputs[..],
             self.engine,
