@@ -1,7 +1,6 @@
 //! Fixed-layout patch-wise contraction on caller-owned scheduler lanes (#1495).
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -80,11 +79,11 @@ pub(crate) fn compare_by_positions<V: Ord>(
     positions: &OutputSitePositions<V>,
     left: &DynIndex,
     right: &DynIndex,
-) -> Ordering {
+) -> std::cmp::Ordering {
     match (positions.get(left), positions.get(right)) {
         (Some((ln, ls, la, _)), Some((rn, rs, ra, _))) => (ln, ls, la).cmp(&(rn, rs, ra)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => canonical_index_cmp(left, right),
     }
 }

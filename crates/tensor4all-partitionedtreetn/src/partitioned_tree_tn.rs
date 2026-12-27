@@ -2521,9 +2521,8 @@ where
         };
         let fixed = fixed_projector_indices(&outputs);
         let site_positions = output_site_positions(self, other, &fixed);
-        let index_cmp = |left: &DynIndex, right: &DynIndex| {
-            compare_by_positions(&site_positions, left, right)
-        };
+        let index_cmp =
+            |left: &DynIndex, right: &DynIndex| compare_by_positions(&site_positions, left, right);
         let side_layout = |sites: &[DynIndex]| -> Result<Vec<Projector>> {
             let side_outputs: Vec<Projector> = outputs
                 .iter()

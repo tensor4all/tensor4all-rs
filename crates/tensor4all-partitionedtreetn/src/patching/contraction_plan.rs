@@ -47,9 +47,8 @@ where
     } else {
         let fixed = fixed_projector_indices(&outputs);
         let site_positions = output_site_positions(left, right, &fixed);
-        let index_cmp = |lhs: &DynIndex, rhs: &DynIndex| {
-            compare_by_positions(&site_positions, lhs, rhs)
-        };
+        let index_cmp =
+            |lhs: &DynIndex, rhs: &DynIndex| compare_by_positions(&site_positions, lhs, rhs);
         Some(common_refinement_of_projectors_ordered(
             &outputs,
             Some(limit),
