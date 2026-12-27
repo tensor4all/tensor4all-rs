@@ -455,7 +455,10 @@ has the entry-point mapping (`PartitionedTT` -> `PartitionedTreeTN`,
 ## tensor4all-hdf5 — ITensors.jl-compatible I/O
 
 - `save_itensor()` / `load_itensor()` — `IdxTensor` as ITensors.jl `ITensor`.
-- `save_mps()` / `load_mps()` — `SimpleTensorTrain` as ITensorMPS.jl `MPS`.
+- `save_mps()` / `load_mps()` — `tensor4all_itensorlike::TensorTrain` as ITensorMPS.jl `MPS`.
+- `save_treetn()` / `load_treetn()` — one `TreeTN`, tensor4all-rs schema.
+- `append_packed_treetns()` / `load_packed_treetns()` — many `TreeTN`s in one
+  group; load all or a named subset. Use it for tens of trees or more.
 - Features: `link` (default, compile-time HDF5), `runtime-loading` (dlopen for FFI).
 
 ## tensor4all-capi — C FFI

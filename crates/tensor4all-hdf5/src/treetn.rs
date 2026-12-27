@@ -29,6 +29,42 @@ use crate::schema;
 const NODE_NAME_ATTR: &str = "node_name";
 const CANONICAL_REGION_ATTR: &str = "canonical_region";
 
+/// Name and tensor of every node of `tn`, in node order.
+pub(crate) fn named_tensors<V>(tn: &TreeTN<IdxTensor, V>) -> Result<Vec<(V, &IdxTensor)>>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    let names = tn.node_names();
+    let indices = tn.node_indices();
+    if names.len() != indices.len() {
+        anyhow::bail!(
+            "TreeTN has {} node names but {} node indices; refusing to save an inconsistent tree",
+            names.len(),
+            indices.len()
+        );
+    }
+    names
+        .into_iter()
+        .zip(indices)
+        .map(|(name, idx)| {
+            let tensor = tn
+                .tensor(idx)
+                .with_context(|| format!("TreeTN node {name:?} has no tensor"))?;
+            Ok((name, tensor))
+        })
+        .collect()
+}
+
+/// Parse a stored node name as the caller's node name type.
+pub(crate) fn parse_node_name<V>(name: &str) -> Result<V>
+where
+    V: FromStr,
+    V::Err: Display,
+{
+    name.parse::<V>()
+        .map_err(|e| anyhow::anyhow!("Failed to parse TreeTN node name {name:?}: {e}"))
+}
+
 /// Write a [`TreeTN`] to an HDF5 group using the tensor4all-rs TreeTN schema
 /// v1.
 ///
@@ -67,20 +103,7 @@ where
     let count_ds = group.new_dataset::<i64>().shape(()).create("node_count")?;
     count_ds.as_writer().write_scalar(&node_count)?;
 
-    let names = tn.node_names();
-    let indices = tn.node_indices();
-    if names.len() != indices.len() {
-        anyhow::bail!(
-            "TreeTN has {} node names but {} node indices; refusing to save an inconsistent tree",
-            names.len(),
-            indices.len()
-        );
-    }
-
-    for (i, (idx, name)) in indices.iter().zip(&names).enumerate() {
-        let tensor = tn
-            .tensor(*idx)
-            .with_context(|| format!("TreeTN node {name:?} has no tensor"))?;
+    for (i, (name, tensor)) in named_tensors(tn)?.into_iter().enumerate() {
         let node_group = group.create_group(&format!("node_{}", i + 1))?;
 
         let name_attr = node_group
@@ -162,10 +185,7 @@ where
             .with_context(|| format!("Failed to open HDF5 TreeTN child group {name}"))?;
 
         let name_str = crate::compat::read_string_attr_by_name(&node_group, NODE_NAME_ATTR)?;
-        let node_name = name_str
-            .parse::<V>()
-            .map_err(|e| anyhow::anyhow!("Failed to parse TreeTN node name {name_str:?}: {e}"))?;
-        names.push(node_name);
+        names.push(parse_node_name(&name_str)?);
         tensors.push(itensor::read_itensor(&node_group)?);
     }
 
