@@ -647,6 +647,7 @@ where
                 crate::CanonicalForm::Unitary,
                 options.svd_policy,
                 options.max_bond_dim,
+                None,
                 ContractionTopology::PruneScalarSubtrees,
                 &identity_nodes,
                 session,
