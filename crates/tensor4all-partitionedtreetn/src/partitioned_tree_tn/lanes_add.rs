@@ -74,6 +74,90 @@ where
     Ok(resolved)
 }
 
+/// Map every site index of `operands` to its logical `(node_name, axis, dim)`
+/// position. With implicit-identity patches, whose tensors do not carry every
+/// site, the positions come from the union of the sites of all patches.
+///
+/// # Errors
+///
+/// Returns [`PartitionedTreeTNError::Empty`] when the first operand has no
+/// patch to take the site space from.
+pub(super) fn operand_site_positions<V>(
+    operands: &[&PartitionedTreeTN<V>],
+) -> Result<SitePositions<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if !operands
+        .iter()
+        .any(|operand| operand.has_implicit_identity_patches())
+    {
+        let template = operands
+            .first()
+            .and_then(|operand| operand.data.values().next())
+            .ok_or(PartitionedTreeTNError::Empty)?;
+        return Ok(template_site_positions(template.data()));
+    }
+    let mut merged: BTreeMap<V, Vec<DynIndex>> = BTreeMap::new();
+    for operand in operands {
+        for (node, sites) in operand.union_node_sites() {
+            let entry = merged.entry(node).or_default();
+            for site in sites {
+                if !entry.contains(&site) {
+                    entry.push(site);
+                }
+            }
+        }
+    }
+    let mut positions = FxHashMap::default();
+    for (name, sites) in merged {
+        for (axis, index) in sites.into_iter().enumerate() {
+            positions.insert(index.clone(), (name.clone(), axis, index.dim));
+        }
+    }
+    Ok(positions)
+}
+
+/// Check that every index of `item_sites` belongs to the site space and is
+/// projected by every key of `keys`.
+///
+/// Pass the keys before coverage clipping, so that invalid or unprojected
+/// sites are rejected even when clipping leaves no key.
+pub(super) fn ensure_item_sites_projected<V>(
+    site_positions: &SitePositions<V>,
+    keys: &[Projector],
+    item_sites: &[DynIndex],
+) -> Result<()>
+where
+    V: Clone + Ord,
+{
+    for (_, _, site) in resolve_item_sites(site_positions, item_sites)? {
+        if keys.iter().any(|key| !key.is_projected_at(&site)) {
+            return Err(PartitionedTreeTNError::InvalidItemSites { index: site });
+        }
+    }
+    Ok(())
+}
+
+/// Restrict pairwise-disjoint `keys` to `coverage`: unchanged when `coverage`
+/// covers them all (`None` covers everything), else each key's intersections
+/// with the disjoint cells of `coverage`.
+pub(super) fn clip_keys_to_coverage(
+    keys: Vec<Projector>,
+    coverage: Option<&[Projector]>,
+) -> Vec<Projector> {
+    let Some(coverage) = coverage else {
+        return keys;
+    };
+    if keys.iter().all(|key| projector_covered_by(key, coverage)) {
+        return keys;
+    }
+    let cells = disjoint_cover(coverage);
+    keys.iter()
+        .flat_map(|key| cells.iter().filter_map(move |cell| key.intersection(cell)))
+        .collect()
+}
+
 /// Logical ordering key for a patch projector: sorted `(node_name, axis, coord)`
 /// tuples in the shared template topology, independent of `DynIndex` allocation IDs.
 pub(super) fn patch_logical_key<V>(
@@ -394,26 +478,7 @@ where
             ensure_center(right_template.data(), center)?;
         }
 
-        let site_positions = if left_imp || right_imp {
-            let mut merged = self.union_node_sites();
-            for (node, sites) in other.union_node_sites() {
-                let entry = merged.entry(node).or_default();
-                for s in sites {
-                    if !entry.contains(&s) {
-                        entry.push(s);
-                    }
-                }
-            }
-            let mut positions = FxHashMap::default();
-            for (name, sites) in merged {
-                for (axis, index) in sites.into_iter().enumerate() {
-                    positions.insert(index.clone(), (name.clone(), axis, index.dim));
-                }
-            }
-            positions
-        } else {
-            template_site_positions(left_template.data())
-        };
+        let site_positions = operand_site_positions(&[self, other])?;
 
         // Compute the unclipped target projector set purely from projector
         // metadata on the caller thread; tensor projections run inside
@@ -434,43 +499,11 @@ where
             };
 
         if let Some(sites) = item_sites {
-            // Validate item_sites against the template site space and against
-            // every unclipped patch up front so invalid or unprojected sites
-            // are rejected even when coverage clipping empties the active set.
-            let resolved = resolve_item_sites(&site_positions, sites)?;
-            for (_, _, site) in &resolved {
-                if unclipped_keys.iter().any(|key| !key.is_projected_at(site)) {
-                    return Err(PartitionedTreeTNError::InvalidItemSites {
-                        index: site.clone(),
-                    });
-                }
-            }
+            ensure_item_sites_projected(&site_positions, &unclipped_keys, sites)?;
         }
 
         let result_coverage = intersect_coverages(self.coverage(), other.coverage());
-        let target_keys: Vec<Projector> = if let Some(ref cov) = result_coverage {
-            let needs_clip = unclipped_keys
-                .iter()
-                .any(|projector| !projector_covered_by(projector, cov));
-            if needs_clip {
-                let cells = disjoint_cover(cov);
-                let mut clipped: Vec<Projector> = Vec::new();
-                for key in &unclipped_keys {
-                    for cell in &cells {
-                        if let Some(inter) = key.intersection(cell)
-                            && !clipped.contains(&inter)
-                        {
-                            clipped.push(inter);
-                        }
-                    }
-                }
-                clipped
-            } else {
-                unclipped_keys
-            }
-        } else {
-            unclipped_keys
-        };
+        let target_keys = clip_keys_to_coverage(unclipped_keys, result_coverage.as_deref());
 
         let groups = group_patch_keys(&site_positions, target_keys, item_sites)?;
         let multi_lane = lanes.lane_count() > 1 && groups.len() > 1;

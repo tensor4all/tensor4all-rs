@@ -19,6 +19,7 @@ mod map;
 mod materialize;
 mod patch_distances;
 mod restrict;
+mod sum;
 mod summaries;
 mod warm_start;
 
@@ -33,6 +34,7 @@ pub use lanes_truncate::{
     truncate_adaptive_with_reference_on_lanes,
 };
 pub use patch_distances::{patch_distances_borrowed, KeySet};
+pub use sum::PartitionedSumOptions;
 
 pub(crate) use coverage::{
     canonicalize_coverage, derive_contraction_coverage, disjoint_cover, ensure_covered,
@@ -250,6 +252,11 @@ pub struct PartitionedContractionOptions {
 /// [`PartitionedTreeTN::contract`], [`PartitionedTreeTN::contract_selected`],
 /// and their `_on_lanes` variants.
 ///
+/// [`PartitionedTreeTN::sum`] and its `_on_lanes` variant use it in the same
+/// way: the contributions to a projector are the patches that the terms hold
+/// under it, and the cutoff and `max_bond_dim` come from
+/// [`PartitionedSumOptions::truncation`].
+///
 /// The single-contribution fast path (a group of one contribution) is
 /// unaffected by this setting and returns that contribution unchanged. Groups
 /// containing implicit-identity nodes fall back to exact summation followed by
@@ -420,13 +427,14 @@ thread_local! {
 }
 
 /// Largest number of atoms that [`PartitionedTreeTN::add`],
-/// [`PartitionedTreeTN::add_truncated`], [`PartitionedTreeTN::contract`],
+/// [`PartitionedTreeTN::add_truncated`], [`PartitionedTreeTN::sum`],
+/// [`PartitionedTreeTN::contract`],
 /// [`crate::contract_adaptive`], and [`crate::contract_adaptive_selected`]
 /// refine onto automatically.
 ///
 /// The non-adaptive methods refine operands whose patch layouts overlap without being
 /// equal onto a layout of disjoint projectors, the atoms: the common
-/// refinement for `add`, and for `contract` the grid of the uncontracted
+/// refinement for `add` and `sum`, and for `contract` the grid of the uncontracted
 /// indices that the patches fix, whose size is the product of their
 /// dimensions. A refined operand holds at most its patch count times the
 /// number of atoms. When the atoms would exceed this limit, those methods
@@ -492,15 +500,16 @@ thread_local! {
 /// ```
 pub const AUTOMATIC_REFINEMENT_LIMIT: usize = 4096;
 
-/// Default `group_sum_limit_bytes` of [`PartitionedContractionOptions`] and
-/// [`PatchingOptions`](crate::PatchingOptions): 4 GiB, or `usize::MAX` where
-/// `usize` cannot represent 4 GiB.
+/// Default `group_sum_limit_bytes` of [`PartitionedContractionOptions`],
+/// [`PartitionedSumOptions`] and [`PatchingOptions`](crate::PatchingOptions):
+/// 4 GiB, or `usize::MAX` where `usize` cannot represent 4 GiB.
 ///
 /// A group is a set of patches that one routine sums exactly: the
 /// contributions to one output projector in [`PartitionedTreeTN::contract`],
 /// [`PartitionedTreeTN::contract_selected`] and
-/// [`contract_adaptive`](crate::contract_adaptive), or the equal-key input
-/// patches in [`add_with_patching`](crate::add_with_patching). Before forming a
+/// [`contract_adaptive`](crate::contract_adaptive), or the equal-key patches in
+/// [`PartitionedTreeTN::sum`] and
+/// [`add_with_patching`](crate::add_with_patching). Before forming a
 /// group sum, these routines estimate its size with
 /// [`TreeTN::estimate_exact_sum_bytes`] and return
 /// [`PartitionedTreeTNError::GroupSumLimit`] when the estimate exceeds the
@@ -1765,9 +1774,8 @@ where
     ///
     /// Every sum here has exactly two terms, one per operand, so this method
     /// takes no [`SumEngine`]: for two terms the binary add and the N-ary
-    /// direct sum do the same work. To sum many partitions at once, collect
-    /// their patches and use [`Self::to_treetn_with`] or the routines that take
-    /// a [`SumEngine`].
+    /// direct sum do the same work. To sum many partitions at once, use
+    /// [`Self::sum`].
     ///
     /// # Different patch layouts
     ///
@@ -2700,7 +2708,8 @@ where
         if initial.is_some() {
             warm_start::ensure_fit_method(&options)?;
         }
-        validate_group_sum_options(group_sum, &options)?;
+        let truncation = truncation_options_from_contraction(&options);
+        validate_group_sum_options(group_sum, truncation, "contract")?;
         self.validate_contents()?;
         other.validate_contents()?;
         nonempty_templates(self, other)?;
@@ -2781,12 +2790,11 @@ where
             SubDomainTreeTN::ensure_group_sum_within(
                 &terms,
                 group_sum,
-                &options,
+                truncation,
                 group_sum_limit_bytes,
                 "contract",
             )?;
         }
-        let duplicate_options = truncation_options_from_contraction(&options);
         let mut subdomains = Vec::with_capacity(groups.len());
         for (_, mut contributions) in groups {
             if contributions.len() == 1 {
@@ -2806,7 +2814,7 @@ where
                             .max_bond_dim
                             .is_some_and(|cap| single.max_bond_dim() > cap)
                         {
-                            single.truncate(center, duplicate_options)?;
+                            single.truncate(center, truncation)?;
                         }
                     }
                     subdomains.push(single);
@@ -2814,7 +2822,9 @@ where
                 continue;
             }
             let terms: Vec<_> = contributions.iter().map(|(_, _, s)| s).collect();
-            let combined = SubDomainTreeTN::sum_group_checked(&terms, center, group_sum, &options)?;
+            let combined = SubDomainTreeTN::sum_group_checked(
+                &terms, center, group_sum, truncation, "contract",
+            )?;
             subdomains.push(combined);
         }
 

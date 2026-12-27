@@ -93,8 +93,8 @@ impl WorkCost {
     }
 }
 
-/// Lookup helper for estimating patch costs against a partition's stored map,
-/// falling back to a `ProjectorIndex` only when a target projector is a refined
+/// Lookup of a partition's patches and their costs by projector, from its
+/// stored map, falling back to a `ProjectorIndex` only when a target projector is a refined
 /// sub-patch rather than an exact stored key.
 pub(crate) struct PartitionCostLookup<'a, V>
 where
@@ -123,20 +123,23 @@ where
         Self { data, fallback }
     }
 
-    pub(crate) fn cost_of(&self, projector: &Projector) -> WorkCost {
+    /// The patch stored under `projector`, or, with the index, the first
+    /// stored patch that overlaps it.
+    pub(crate) fn patch_of(&self, projector: &Projector) -> Option<&'a SubDomainTreeTN<V>> {
         if let Some(exact) = self.data.get(projector) {
-            return WorkCost::of_subdomain(exact);
+            return Some(exact);
         }
-        if let Some((patches, index)) = &self.fallback {
-            for pos in index.overlapping(projector) {
-                if let Some(patch) = patches.get(pos)
-                    && patch.projector().intersection(projector).is_some()
-                {
-                    return WorkCost::of_subdomain(patch);
-                }
-            }
-        }
-        WorkCost::ZERO
+        let (patches, index) = self.fallback.as_ref()?;
+        index
+            .overlapping(projector)
+            .into_iter()
+            .filter_map(|position| patches.get(position).copied())
+            .find(|patch| patch.projector().intersection(projector).is_some())
+    }
+
+    pub(crate) fn cost_of(&self, projector: &Projector) -> WorkCost {
+        self.patch_of(projector)
+            .map_or(WorkCost::ZERO, WorkCost::of_subdomain)
     }
 }
 

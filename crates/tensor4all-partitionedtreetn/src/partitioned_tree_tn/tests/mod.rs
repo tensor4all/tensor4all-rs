@@ -26,6 +26,7 @@ mod patch_locator;
 mod refinement_limit;
 mod scalar_prefactor;
 mod site_indices;
+mod sum;
 
 const BRANCHES: usize = 3;
 const QUBITS: usize = 2;
