@@ -250,10 +250,13 @@ fn retained_rows_skip_a_negligible_row_between_large_ones() {
     // Row norms of the #995 fixture's untruncated R: row 3 is negligible, row 4 is not.
     let norms = [13.88, 0.672, 2.633, 1.17e-15, 2.449, 5.1e-16, 0.0, 0.0];
     assert_eq!(
-        retained_rows_from_row_norms(&norms, 1.0e-15),
+        retained_rows_from_row_norms(&norms, 1.0e-15).unwrap(),
         vec![0, 1, 2, 4]
     );
-    assert_eq!(retained_rows_from_row_norms(&[0.0, 0.0], 1.0e-15), vec![0]);
+    assert_eq!(
+        retained_rows_from_row_norms(&[0.0, 0.0], 1.0e-15).unwrap(),
+        vec![0]
+    );
 }
 
 #[test]
@@ -261,11 +264,14 @@ fn retained_rows_keep_the_maximum_norm_row_when_rtol_exceeds_one() {
     // `rtol = 2.0` puts the threshold above every row norm; the documented
     // contract still keeps at least one row.
     let norms = [1.0, 4.0, 2.0];
-    assert_eq!(retained_rows_from_row_norms(&norms, 2.0), vec![1]);
+    assert_eq!(retained_rows_from_row_norms(&norms, 2.0).unwrap(), vec![1]);
     // A tie keeps the first maximum-norm row.
-    assert_eq!(retained_rows_from_row_norms(&[0.5, 3.0, 3.0], 1.5), vec![1]);
+    assert_eq!(
+        retained_rows_from_row_norms(&[0.5, 3.0, 3.0], 1.5).unwrap(),
+        vec![1]
+    );
     // The behaviour for `rtol <= 1` is unchanged.
-    assert_eq!(retained_rows_from_row_norms(&norms, 1.0), vec![1]);
+    assert_eq!(retained_rows_from_row_norms(&norms, 1.0).unwrap(), vec![1]);
 }
 
 #[test]
@@ -285,6 +291,27 @@ fn qr_with_rtol_above_one_keeps_at_least_one_row() {
     .unwrap();
     assert_eq!(q.dims(), vec![2, 1]);
     assert_eq!(r.dims(), vec![1, 2]);
+}
+
+#[test]
+fn retained_rows_refuse_a_non_finite_row_norm() {
+    // The device path hands its row norms to this function directly.
+    for norms in [
+        [1.0, f64::NAN],
+        [f64::NAN, 1.0],
+        [f64::NAN, f64::NAN],
+        [1.0, f64::INFINITY],
+    ] {
+        let error = retained_rows_from_row_norms(&norms, 1.0e-15).unwrap_err();
+        assert!(
+            matches!(error, QrError::ComputationError(_)),
+            "{norms:?}: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("non-finite norm"),
+            "{norms:?}: {error}"
+        );
+    }
 }
 
 /// Upper-triangular `k x n` payloads, column-major, that hold one non-finite entry.

@@ -131,27 +131,46 @@ where
     }
 
     let max_diag = k.min(n);
+    // Magnitude of the entry in row `i` and column `j` of R.
+    let magnitude = |i: usize, j: usize| -> f64 { r_full[i + j * k].abs().into() };
+
+    // A non-finite entry has no place in the ranking below: refuse it rather
+    // than drop its row. The largest magnitude then scales every row norm, so
+    // a finite factor never overflows `|r_ij|^2`; the relative threshold does
+    // not depend on the scale.
+    let mut scale = 0.0_f64;
+    for i in 0..max_diag {
+        for j in i..n {
+            let value = magnitude(i, j);
+            if !value.is_finite() {
+                return Err(QrError::ComputationError(anyhow::anyhow!(
+                    "QR factor R has a non-finite entry ({value}) in row {i}, column {j}"
+                )));
+            }
+            scale = scale.max(value);
+        }
+    }
+    // An all-zero factor keeps its zero norms.
+    let scale = if scale > 0.0 { scale } else { 1.0 };
 
     // Compute row norms of R (upper triangular: row i has entries from column i..n).
-    // Use relative comparison against the maximum row norm, matching
-    // compute_retained_rank_qr. The previous implementation compared diagonal
-    // elements absolutely and broke at the first small value, which is incorrect
-    // for non-pivoted QR where diagonal elements are not necessarily in
-    // decreasing order. Neither are the row norms: a non-pivoted QR of a
-    // rank-deficient matrix can leave a negligible row before a large one, so
-    // the retained rows are selected individually, never as a prefix.
-    let row_norms: Vec<f64> = (0..max_diag)
+    // Use relative comparison against the maximum row norm. The previous
+    // implementation compared diagonal elements absolutely and broke at the
+    // first small value, which is incorrect for non-pivoted QR where diagonal
+    // elements are not necessarily in decreasing order. Neither are the row
+    // norms: a non-pivoted QR of a rank-deficient matrix can leave a negligible
+    // row before a large one, so the retained rows are selected individually,
+    // never as a prefix.
+    let scaled_row_norms: Vec<f64> = (0..max_diag)
         .map(|i| {
-            let mut norm_sq: f64 = 0.0;
-            for j in i..n {
-                let val: f64 = r_full[i + j * k].abs().into();
-                norm_sq += val * val;
-            }
-            norm_sq.sqrt()
+            (i..n)
+                .map(|j| (magnitude(i, j) / scale).powi(2))
+                .sum::<f64>()
+                .sqrt()
         })
         .collect();
 
-    Ok(retained_rows_from_row_norms(&row_norms, rtol))
+    retained_rows_from_row_norms(&scaled_row_norms, rtol)
 }
 
 /// Select the retained rows of the upper-triangular QR factor from its row norms.
@@ -162,11 +181,28 @@ where
 /// that row's norm, wherever the row sits.
 ///
 /// Shared by the host dense path and the device path (which reduces the norms
-/// on-device and reads back only this `k`-element decision vector).
-fn retained_rows_from_row_norms(row_norms: &[f64], rtol: f64) -> Vec<usize> {
+/// on-device and reads back only this `k`-element decision vector). The norms
+/// may carry any common positive scale.
+///
+/// # Errors
+///
+/// Returns [`QrError::ComputationError`] when a row norm is not finite: a NaN
+/// or infinite entry of R, or on the device path a sum of squares that
+/// overflows. Such a row cannot be compared with the others, and dropping it
+/// would return finite factors of a different matrix.
+fn retained_rows_from_row_norms(row_norms: &[f64], rtol: f64) -> Result<Vec<usize>, QrError> {
+    if let Some((row, norm)) = row_norms
+        .iter()
+        .enumerate()
+        .find(|(_, norm)| !norm.is_finite())
+    {
+        return Err(QrError::ComputationError(anyhow::anyhow!(
+            "QR factor R has a non-finite norm ({norm}) in row {row}"
+        )));
+    }
     let max_row_norm = row_norms.iter().cloned().fold(0.0_f64, f64::max);
     if max_row_norm == 0.0 {
-        return vec![0];
+        return Ok(vec![0]);
     }
 
     let threshold = rtol * max_row_norm;
@@ -193,7 +229,7 @@ fn retained_rows_from_row_norms(row_norms: &[f64], rtol: f64) -> Vec<usize> {
         );
         retained.push(argmax);
     }
-    retained
+    Ok(retained)
 }
 
 /// Read the `k` upper-triangular row norms of a resident `R` factor.
@@ -268,6 +304,8 @@ fn resident_row_norms(
 /// - `left_inds` is empty or contains all indices
 /// - `left_inds` contains indices not in the tensor or duplicates
 /// - The QR computation fails
+/// - The truncation finds a NaN or infinite entry in `R`
+///   ([`QrError::ComputationError`]); it refuses such a row instead of dropping it
 ///
 /// # Examples
 ///
@@ -303,7 +341,8 @@ pub fn qr<T>(t: &IdxTensor, left_inds: &[DynIndex]) -> Result<(IdxTensor, IdxTen
 /// The tensor is unfolded into a matrix by grouping left indices as rows and right indices as columns.
 ///
 /// Truncation is performed based on R's row norms: rows whose norm is below
-/// `rtol * max_row_norm` are discarded.
+/// `rtol * max_row_norm` are discarded. A NaN or infinite entry of `R` is refused,
+/// because its row cannot be compared with the others.
 ///
 /// For the mathematical convention:
 /// \[ A = Q * R \]
@@ -329,6 +368,8 @@ pub fn qr<T>(t: &IdxTensor, left_inds: &[DynIndex]) -> Result<(IdxTensor, IdxTen
 /// - `left_inds` contains indices not in the tensor or duplicates
 /// - The QR computation fails
 /// - `options.rtol` is invalid (not finite or negative)
+/// - The truncation finds a NaN or infinite entry in `R`
+///   ([`QrError::ComputationError`]); it refuses such a row instead of dropping it
 pub fn qr_with<T>(
     t: &IdxTensor,
     left_inds: &[DynIndex],
@@ -403,7 +444,9 @@ pub fn qr_with<T>(
 ///
 /// Returns `QrError` when the tensor does not belong to `context`, when the
 /// indices, storage, or options are invalid, or when the factorization or
-/// explicit decision readback fails. When this build cannot execute in
+/// explicit decision readback fails. The truncation refuses a NaN or infinite
+/// entry of `R`, and with a CUDA context also a row norm whose sum of squares
+/// overflows, as [`QrError::ComputationError`]. When this build cannot execute in
 /// `context`, the rejection carries
 /// [`IdxTensorError::UnsupportedExecutionContext`](crate::IdxTensorError::UnsupportedExecutionContext)
 /// as its source.
@@ -461,7 +504,7 @@ fn qr_retained_rows(
     if let Some(context) = context {
         if matches!(context, ExecutionContext::Cuda(_)) {
             let row_norms = resident_row_norms(r_inner, k, context)?;
-            return Ok(retained_rows_from_row_norms(&row_norms, rtol));
+            return retained_rows_from_row_norms(&row_norms, rtol);
         }
     }
     #[cfg(not(feature = "tenferro-cuda"))]
@@ -526,8 +569,9 @@ fn options_rtol_is_valid(rtol: f64) -> bool {
 ///
 /// Returns [`QrError`] when the split is invalid, when `options.rtol` is not finite and nonnegative,
 /// when the operand is AD-tracked ([`QrError::UnsupportedStorage`] - this route publishes plain host
-/// factors and would silently sever the graph), when the session rejects the decomposition, or when a
-/// factor cannot be published.
+/// factors and would silently sever the graph), when the session rejects the decomposition, when the
+/// truncation finds a NaN or infinite entry in `R` ([`QrError::ComputationError`]; the row is refused,
+/// not dropped), or when a factor cannot be published.
 ///
 /// # Examples
 ///
