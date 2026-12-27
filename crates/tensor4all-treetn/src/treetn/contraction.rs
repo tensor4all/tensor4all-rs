@@ -42,6 +42,7 @@ use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::fmt::Debug;
 use std::hash::Hash;
 
 use anyhow::{Context, Result};
@@ -82,6 +83,106 @@ pub use src_check::{SrcErrorCheck, SrcImageNorm};
 
 fn indices_except_exact<I: IndexLike>(indices: &[I], excluded: &[I]) -> Vec<I> {
     tensor4all_core::index_ops::unique_inds(indices, excluded)
+}
+
+/// Number of entries in the output of contracting `tensors`, before creating
+/// that output. Contractable index pairs are removed; every other index
+/// contributes its dimension.
+fn planned_block_entries<T: TensorLike>(tensors: &[&T]) -> Option<usize> {
+    let axes: Vec<Vec<T::Index>> = tensors
+        .iter()
+        .map(|tensor| tensor.external_indices())
+        .collect();
+    let mut contracted: Vec<Vec<bool>> = axes
+        .iter()
+        .map(|tensor_axes| vec![false; tensor_axes.len()])
+        .collect();
+
+    for left_tensor in 0..axes.len() {
+        for right_tensor in (left_tensor + 1)..axes.len() {
+            for left_axis in 0..axes[left_tensor].len() {
+                if contracted[left_tensor][left_axis] {
+                    continue;
+                }
+                if let Some(right_axis) =
+                    axes[right_tensor]
+                        .iter()
+                        .enumerate()
+                        .position(|(axis, index)| {
+                            !contracted[right_tensor][axis]
+                                && axes[left_tensor][left_axis].is_contractable(index)
+                        })
+                {
+                    contracted[left_tensor][left_axis] = true;
+                    contracted[right_tensor][right_axis] = true;
+                }
+            }
+        }
+    }
+
+    let dimensions: Vec<usize> = axes
+        .iter()
+        .zip(contracted.iter())
+        .flat_map(|(tensor_axes, tensor_contracted)| {
+            tensor_axes
+                .iter()
+                .zip(tensor_contracted.iter())
+                .filter_map(|(index, is_contracted)| (!is_contracted).then_some(index.dim()))
+        })
+        .collect();
+    checked_entry_product(&dimensions)
+}
+
+fn checked_entry_product(dimensions: &[usize]) -> Option<usize> {
+    if dimensions.contains(&0) {
+        return Some(0);
+    }
+    dimensions
+        .iter()
+        .copied()
+        .try_fold(1usize, usize::checked_mul)
+}
+
+fn check_zipup_block_entries<T, V>(node: &V, tensors: &[&T], max_block_entries: usize) -> Result<()>
+where
+    T: TensorLike,
+    V: Debug,
+{
+    check_zipup_block_entries_named(&format!("{node:?}"), tensors, max_block_entries)
+}
+
+fn check_zipup_block_entries_named<T: TensorLike>(
+    node: &str,
+    tensors: &[&T],
+    max_block_entries: usize,
+) -> Result<()> {
+    check_planned_block_entries(node, planned_block_entries(tensors), max_block_entries)
+}
+
+fn check_planned_block_entries(
+    node: &str,
+    entries: Option<usize>,
+    max_block_entries: usize,
+) -> Result<()> {
+    let node = node.to_string();
+    let entries = entries.ok_or_else(|| {
+        anyhow::Error::new(TreeTNOperationError::ZipupBlockEntriesOverflow {
+            node: node.clone(),
+            max_block_entries,
+            context: String::new(),
+        })
+    })?;
+    if entries > max_block_entries {
+        return Err(anyhow::Error::new(
+            TreeTNOperationError::ZipupBlockEntriesLimitExceeded {
+                node,
+                entries,
+                max_block_entries,
+                context: String::new(),
+            },
+        ));
+    }
+    Ok(())
 }
 
 thread_local! {
@@ -574,6 +675,8 @@ fn apply_structured_delta_block<T: TensorLike>(
     tensor_b: &T,
     classes: &[Vec<T::Index>],
     orphan_legs: &[T::Index],
+    node_name: &str,
+    max_block_entries: Option<usize>,
     leaves: &dyn LeafOps<T>,
 ) -> Result<T> {
     if tensor_b.is_complex() && !tensor_a.is_complex() {
@@ -618,6 +721,10 @@ fn apply_structured_delta_block<T: TensorLike>(
         tensor_a
     } else {
         r_list.push(tensor_a);
+        if let Some(limit) = max_block_entries {
+            let tensors: Vec<&T> = r_list.iter().collect();
+            check_zipup_block_entries_named(node_name, &tensors, limit)?;
+        }
         leaves
             .contract_list(&r_list)
             .context("Failed to contract dense operands across structured delta")?
@@ -628,6 +735,9 @@ fn apply_structured_delta_block<T: TensorLike>(
             c_temp = sum_out_identity_legs(&c_temp, std::slice::from_ref(&leg), leaves)?;
         } else if !orphan_legs.contains(&leg) {
             let ones = leaves.ones(std::slice::from_ref(&leg))?;
+            if let Some(limit) = max_block_entries {
+                check_zipup_block_entries_named(node_name, &[&c_temp, &ones], limit)?;
+            }
             c_temp = leaves.outer_product(&c_temp, &ones)?;
         }
     }
@@ -1946,6 +2056,7 @@ where
         chain: &[V],
         svd_policy: Option<SvdTruncationPolicy>,
         max_bond_dim: Option<usize>,
+        max_block_entries: Option<usize>,
         topology_mode: ContractionTopology,
         identity_nodes: &IdentityNodes<T::Index, V>,
         leaves: &dyn LeafOps<T>,
@@ -1957,6 +2068,8 @@ where
             Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     {
         let node_count = chain.len();
+        let block_limit = max_block_entries
+            .filter(|_| zipup_is_exact(CanonicalForm::Unitary, svd_policy, max_bond_dim));
         if node_count == 0 {
             return Err(anyhow::anyhow!("contract_zipup: empty chain"));
         }
@@ -2000,6 +2113,9 @@ where
             let tensor_b = tn_b
                 .tensor(node_b)
                 .ok_or_else(|| anyhow::anyhow!("contract_zipup: single tensor missing"))?;
+            if let Some(limit) = block_limit {
+                check_zipup_block_entries(&chain[0], &[tensor_a, tensor_b], limit)?;
+            }
             let contracted = leaves.contract_pair(tensor_a, tensor_b)?;
             let mut result = TreeTN::new();
             result.add_tensor(chain[0].clone(), contracted)?;
@@ -2060,10 +2176,16 @@ where
                 .ok_or_else(|| anyhow::anyhow!("contract_zipup: second site bond missing"))?;
 
             let contracted = if let Some(ref remainder) = remainder {
+                if let Some(limit) = block_limit {
+                    check_zipup_block_entries(node, &[remainder, tensor_a, tensor_b], limit)?;
+                }
                 leaves
                     .contract_list(&[remainder.clone(), tensor_a.clone(), tensor_b.clone()])
                     .context("contract_zipup: site contraction failed")?
             } else {
+                if let Some(limit) = block_limit {
+                    check_zipup_block_entries(node, &[tensor_a, tensor_b], limit)?;
+                }
                 leaves
                     .contract_pair(tensor_a, tensor_b)
                     .context("contract_zipup: first site contraction failed")?
@@ -2118,6 +2240,19 @@ where
             .tensor(last_b)
             .ok_or_else(|| anyhow::anyhow!("contract_zipup: last tensor missing"))?;
         let final_block = if let Some(ref remainder) = remainder {
+            if let Some(limit) = block_limit {
+                check_zipup_block_entries(
+                    penultimate,
+                    &[
+                        remainder,
+                        penultimate_tensor_a,
+                        penultimate_tensor_b,
+                        last_tensor_a,
+                        last_tensor_b,
+                    ],
+                    limit,
+                )?;
+            }
             leaves
                 .contract_list(&[
                     remainder.clone(),
@@ -2128,6 +2263,18 @@ where
                 ])
                 .context("contract_zipup: final block contraction failed")?
         } else if identity_nodes.contains_key(penultimate) || identity_nodes.contains_key(last) {
+            if let Some(limit) = block_limit {
+                check_zipup_block_entries(
+                    penultimate,
+                    &[
+                        penultimate_tensor_a,
+                        penultimate_tensor_b,
+                        last_tensor_a,
+                        last_tensor_b,
+                    ],
+                    limit,
+                )?;
+            }
             // A compact identity shares no leg with the other operand tensor
             // of its tree, so it cannot be paired with it first; the
             // multi-tensor planner contracts it against its own site block.
@@ -2142,12 +2289,27 @@ where
         } else {
             // Keep the tree-wise pairing of the plain schedule: pair each
             // tree's last two tensors, then pair the two blocks.
+            if let Some(limit) = block_limit {
+                check_zipup_block_entries(
+                    penultimate,
+                    &[penultimate_tensor_a, last_tensor_a],
+                    limit,
+                )?;
+                check_zipup_block_entries(
+                    penultimate,
+                    &[penultimate_tensor_b, last_tensor_b],
+                    limit,
+                )?;
+            }
             let block_a = leaves
                 .contract_pair(penultimate_tensor_a, last_tensor_a)
                 .context("contract_zipup: first final operand failed")?;
             let block_b = leaves
                 .contract_pair(penultimate_tensor_b, last_tensor_b)
                 .context("contract_zipup: second final operand failed")?;
+            if let Some(limit) = block_limit {
+                check_zipup_block_entries(penultimate, &[&block_a, &block_b], limit)?;
+            }
             leaves
                 .contract_pair(&block_a, &block_b)
                 .context("contract_zipup: final operand contraction failed")?
@@ -2312,6 +2474,7 @@ where
             form,
             svd_policy,
             max_bond_dim,
+            None,
             topology_mode,
             identity_nodes,
             leaves,
@@ -2344,6 +2507,7 @@ where
             form,
             svd_policy,
             max_bond_dim,
+            None,
             topology_mode,
             identity_nodes,
             leaves,
@@ -2361,6 +2525,7 @@ where
         form: CanonicalForm,
         svd_policy: Option<SvdTruncationPolicy>,
         max_bond_dim: Option<usize>,
+        max_block_entries: Option<usize>,
         topology_mode: ContractionTopology,
         identity_nodes: &IdentityNodes<T::Index, V>,
         leaves: &dyn LeafOps<T>,
@@ -2377,6 +2542,7 @@ where
             form,
             svd_policy,
             max_bond_dim,
+            max_block_entries,
             topology_mode,
             identity_nodes,
             leaves,
@@ -2394,6 +2560,7 @@ where
         form: CanonicalForm,
         svd_policy: Option<SvdTruncationPolicy>,
         max_bond_dim: Option<usize>,
+        max_block_entries: Option<usize>,
         topology_mode: ContractionTopology,
         identity_nodes: &IdentityNodes<T::Index, V>,
         leaves: &dyn LeafOps<T>,
@@ -2411,6 +2578,8 @@ where
             CanonicalForm::CI => FactorizeAlg::CI,
         };
         let factorize_options = zipup_block_options(alg, form, svd_policy, max_bond_dim)?;
+        let block_limit =
+            max_block_entries.filter(|_| zipup_is_exact(form, svd_policy, max_bond_dim));
 
         // 1. Verify topologies are compatible
         if !self.same_topology(other) {
@@ -2435,6 +2604,7 @@ where
                     &chain,
                     svd_policy,
                     max_bond_dim,
+                    block_limit,
                     topology_mode,
                     identity_nodes,
                     leaves,
@@ -2477,6 +2647,9 @@ where
                 })?)
                 .ok_or_else(|| anyhow::anyhow!("contract_zipup_with: tensor not found in tn_b"))?;
 
+            if let Some(limit) = block_limit {
+                check_zipup_block_entries(center, &[t_a, t_b], limit)?;
+            }
             let contracted = leaves.contract_pair(t_a, t_b)?;
             let node_name = tn_a
                 .graph
@@ -2656,10 +2829,15 @@ where
                     &tensor_b,
                     &classes,
                     &orphan_legs,
+                    &format!("{source_name:?}"),
+                    block_limit,
                     leaves,
                 )?
             } else if is_leaf {
                 // Leaf node: contract A[source] * B[source]
+                if let Some(limit) = block_limit {
+                    check_zipup_block_entries(source_name, &[&tensor_a, &tensor_b], limit)?;
+                }
                 leaves
                     .contract_pair(&tensor_a, &tensor_b)
                     .context("Failed to contract leaf tensors")?
@@ -2671,6 +2849,10 @@ where
                 }
                 tensor_list.push(tensor_a);
                 tensor_list.push(tensor_b);
+                if let Some(limit) = block_limit {
+                    let tensors: Vec<&T> = tensor_list.iter().collect();
+                    check_zipup_block_entries(source_name, &tensors, limit)?;
+                }
                 leaves
                     .contract_list(&tensor_list)
                     .context("Failed to contract internal node tensors")?
@@ -2762,12 +2944,18 @@ where
                     &root_tensor_b,
                     &classes,
                     &orphan_legs,
+                    &format!("{root_name:?}"),
+                    block_limit,
                     leaves,
                 )?
             } else {
                 let mut tensor_list = r_list;
                 tensor_list.push(root_tensor_a);
                 tensor_list.push(root_tensor_b);
+                if let Some(limit) = block_limit {
+                    let tensors: Vec<&T> = tensor_list.iter().collect();
+                    check_zipup_block_entries(&root_name, &tensors, limit)?;
+                }
                 leaves
                     .contract_list(&tensor_list)
                     .context("Failed to contract root node tensors")?
@@ -2812,9 +3000,18 @@ where
                         root_tensor_b,
                         &classes,
                         &orphan_legs,
+                        &format!("{root_name:?}"),
+                        block_limit,
                         leaves,
                     )?
                 } else {
+                    if let Some(limit) = block_limit {
+                        check_zipup_block_entries(
+                            &root_name,
+                            &[root_tensor_a, root_tensor_b],
+                            limit,
+                        )?;
+                    }
                     center_ops
                         .contract_root_pair(root_tensor_a, root_tensor_b)
                         .context("Failed to contract root node tensors")?
@@ -3624,6 +3821,13 @@ pub struct ContractionOptions {
     /// Upper bound on the bond dimension. SRC additionally clamps this bound
     /// at each cut to the local row dimension and opposite-side support.
     pub max_bond_dim: Option<usize>,
+    /// Maximum number of entries in any exact zip-up contraction block.
+    ///
+    /// The limit is checked from the block's output indices before the block
+    /// is allocated. It applies only when zip-up is exact (a zero-threshold
+    /// SVD policy and no `max_bond_dim`); other methods and truncating zip-up
+    /// ignore it. `None` keeps the existing behavior.
+    pub max_block_entries: Option<usize>,
     /// Explicit SVD truncation policy (optional).
     pub svd_policy: Option<SvdTruncationPolicy>,
     /// QR-specific relative tolerance (optional).
@@ -3673,6 +3877,7 @@ impl Default for ContractionOptions {
         Self {
             method: ContractionMethod::default(),
             max_bond_dim: None,
+            max_block_entries: None,
             svd_policy: None,
             qr_rtol: None,
             nfullsweeps: 1,
@@ -3774,6 +3979,16 @@ impl ContractionOptions {
     /// or opposite-side support than this bound.
     pub fn with_max_bond_dim(mut self, max_bond_dim: usize) -> Self {
         self.max_bond_dim = Some(max_bond_dim);
+        self
+    }
+
+    /// Limit each exact zip-up block to at most `max_entries` entries.
+    ///
+    /// The entry count is checked before allocating the block. The limit is
+    /// active only with a zero-threshold SVD policy and no `max_bond_dim`;
+    /// other methods and truncating zip-up ignore it.
+    pub fn with_max_block_entries(mut self, max_entries: usize) -> Self {
+        self.max_block_entries = Some(max_entries);
         self
     }
 
@@ -4163,14 +4378,23 @@ where
     tn_b.validate_context(context)?;
 
     match options.method {
-        ContractionMethod::Zipup => tn_a.contract_zipup_with_in(
-            tn_b,
-            center,
-            CanonicalForm::Unitary,
-            options.svd_policy,
-            options.max_bond_dim,
-            context,
-        ),
+        ContractionMethod::Zipup => {
+            let leaves = SessionLeaves(context.clone());
+            tn_a.contract_zipup_controlled_with(
+                tn_b,
+                center,
+                CanonicalForm::Unitary,
+                options.svd_policy,
+                options.max_bond_dim,
+                options.max_block_entries,
+                ContractionTopology::PruneScalarSubtrees,
+                &IdentityNodes::new(),
+                &leaves,
+                &GlobalZipupCenterOps,
+                zipup_control::Complete,
+            )
+            .map_err(TreeTNOperationError::from)
+        }
         ContractionMethod::Fit => {
             super::fit::contract_fit_in(tn_a, tn_b, center, fit_options_from(&options), context)
         }
@@ -4272,6 +4496,7 @@ where
                 CanonicalForm::Unitary,
                 options.svd_policy,
                 options.max_bond_dim,
+                options.max_block_entries,
                 ContractionTopology::PruneScalarSubtrees,
                 &IdentityNodes::new(),
                 session,
@@ -4406,6 +4631,11 @@ where
 /// limit. With [`ContractionMethod::Fit`] and a
 /// [`ContractionOptions::residual_check`] probe whose estimate reaches its
 /// `tol`, returns [`TreeTNOperationError::FitResidualCheckFailed`].
+/// With an exact zip-up and [`ContractionOptions::max_block_entries`] set,
+/// returns [`TreeTNOperationError::ZipupBlockEntriesLimitExceeded`] before
+/// allocating a block that exceeds the limit, or
+/// [`TreeTNOperationError::ZipupBlockEntriesOverflow`] if its entry count
+/// overflows `usize`.
 ///
 pub fn contract<T, V>(
     tn_a: &TreeTN<T, V>,
@@ -4425,9 +4655,20 @@ where
     }
 
     match options.method {
-        ContractionMethod::Zipup => {
-            tn_a.contract_zipup(tn_b, center, options.svd_policy, options.max_bond_dim)
-        }
+        ContractionMethod::Zipup => tn_a
+            .contract_zipup_controlled(
+                tn_b,
+                center,
+                CanonicalForm::Unitary,
+                options.svd_policy,
+                options.max_bond_dim,
+                options.max_block_entries,
+                ContractionTopology::PruneScalarSubtrees,
+                &IdentityNodes::new(),
+                &GlobalLeaves,
+                zipup_control::Complete,
+            )
+            .map_err(TreeTNOperationError::from),
         ContractionMethod::Fit => {
             super::fit::contract_fit(tn_a, tn_b, center, fit_options_from(&options))
         }
@@ -4853,6 +5094,7 @@ where
         form: CanonicalForm,
         svd_policy: Option<SvdTruncationPolicy>,
         max_bond_dim: Option<usize>,
+        max_block_entries: Option<usize>,
         topology_mode: ContractionTopology,
         identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
@@ -4864,6 +5106,7 @@ where
             form,
             svd_policy,
             max_bond_dim,
+            max_block_entries,
             topology_mode,
             identity_nodes,
             &leaves,

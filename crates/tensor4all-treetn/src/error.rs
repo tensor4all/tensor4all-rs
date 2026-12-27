@@ -422,6 +422,32 @@ pub enum SelectedIndexContractionError {
         /// Error message from the TreeTN constructor.
         message: String,
     },
+    /// An exact zip-up block exceeded the requested size before allocation.
+    #[error(
+        "{context}exact zip-up block at node {node} has {entries} entries, above max_block_entries {max_block_entries}"
+    )]
+    ZipupBlockEntriesLimitExceeded {
+        /// Debug representation of the TreeTN node where the block is formed.
+        node: String,
+        /// Number of entries the block would contain.
+        entries: usize,
+        /// Caller-provided maximum block size.
+        max_block_entries: usize,
+        /// Rendered call context layers, each followed by `": "`.
+        context: String,
+    },
+    /// An exact zip-up block's entry count overflowed `usize` before allocation.
+    #[error(
+        "{context}exact zip-up block at node {node} has an entry count that overflows usize (max_block_entries {max_block_entries})"
+    )]
+    ZipupBlockEntriesOverflow {
+        /// Debug representation of the TreeTN node where the block is formed.
+        node: String,
+        /// Caller-provided maximum block size.
+        max_block_entries: usize,
+        /// Rendered call context layers, each followed by `": "`.
+        context: String,
+    },
     /// The underlying partial contraction failed.
     #[error("selected-index contraction failed: {message}")]
     PartialContractFailed {
@@ -463,6 +489,10 @@ mod tests;
 ///   rerun with another seed tells a real failure from an unlucky probe.
 /// - [`Self::SrcErrorAboveLimit`]: see [`SrcErrorAboveLimit`].
 /// - [`Self::SrcSumBelowRounding`]: see [`SrcSumBelowRounding`].
+/// - [`Self::ZipupBlockEntriesLimitExceeded`]: raise the block-entry limit or
+///   use a truncating zip-up path.
+/// - [`Self::ZipupBlockEntriesOverflow`]: reduce the block dimensions or use a
+///   truncating zip-up path.
 /// - [`Self::Operation`]: the wrapped source chain identifies the failing stage.
 #[derive(Debug, thiserror::Error)]
 pub enum TreeTNOperationError {
@@ -569,6 +599,34 @@ pub enum TreeTNOperationError {
         /// Rendered `anyhow` context layers, each followed by `": "`.
         context: String,
     },
+    /// An exact zip-up block exceeds the caller's entry limit. The check runs
+    /// before the dense block is allocated.
+    #[error(
+        "{context}exact zip-up block at node {node} has {entries} entries, above max_block_entries {max_block_entries}"
+    )]
+    ZipupBlockEntriesLimitExceeded {
+        /// Debug representation of the TreeTN node where the block is formed.
+        node: String,
+        /// Number of entries the block would contain.
+        entries: usize,
+        /// Caller-provided maximum block size.
+        max_block_entries: usize,
+        /// Rendered `anyhow` context layers, each followed by `": "`.
+        context: String,
+    },
+    /// An exact zip-up block's entry count overflows `usize`. The check runs
+    /// before the dense block is allocated.
+    #[error(
+        "{context}exact zip-up block at node {node} has an entry count that overflows usize (max_block_entries {max_block_entries})"
+    )]
+    ZipupBlockEntriesOverflow {
+        /// Debug representation of the TreeTN node where the block is formed.
+        node: String,
+        /// Caller-provided maximum block size.
+        max_block_entries: usize,
+        /// Rendered `anyhow` context layers, each followed by `": "`.
+        context: String,
+    },
     /// An underlying tensor, storage, or backend operation failed, or an
     /// internal invariant was violated.
     #[error("TreeTN operation failed: {source}")]
@@ -654,6 +712,26 @@ impl TreeTNOperationError {
                 payload,
                 context: format!("{context}: {outer}"),
             },
+            Self::ZipupBlockEntriesLimitExceeded {
+                node,
+                entries,
+                max_block_entries,
+                context: outer,
+            } => Self::ZipupBlockEntriesLimitExceeded {
+                node,
+                entries,
+                max_block_entries,
+                context: format!("{context}: {outer}"),
+            },
+            Self::ZipupBlockEntriesOverflow {
+                node,
+                max_block_entries,
+                context: outer,
+            } => Self::ZipupBlockEntriesOverflow {
+                node,
+                max_block_entries,
+                context: format!("{context}: {outer}"),
+            },
         }
     }
 }
@@ -686,6 +764,17 @@ enum Class {
     },
     SrcSumBelowRounding {
         payload: SrcSumBelowRounding,
+        context: String,
+    },
+    ZipupBlockEntriesLimitExceeded {
+        node: String,
+        entries: usize,
+        max_block_entries: usize,
+        context: String,
+    },
+    ZipupBlockEntriesOverflow {
+        node: String,
+        max_block_entries: usize,
         context: String,
     },
 }
@@ -727,15 +816,35 @@ impl Class {
                     context: context.clone(),
                 }
             }
+            TreeTNOperationError::ZipupBlockEntriesLimitExceeded {
+                node,
+                entries,
+                max_block_entries,
+                context,
+            } => Self::ZipupBlockEntriesLimitExceeded {
+                node: node.clone(),
+                entries: *entries,
+                max_block_entries: *max_block_entries,
+                context: context.clone(),
+            },
+            TreeTNOperationError::ZipupBlockEntriesOverflow {
+                node,
+                max_block_entries,
+                context,
+            } => Self::ZipupBlockEntriesOverflow {
+                node: node.clone(),
+                max_block_entries: *max_block_entries,
+                context: context.clone(),
+            },
         }
     }
 
     /// The variant around `source`. `ScalarKindMismatch`, `InvalidCandidates`,
-    /// `FitResidualCheckFailed`, `SrcErrorAboveLimit` and `SrcSumBelowRounding`
-    /// have no chain to hold it, so each keeps the failure's own payload and
-    /// context unchanged: the links above it may be wrappers that already
-    /// render the failure, and prefixing their text would repeat it on every
-    /// crossing.
+    /// `FitResidualCheckFailed`, `SrcErrorAboveLimit`, `SrcSumBelowRounding`,
+    /// and the two zip-up block-entry errors have no chain to hold it, so each
+    /// keeps the failure's own payload and context unchanged: the links above
+    /// it may be wrappers that already render the failure, and prefixing their
+    /// text would repeat it on every crossing.
     fn into_error(self, source: anyhow::Error) -> TreeTNOperationError {
         match self {
             Self::InvalidConfiguration => TreeTNOperationError::InvalidConfiguration { source },
@@ -757,6 +866,26 @@ impl Class {
             Self::SrcSumBelowRounding { payload, context } => {
                 TreeTNOperationError::SrcSumBelowRounding { payload, context }
             }
+            Self::ZipupBlockEntriesLimitExceeded {
+                node,
+                entries,
+                max_block_entries,
+                context,
+            } => TreeTNOperationError::ZipupBlockEntriesLimitExceeded {
+                node,
+                entries,
+                max_block_entries,
+                context,
+            },
+            Self::ZipupBlockEntriesOverflow {
+                node,
+                max_block_entries,
+                context,
+            } => TreeTNOperationError::ZipupBlockEntriesOverflow {
+                node,
+                max_block_entries,
+                context,
+            },
         }
     }
 }
