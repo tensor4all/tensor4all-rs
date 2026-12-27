@@ -63,6 +63,15 @@ fn with_forced_tensor_initialization_failure<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
+/// A scalar whose tensor could not be built when it was needed.
+fn failed_scalar(value: f64) -> AnyScalar {
+    with_forced_tensor_initialization_failure(|| {
+        let scalar = AnyScalar::new_real(value);
+        assert!(scalar.as_tensor().is_err());
+        scalar
+    })
+}
+
 #[test]
 fn compact_sum_preserves_f32_and_c32_dtype_with_and_without_ad() {
     let indices = || vec![crate::DynIndex::new_dyn(2), crate::DynIndex::new_dyn(2)];
@@ -131,7 +140,7 @@ fn tracked_scalar_arithmetic_preserves_autodiff() {
 
 #[test]
 fn scalar_tensor_initialization_failure_is_retained_for_tensor_operations() {
-    let scalar = with_forced_tensor_initialization_failure(|| AnyScalar::new_real(2.0));
+    let scalar = failed_scalar(2.0);
     assert_eq!(scalar.real(), 2.0);
     assert!(!scalar.tracks_grad());
 
@@ -223,10 +232,10 @@ fn tracked_backend_failure_preserves_typed_diagnostic_through_fallback() {
 #[test]
 fn every_infallible_scalar_fallback_retains_the_error_and_detaches() {
     let failed = AnyScalar {
-        tensor: Err(AnyScalarTensorError::Operation {
+        tensor: AnyScalar::slot(Err(AnyScalarTensorError::Operation {
             op: "seed",
             source: Arc::new(std::io::Error::other("forced tracked scalar failure")),
-        }),
+        })),
         value: ScalarValue::F64(2.0),
     };
     let one = AnyScalar::new_real(1.0);
@@ -255,7 +264,7 @@ fn every_infallible_scalar_fallback_retains_the_error_and_detaches() {
 
 #[test]
 fn every_infallible_scalar_operation_retains_an_initialization_error() {
-    let failed = with_forced_tensor_initialization_failure(|| AnyScalar::new_real(2.0));
+    let failed = failed_scalar(2.0);
     let one = AnyScalar::new_real(1.0);
 
     let results = [
@@ -334,4 +343,58 @@ fn failed_tracked_operation_is_detached_but_error_stays_retrievable() {
     let chained = (&failed + &x) * &x;
     assert!(!chained.tracks_grad());
     assert!(chained.as_tensor().is_err());
+}
+
+#[test]
+fn untracked_values_need_no_tensor() {
+    // Building any tensor inside this closure would leave an error behind.
+    let results = with_forced_tensor_initialization_failure(|| {
+        let (a, b) = (AnyScalar::new_real(2.0), AnyScalar::new_complex(1.0, -3.0));
+        let tensor = crate::defaults::idx_tensor::IdxTensor::from_dense(
+            vec![crate::DynIndex::new_dyn(2)],
+            vec![1.0_f64, 2.0],
+        )
+        .unwrap();
+        let scaled = tensor.scale(a.clone()).unwrap();
+        assert_eq!(scaled.to_vec::<f64>().unwrap(), vec![2.0, 4.0]);
+        let sum = tensor.axpby(a.clone(), &scaled, a.clone()).unwrap();
+        assert_eq!(sum.to_vec::<f64>().unwrap(), vec![6.0, 12.0]);
+        [
+            &a + &b,
+            &a * &b,
+            &a / &b,
+            -&a,
+            b.conj(),
+            b.real_part(),
+            b.imag_part(),
+            b.sqrt(),
+            a.powf(0.5),
+            b.powi(3),
+            a,
+            b,
+        ]
+    });
+    for scalar in results {
+        assert!(scalar.is_plain_value());
+        let copy = scalar.clone();
+        assert!(!scalar.tracks_grad());
+        // The tensor built later holds the same value and element type.
+        let rebuilt = AnyScalar::from_tensor(scalar.as_tensor().unwrap().clone()).unwrap();
+        assert_eq!(
+            format!("{:?}", rebuilt.value()),
+            format!("{:?}", scalar.value())
+        );
+        assert!(!scalar.is_plain_value() && !copy.is_plain_value());
+    }
+}
+
+#[test]
+fn gradients_flow_through_values_without_a_tensor() {
+    let x = AnyScalar::new_real(3.0).enable_grad().unwrap();
+    let plain = AnyScalar::new_real(2.0);
+    assert!(plain.is_plain_value());
+    let y = &(&x * &plain) + &plain.clone();
+    y.backward().unwrap();
+    assert_eq!(y.as_f64(), Some(8.0));
+    assert_eq!(x.grad().unwrap().unwrap().as_f64(), Some(2.0));
 }

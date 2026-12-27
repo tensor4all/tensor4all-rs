@@ -9,7 +9,9 @@ use tensor4all_treetn::{CachedEvaluatorOptions, EvaluationHint, TreeTN, TreeTNCa
 use crate::error::{invalid_argument, InterpolativeQttError, Result};
 #[cfg(test)]
 use crate::interpolation::{build_refined_cores, SampleBatch};
-use crate::interpolation::{dense_test_points, interval_points, unfuse_external_index};
+use crate::interpolation::{
+    dense_test_points, interval_points, require_finite, unfuse_external_index,
+};
 use crate::interval::NInterval;
 use crate::{get_chebyshev_grid, InterpolativeQtt, InterpolativeScalar, LagrangePolynomials};
 
@@ -1047,9 +1049,7 @@ where
             actual: values.len(),
         });
     }
-    if values.iter().any(|x| !x.abs_val().is_finite()) {
-        return Err(InterpolativeQttError::NonFinite);
-    }
+    require_finite(&values)?;
     Ok(values)
 }
 

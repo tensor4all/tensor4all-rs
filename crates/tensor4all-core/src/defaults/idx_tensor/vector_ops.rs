@@ -171,7 +171,9 @@ impl IdxTensor {
         if scalar.tracks_grad() || (scalar.is_complex() && !T::IS_COMPLEX) {
             return None;
         }
-        scalar.as_tensor().ok()?.eager_value()?;
+        if !scalar.is_plain_value() {
+            scalar.as_tensor().ok()?.eager_value()?;
+        }
         Some(T::from_widened_parts(scalar.real(), scalar.imag()))
     }
 
@@ -215,7 +217,8 @@ impl IdxTensor {
         ) -> Option<std::result::Result<IdxTensor, IdxTensorError>> {
             let values = tensor.dense_vector_slice::<T>()?;
             let same_dtype = T::IS_COMPLEX == U::IS_COMPLEX;
-            if !(same_dtype && scalar.as_tensor().is_ok()) && !fits_host_kernel::<U>(values.len()) {
+            let no_error = scalar.is_plain_value() || scalar.as_tensor().is_ok();
+            if !(same_dtype && no_error) && !fits_host_kernel::<U>(values.len()) {
                 return None;
             }
             let coefficient = U::from_widened_parts(scalar.real(), scalar.imag());
@@ -251,15 +254,17 @@ impl IdxTensor {
         if scalar.tracks_grad() {
             return None;
         }
-        match scalar.as_tensor() {
-            Ok(tensor) => {
-                tensor.eager_value()?;
+        if !scalar.is_plain_value() {
+            match scalar.as_tensor() {
+                Ok(tensor) => {
+                    tensor.eager_value()?;
+                }
+                // Without `global-defaults` an untracked scalar never has a tensor;
+                // its value joins the payload's runtime, as in `scale_eager_payload`.
+                #[cfg(not(feature = "global-defaults"))]
+                Err(_) if self.storage.eager().is_some() => {}
+                Err(_) => return None,
             }
-            // Without `global-defaults` an untracked scalar never has a tensor;
-            // its value joins the payload's runtime, as in `scale_eager_payload`.
-            #[cfg(not(feature = "global-defaults"))]
-            Err(_) if self.storage.eager().is_some() => {}
-            Err(_) => return None,
         }
         match (self.storage.dtype()?, scalar.is_complex()) {
             (DType::F32, false) => scale(self, scalar, |x: f32| x),
