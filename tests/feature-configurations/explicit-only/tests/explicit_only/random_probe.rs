@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::f64::consts::FRAC_1_SQRT_2;
 
 use num_complex::Complex64;
-use tensor4all_core::{DynIndex, IdxTensor, SvdTruncationPolicy};
+use tensor4all_core::{DynIndex, ExecutionContext, IdxTensor, SvdTruncationPolicy};
 use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
 use tensor4all_treetn::contraction::{contract_in, contract_on_session, ContractionOptions};
 use tensor4all_treetn::{
@@ -70,6 +70,21 @@ fn product_pair(phase: Complex64) -> (Network, Network) {
         chain(&sites(&out_a, &contracted), &indices(2), 1.0, phase),
         chain(&sites(&contracted, &out_b), &indices(2), 1.0, phase),
     )
+}
+
+/// `network` with every tensor owned by `context`. The context route brings its
+/// operands into QR form on the context that owns them, so it needs one here.
+fn owned_by(network: &Network, context: &ExecutionContext) -> Network {
+    let names = network.node_names();
+    let tensors = names
+        .iter()
+        .map(|name| {
+            let node = network.node_index(name).unwrap();
+            let tensor = network.tensor(node).unwrap();
+            tensor.adopt_into(context).unwrap()
+        })
+        .collect();
+    TreeTN::from_tensors(tensors, names).unwrap()
 }
 
 fn phases() -> [Complex64; 2] {
@@ -139,7 +154,10 @@ fn a_fit_on_a_session_is_checked_without_the_global_route() {
 #[test]
 fn a_fit_in_a_context_is_checked_without_the_global_route() {
     let (_cpu, context) = cpu_context(1);
-    assert_fit_is_checked(|a, b, options| contract_in(a, b, &CENTER, options, &context));
+    assert_fit_is_checked(|a, b, options| {
+        let (a, b) = (owned_by(a, &context), owned_by(b, &context));
+        contract_in(&a, &b, &CENTER, options, &context)
+    });
 }
 
 #[test]

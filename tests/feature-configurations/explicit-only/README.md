@@ -53,5 +53,6 @@ CI runs the same command in the Lint job of `.github/workflows/CI_rs.yml`.
   at the read step that packs its sites (`to_vec` needs a runtime), so there is
   no host computation a norm fallback could use;
 - the random-probe residual check of a sum fit and of a Fit on a caller's session
-  or context, and that of `square_linsolve_on_session`, run on host-only inputs
-  and return the known estimate or verdict (#1908).
+  or context, and that of `square_linsolve_on_session`, return the known estimate
+  or verdict (#1908). The inputs are host-only, except on the context route, whose
+  zip-up start needs operands that the context owns.
