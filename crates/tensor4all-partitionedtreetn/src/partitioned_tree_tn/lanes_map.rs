@@ -167,15 +167,15 @@ where
     ///
     /// Returns the first error raised by `f` in canonical [`Self::iter`]
     /// order, [`PartitionedTreeTNError::LaneFanOut`] when the lane executor
-    /// fails, [`PartitionedTreeTNError::OutsideCoverage`] if `self.coverage()`
-    /// is `Some(cov)` on a compatible site space and a returned patch's
-    /// projector reaches outside `cov`, or the first validation error from
+    /// fails, [`PartitionedTreeTNError::OverlappingProjectors`] if two returned
+    /// patches have equal or overlapping projectors,
+    /// [`PartitionedTreeTNError::OutsideCoverage`] if `self.coverage()` is
+    /// `Some(cov)` on a compatible site space and a returned patch's projector
+    /// reaches outside `cov`, or the first validation error from
     /// [`Self::from_subdomains`]:
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`],
-    /// [`PartitionedTreeTNError::DTypeMismatch`],
-    /// [`PartitionedTreeTNError::OverlappingProjectors`], or a patch
-    /// validation error.
+    /// [`PartitionedTreeTNError::DTypeMismatch`], or a patch validation error.
     ///
     /// # Examples
     ///

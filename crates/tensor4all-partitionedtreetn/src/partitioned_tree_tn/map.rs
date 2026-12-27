@@ -46,6 +46,8 @@ where
     /// Returns [`PartitionedTreeTNError::DerivedRegion`](crate::PartitionedTreeTNError::DerivedRegion) when a derived region cannot be preserved after mapping.
     ///
     /// Returns the first error raised by `f`,
+    /// [`PartitionedTreeTNError::OverlappingProjectors`](crate::PartitionedTreeTNError::OverlappingProjectors)
+    /// if two returned patches have equal or overlapping projectors,
     /// [`PartitionedTreeTNError::OutsideCoverage`](crate::PartitionedTreeTNError::OutsideCoverage)
     /// if `self.coverage()` is `Some(cov)` on a compatible site space and a
     /// returned patch's projector reaches outside `cov`,
@@ -55,7 +57,6 @@ where
     /// [`PartitionedTreeTNError::TopologyMismatch`](crate::PartitionedTreeTNError::TopologyMismatch),
     /// [`PartitionedTreeTNError::SiteIndexMismatch`](crate::PartitionedTreeTNError::SiteIndexMismatch),
     /// [`PartitionedTreeTNError::DTypeMismatch`](crate::PartitionedTreeTNError::DTypeMismatch),
-    /// [`PartitionedTreeTNError::OverlappingProjectors`](crate::PartitionedTreeTNError::OverlappingProjectors),
     /// or a patch validation error.
     ///
     /// # Examples
