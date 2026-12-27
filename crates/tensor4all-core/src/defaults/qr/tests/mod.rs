@@ -1,6 +1,7 @@
 use super::*;
 use crate::index::DefaultIndex as Index;
 use crate::unfold_split;
+use crate::TensorContractionLike;
 use num_complex::Complex64;
 use tensor4all_tensorbackend::native_tensor_primal_to_dense_col_major;
 
@@ -284,4 +285,140 @@ fn qr_with_rtol_above_one_keeps_at_least_one_row() {
     .unwrap();
     assert_eq!(q.dims(), vec![2, 1]);
     assert_eq!(r.dims(), vec![1, 2]);
+}
+
+/// Upper-triangular `k x n` payloads, column-major, that hold one non-finite entry.
+fn upper_payloads_with_one_non_finite_entry() -> Vec<(&'static str, Vec<f64>)> {
+    vec![
+        ("NaN on the diagonal", vec![1.0, 0.0, 0.0, f64::NAN]),
+        ("NaN above the diagonal", vec![1.0, 0.0, f64::NAN, 1.0]),
+        ("NaN in the first row", vec![f64::NAN, 0.0, 0.0, 1.0]),
+        (
+            "infinity on the diagonal",
+            vec![1.0, 0.0, 0.0, f64::INFINITY],
+        ),
+        ("negative infinity", vec![1.0, 0.0, f64::NEG_INFINITY, 1.0]),
+    ]
+}
+
+#[test]
+fn compute_retained_rows_qr_from_dense_refuses_a_non_finite_entry() {
+    for (what, r) in upper_payloads_with_one_non_finite_entry() {
+        let error = compute_retained_rows_qr_from_dense(&r, 2, 2, 1.0e-15).unwrap_err();
+        assert!(
+            matches!(error, QrError::ComputationError(_)),
+            "{what}: {error:?}"
+        );
+        // The entry itself is refused, before any row norm is formed.
+        assert!(
+            error.to_string().contains("non-finite entry"),
+            "{what}: {error}"
+        );
+    }
+    let r = [
+        Complex64::new(1.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(1.0, f64::NAN),
+    ];
+    let error = compute_retained_rows_qr_from_dense(&r, 2, 2, 1.0e-15).unwrap_err();
+    assert!(matches!(error, QrError::ComputationError(_)), "{error:?}");
+}
+
+#[test]
+fn compute_retained_rows_qr_from_dense_ranks_rows_whose_squared_norm_overflows() {
+    // `1e155^2` overflows, but the row norms 1e155 and 1e150 are finite, and
+    // their ratio 1e-5 is above `rtol`: both rows stay.
+    let r = [1.0e155, 0.0, 0.0, 1.0e150];
+    assert_eq!(
+        compute_retained_rows_qr_from_dense(&r, 2, 2, 1.0e-15).unwrap(),
+        vec![0, 1]
+    );
+    // The threshold stays relative: 1e180 is below 1e-15 * 1e200.
+    let r = [1.0e200, 0.0, 0.0, 1.0e180];
+    assert_eq!(
+        compute_retained_rows_qr_from_dense(&r, 2, 2, 1.0e-15).unwrap(),
+        vec![0]
+    );
+}
+
+/// The name of a QR route and its result.
+type RouteResult = (&'static str, Result<(IdxTensor, IdxTensor), QrError>);
+
+/// Truncated QR of `tensor` on the eager, context-scoped and explicit-session routes.
+fn truncated_qr_on_every_route(tensor: &IdxTensor, left: &[DynIndex]) -> Vec<RouteResult> {
+    let options = QrOptions::default();
+    let context = ExecutionContext::Cpu(std::sync::Arc::new(
+        tensor4all_tensorbackend::CpuExecutionContext::from_backend(
+            tensor4all_tensorbackend::CpuBackend::new(),
+        ),
+    ));
+    let in_context = IdxTensor::from_dense_in(
+        &context,
+        tensor.indices().to_vec(),
+        tensor.to_vec::<f64>().unwrap(),
+    )
+    .unwrap();
+    let mut backend = tensor4all_tensorbackend::CpuBackend::with_threads(1).unwrap();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(backend.engine_mut());
+    vec![
+        ("qr_with", qr_with::<f64>(tensor, left, &options)),
+        (
+            "qr_with_in",
+            qr_with_in::<f64>(&in_context, left, &options, &context),
+        ),
+        (
+            "qr_with_on_session",
+            qr_with_on_session::<f64>(&mut session, tensor, left, &options),
+        ),
+    ]
+}
+
+#[test]
+fn truncated_qr_refuses_a_non_finite_entry_on_every_route() {
+    // Column-major [[1, 0], [0, value]]: before, the second row was dropped and
+    // the finite first row came back as an `Ok` rank-1 factorization.
+    for value in [f64::NAN, f64::INFINITY] {
+        let i = Index::new_dyn(2);
+        let j = Index::new_dyn(2);
+        let tensor = IdxTensor::from_dense(vec![i.clone(), j], vec![1.0, 0.0, 0.0, value]).unwrap();
+        for (route, result) in truncated_qr_on_every_route(&tensor, std::slice::from_ref(&i)) {
+            match result {
+                Err(QrError::ComputationError(_)) => {}
+                Err(error) => panic!("{route}, {value}: expected ComputationError, got {error:?}"),
+                Ok((q, r)) => panic!(
+                    "{route}, {value}: expected an error, got Q {:?} and R {:?}",
+                    q.to_vec::<f64>().unwrap(),
+                    r.to_vec::<f64>().unwrap()
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn truncated_qr_keeps_a_row_whose_squared_norm_overflows_on_every_route() {
+    // Column-major [[1e155, 0], [0, 1e150]]: rank 2, and Q R reproduces it.
+    let i = Index::new_dyn(2);
+    let j = Index::new_dyn(2);
+    let data = vec![1.0e155, 0.0, 0.0, 1.0e150];
+    let tensor = IdxTensor::from_dense(vec![i.clone(), j], data.clone()).unwrap();
+    for (route, result) in truncated_qr_on_every_route(&tensor, std::slice::from_ref(&i)) {
+        let (q, r) = result.unwrap_or_else(|error| panic!("{route}: {error:?}"));
+        assert_eq!(q.dims(), vec![2, 2], "{route}");
+        let product = q.contract_pair(&r).unwrap();
+        let recovered = product.to_vec::<f64>().unwrap();
+        // The relative error of each entry, measured against the largest one.
+        let error = recovered
+            .iter()
+            .zip(&data)
+            .map(|(recovered, expected)| (recovered - expected).abs() / 1.0e155)
+            .fold(0.0_f64, f64::max);
+        assert!(error < 1.0e-15, "{route}: {recovered:?}");
+        // The small diagonal entry keeps its own relative accuracy.
+        assert!(
+            (recovered[3] / 1.0e150 - 1.0).abs() < 1.0e-12,
+            "{route}: {recovered:?}"
+        );
+    }
 }
