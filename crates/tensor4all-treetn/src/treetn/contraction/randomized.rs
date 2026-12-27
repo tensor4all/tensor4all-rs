@@ -10,8 +10,8 @@ use tensor4all_core::{
 use tensor4all_tensorbackend::ExecutionContext;
 
 use super::{
-    ContractionMethod, ContractionOptions, ContractionTopology, GlobalLeaves, IdentityNodes,
-    LeafOps, SessionLeaves,
+    ContractionMethod, ContractionOptions, ContractionTopology, DenseValues, GlobalLeaves,
+    IdentityNodes, LeafOps, SessionLeaves,
 };
 use crate::{CanonicalForm, TreeTN, TreeTNOperationError};
 
@@ -48,6 +48,12 @@ impl<T: TensorLike, R: Rng + ?Sized> LeafOps<T> for RandomizedLeaves<'_, T, R> {
     }
     fn conj(&self, t: &T) -> Result<T> {
         self.base.conj(t)
+    }
+    fn dense_from_values(&self, indices: Vec<T::Index>, values: DenseValues) -> Result<T> {
+        self.base.dense_from_values(indices, values)
+    }
+    fn read_scalar(&self, t: &T) -> Result<tensor4all_core::AnyScalar> {
+        self.base.read_scalar(t)
     }
     fn axpby(
         &self,
@@ -150,6 +156,11 @@ where
 /// # Errors
 /// Returns [`TreeTNOperationError`] for invalid options/topology, unsupported
 /// tensor factorization, or an underlying contraction/decomposition failure.
+/// Returns [`TreeTNOperationError::FitResidualCheckFailed`] when a Fit's
+/// [`ContractionOptions::residual_check`] probe reaches its `tol`, and
+/// [`TreeTNOperationError::InvalidConfiguration`] for a residual check with
+/// `Zipup`, a [`ResidualCheck::Full`](crate::ResidualCheck::Full), or invalid
+/// probe parameters.
 ///
 /// # Examples
 /// ```
@@ -195,6 +206,11 @@ where
 /// # Errors
 /// Returns [`TreeTNOperationError`] for invalid options, foreign contexts,
 /// unsupported topology/storage, or a backend failure.
+/// Returns [`TreeTNOperationError::FitResidualCheckFailed`] when a Fit's
+/// [`ContractionOptions::residual_check`] probe reaches its `tol`, and
+/// [`TreeTNOperationError::InvalidConfiguration`] for a residual check with
+/// `Zipup`, a [`ResidualCheck::Full`](crate::ResidualCheck::Full), or invalid
+/// probe parameters.
 ///
 /// # Examples
 /// ```

@@ -616,7 +616,10 @@ where
 /// [`PartitionedTreeTNError::TreeTN`],
 /// [`PartitionedTreeTNError::VolumeOverflow`], or
 /// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] from contraction or
-/// output truncation. Errors in skipped numerical work are not evaluated.
+/// output truncation. A Fit that fails its residual check is a
+/// [`PartitionedTreeTNError::TreeTN`] with a
+/// `TreeTNOperationError::FitResidualCheckFailed` source. Errors in skipped
+/// numerical work are not evaluated.
 /// Neither input is mutated.
 ///
 /// # Examples

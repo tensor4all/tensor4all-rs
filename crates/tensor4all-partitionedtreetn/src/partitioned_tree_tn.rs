@@ -2418,8 +2418,13 @@ where
     /// TreeTN/backend error. When neither operand's coverage constrains a
     /// contracted index, the result carries the intersection of the operands'
     /// coverages on the output indices.
-    /// Method-specific initialization, RSVD, and SRC option failures are
-    /// [`PartitionedTreeTNError::TreeTN`] with a
+    ///
+    /// Returns [`PartitionedTreeTNError::FitResidualCheckFailed`], naming the
+    /// output patch, when the Fit of a pair fails the check that
+    /// [`ContractionOptions::residual_check`] asks for.
+    ///
+    /// Method-specific initialization, RSVD, SRC, and residual-check option
+    /// failures are [`PartitionedTreeTNError::TreeTN`] with a
     /// `TreeTNOperationError::InvalidConfiguration` source; the other invalid
     /// options listed above use [`PartitionedTreeTNError::InvalidOptions`].
     /// The operation returns a new partition, so failure cannot mutate either input.
@@ -2613,8 +2618,14 @@ where
     /// projector in `wanted` lies outside the operands' derived output
     /// coverage, or a typed TreeTN/backend error. When all checks succeed, the
     /// result's coverage is set to the canonicalized `wanted` projectors. Operand validation runs even when no pair is
-    /// selected. Method-specific invalid initialization, RSVD, or SRC options
-    /// use [`PartitionedTreeTNError::TreeTN`] with an
+    /// selected.
+    ///
+    /// Returns [`PartitionedTreeTNError::FitResidualCheckFailed`], naming the
+    /// wanted output patch, when the Fit of a pair fails the check that
+    /// [`ContractionOptions::residual_check`] asks for.
+    ///
+    /// Method-specific invalid initialization, RSVD, SRC, or residual-check
+    /// options use [`PartitionedTreeTNError::TreeTN`] with an
     /// `TreeTNOperationError::InvalidConfiguration` source; other invalid
     /// options use [`PartitionedTreeTNError::InvalidOptions`]. Neither input
     /// is mutated.
@@ -2837,8 +2848,9 @@ where
          -> Result<()> {
             #[cfg(test)]
             CONTRACTED_PAIRS.with(|count| count.set(count.get() + 1));
-            let Some(contribution) =
-                left.contract_partition_pair(right, center, options.clone(), seed)?
+            let Some(contribution) = left
+                .contract_partition_pair(right, center, options.clone(), seed)
+                .map_err(|error| error.naming_output(&output))?
             else {
                 return Ok(());
             };

@@ -79,7 +79,7 @@ pub use localupdate::{
 // Re-export the variational sum-fit entry point and its contraction options alias.
 pub use fit::{
     contract_fit_in, fit_sum, fit_sum_with_report, fit_sum_with_report_on_session,
-    FitContractionOptions as FitOptions, FitSumResult, FitTruncation,
+    FitContractionOptions as FitOptions, FitResidualReport, FitSumResult, FitTruncation,
 };
 
 // Re-export partial contraction types

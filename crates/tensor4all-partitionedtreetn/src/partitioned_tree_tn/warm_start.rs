@@ -87,7 +87,9 @@ where
     /// ([`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::DTypeMismatch`]) and carry exactly the pair's
     /// output site indices on every node ([`PartitionedTreeTNError::TreeTN`]).
-    /// Otherwise returns the errors of [`Self::contract_selected`].
+    /// Returns [`PartitionedTreeTNError::FitResidualCheckFailed`] when the Fit
+    /// of a pair, seeded or not, fails its residual check. Otherwise returns the
+    /// errors of [`Self::contract_selected`].
     ///
     /// # Examples
     ///
@@ -167,7 +169,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::contract_selected_from_initial`] and of
+    /// Returns the errors of [`Self::contract_selected_from_initial`], including
+    /// [`PartitionedTreeTNError::FitResidualCheckFailed`], and of
     /// [`Self::contract_selected_on_session`].
     ///
     /// # Examples
@@ -265,7 +268,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::contract_selected_from_initial`] and of
+    /// Returns the errors of [`Self::contract_selected_from_initial`], including
+    /// [`PartitionedTreeTNError::FitResidualCheckFailed`], and of
     /// [`Self::contract_selected_on_lanes`].
     ///
     /// # Examples

@@ -135,8 +135,10 @@ For a cheap seed followed by variational refinement, use
 `TreeTN::fit_sum_with_pairwise_seed(&terms, order, per_add, FitOptions::new(1))`.
 The pairwise cutoff and cap control only the seed; fit options independently
 control the sweeps over **all original summands**. Give the fit a larger bond
-cap or an SVD policy to grow beyond the seed. The result contains `network`
-and `truncations`, with the absolute discarded norm for each two-node update.
+cap or an SVD policy to grow beyond the seed. The result contains `network`,
+`truncations`, with the absolute discarded norm for each two-node update, and
+`residual_check`, the estimate, tolerance and verdict of the random-probe
+check `FitOptions::with_residual_check` asks for (`None` when it is off).
 These local losses are relative to the untruncated local projection, not an
 accuracy certificate against the exact sum. Zero sweeps return the seed.
 `fit_sum_with_report(&terms, &seed, &center, options)` accepts a seed built
@@ -224,6 +226,18 @@ an output with no earlier patch, one summed from several pairs, and an exactly
 contracted pair get the patch `contract_selected` returns. A patch of the
 earlier result is checked only where a Fit starts from it; under an output
 summed from several pairs or contracted exactly it is neither used nor checked.
+
+`ContractionOptions::with_residual_check(ResidualCheck::random_probe(rank,
+samples, seed, tol))` checks each pair's Fit after its sweeps without forming
+the product: it estimates `max |<z, C> - <z, A B>| / |<z, A B>|` over random
+tensor trains `z` of bond dimension `rank`. An estimate at or above `tol` stops
+the contraction with `PartitionedTreeTNError::FitResidualCheckFailed`, which
+names the output patch. Choose `tol` above the error the truncation allows,
+since a Fit cut by its bond cap has a nonzero residual by construction. The
+estimate is not a bound: a probe with a small overlap `|<z, A B>|` inflates it,
+so a failed check is a reason to look, not a proof. Exactly contracted pairs
+and outputs summed from several pairs are not checked; `fit_sum_with_report`
+returns the same check for a sum fit in its report.
 
 ### Different patch layouts
 

@@ -31,6 +31,19 @@ use tensor4all_core::{AnyScalar, SvdTruncationPolicy};
 /// value is not an upper bound on the true relative residual. Use
 /// [`ResidualCheck::Full`] when a certified norm is required.
 ///
+/// # Fit contractions and sum fits
+///
+/// [`FitOptions::residual_check`](crate::FitOptions::residual_check) and
+/// [`ContractionOptions::residual_check`](crate::contraction::ContractionOptions::residual_check)
+/// take the same setting for a Fit contraction `C ≈ A B` and for
+/// [`fit_sum`](crate::fit_sum) `C ≈ Σᵢ Tᵢ`. There the estimator is
+/// `|⟨z, C⟩ - ⟨z, target⟩| / |⟨z, target⟩|`, with `z` drawn on `C`'s site
+/// indices and `target = A B` or `Σᵢ Tᵢ`, never formed. Only `Off` (their
+/// default) and `RandomProbe` are accepted; `Full` is refused. Choose `tol`
+/// above the error the truncation allows, since a fit cut by its bond cap has
+/// a nonzero residual by construction; and as above, a failed check is a
+/// reason to look at the result, not a proof that it is wrong.
+///
 /// On session/lanes paths (`square_linsolve_on_session`,
 /// `partitioned_linsolve_on_lanes`), only methods supported by
 /// `apply_linear_operator_on_session` (`naive`, `zipup`, `src`) are accepted

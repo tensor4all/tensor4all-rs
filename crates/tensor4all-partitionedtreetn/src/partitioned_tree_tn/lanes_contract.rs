@@ -254,7 +254,8 @@ where
     /// [`PartitionedTreeTNError::OverlappingProjectors`],
     /// [`PartitionedTreeTNError::RefinementTooLarge`],
     /// [`PartitionedTreeTNError::GroupSumLimit`],
-    /// [`PartitionedTreeTNError::OutsideCoverage`] — as well as
+    /// [`PartitionedTreeTNError::OutsideCoverage`],
+    /// [`PartitionedTreeTNError::FitResidualCheckFailed`] — as well as
     /// [`PartitionedTreeTNError::InvalidItemSites`] when `item_sites` names an
     /// index outside the output site space or projected by no output group, [`PartitionedTreeTNError::LaneFanOut`] when the lane executor
     /// fails, or [`PartitionedTreeTNError::TreeTN`] for contraction, sum,
@@ -359,7 +360,8 @@ where
     /// [`PartitionedTreeTNError::OutsideCoverage`] when any projector in
     /// `wanted` lies outside the operands' derived output coverage and
     /// [`PartitionedTreeTNError::InvalidItemSites`] even when `wanted` is
-    /// empty.
+    /// empty, and [`PartitionedTreeTNError::FitResidualCheckFailed`] when the
+    /// Fit of a pair fails its residual check.
     ///
     /// # Examples
     ///
@@ -445,7 +447,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::contract_selected_on_lanes`] except
+    /// Returns the errors of [`Self::contract_selected_on_lanes`], including
+    /// [`PartitionedTreeTNError::FitResidualCheckFailed`], except
     /// [`PartitionedTreeTNError::InvalidItemSites`] and
     /// [`PartitionedTreeTNError::LaneFanOut`].
     ///
@@ -674,13 +677,15 @@ where
                                 }
                                 #[cfg(test)]
                                 contracted_pairs.fetch_add(1, Ordering::Relaxed);
-                                let Some(contribution) = left.contract_partition_pair_on_session(
-                                    right,
-                                    center,
-                                    options.clone(),
-                                    seed,
-                                    session,
-                                )?
+                                let Some(contribution) = left
+                                    .contract_partition_pair_on_session(
+                                        right,
+                                        center,
+                                        options.clone(),
+                                        seed,
+                                        session,
+                                    )
+                                    .map_err(|error| error.naming_output(&expected_output))?
                                 else {
                                     continue;
                                 };
