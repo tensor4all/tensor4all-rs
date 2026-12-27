@@ -1468,6 +1468,114 @@ fn try_map_partitions_on_lanes_reports_the_first_fault_in_input_order() {
 }
 
 // ============================================================================
+// Equal output projectors
+// ============================================================================
+
+/// Two patches at `k = 0` whose coverage is that region, and two projectors
+/// to send both patches to: one inside the coverage and one outside it.
+fn partition_and_shared_targets() -> (PartitionedTreeTN<usize>, [Projector; 2]) {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    let targets = [0, 1].map(|ik| Projector::from_pairs([(k.clone(), ik)]).unwrap());
+    let partition = make_uneven_grouped_partition(&k, &s, &x, &[(0, 0, 2, 1.0), (0, 1, 3, 2.0)])
+        .with_coverage(vec![targets[0].clone()])
+        .unwrap();
+    (partition, targets)
+}
+
+fn move_to(
+    patch: &SubDomainTreeTN<usize>,
+    target: &Projector,
+    session: &mut Session<'_>,
+) -> tensor4all_partitionedtreetn::Result<SubDomainTreeTN<usize>> {
+    SubDomainTreeTN::new_on_session(patch.data().clone(), target.clone(), session)
+}
+
+#[test]
+fn try_map_patches_on_lanes_refuses_equal_output_projectors() {
+    let (partition, targets) = partition_and_shared_targets();
+    for lane_count in [1usize, 2, 4] {
+        let mut lanes = make_lanes(lane_count);
+        for target in &targets {
+            let err = partition
+                .try_map_patches_on_lanes(
+                    |patch, session| move_to(patch, target, session),
+                    &mut lanes,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, PartitionedTreeTNError::OverlappingProjectors),
+                "expected OverlappingProjectors for {target:?}, got {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn try_map_patches_on_session_refuses_equal_output_projectors() {
+    let (partition, targets) = partition_and_shared_targets();
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    for target in &targets {
+        let err = partition
+            .try_map_patches_on_session(
+                |patch, session| move_to(patch, target, session),
+                &mut session,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, PartitionedTreeTNError::OverlappingProjectors),
+            "expected OverlappingProjectors for {target:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn try_map_partitions_on_lanes_refuses_equal_output_projectors_within_one_partition_only() {
+    let (partition, [target, _]) = partition_and_shared_targets();
+    let halves: Vec<PartitionedTreeTN<usize>> = partition
+        .values()
+        .map(|patch| PartitionedTreeTN::from_subdomain(patch.clone()).unwrap())
+        .collect();
+
+    for lane_count in [1usize, 2, 4] {
+        let mut lanes = make_lanes(lane_count);
+
+        // One output on the shared projector per partition.
+        let mapped = PartitionedTreeTN::try_map_partitions_on_lanes(
+            &halves,
+            |_, patch, session| move_to(patch, &target, session),
+            &mut lanes,
+        )
+        .unwrap();
+        assert_eq!(mapped.len(), 2);
+        for (output, input) in mapped.iter().zip(&halves) {
+            let expected = input
+                .try_map_patches_on_lanes(
+                    |patch, session| move_to(patch, &target, session),
+                    &mut lanes,
+                )
+                .unwrap();
+            assert!(output.contains(&target));
+            assert_partitions_bit_identical(output, &expected);
+        }
+
+        // Two outputs on it in the last partition.
+        let err = PartitionedTreeTN::try_map_partitions_on_lanes(
+            &[halves[0].clone(), partition.clone()],
+            |_, patch, session| move_to(patch, &target, session),
+            &mut lanes,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PartitionedTreeTNError::OverlappingProjectors),
+            "expected OverlappingProjectors, got {err:?}"
+        );
+    }
+}
+
+// ============================================================================
 // SubDomainTreeTN::new_on_session and SubDomainTreeTN::project_on_session
 // ============================================================================
 

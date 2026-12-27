@@ -26,7 +26,8 @@ where
     /// disjoint projectors. `f` must keep projected sites projected, or return
     /// the projector that the returned network actually obeys.
     ///
-    /// The collected patches are validated through [`Self::from_subdomains`].
+    /// The collected patches are validated through [`Self::from_subdomains`],
+    /// except that two patches with equal projectors are refused, not replaced.
     ///
     /// When [`Self::coverage`] is `Some(cov)` and `cov` remains valid on the
     /// mapped site space, `cov` is preserved and every output projector must
@@ -45,6 +46,8 @@ where
     /// Returns [`PartitionedTreeTNError::DerivedRegion`](crate::PartitionedTreeTNError::DerivedRegion) when a derived region cannot be preserved after mapping.
     ///
     /// Returns the first error raised by `f`,
+    /// [`PartitionedTreeTNError::OverlappingProjectors`](crate::PartitionedTreeTNError::OverlappingProjectors)
+    /// if two returned patches have equal or overlapping projectors,
     /// [`PartitionedTreeTNError::OutsideCoverage`](crate::PartitionedTreeTNError::OutsideCoverage)
     /// if `self.coverage()` is `Some(cov)` on a compatible site space and a
     /// returned patch's projector reaches outside `cov`,
@@ -54,7 +57,6 @@ where
     /// [`PartitionedTreeTNError::TopologyMismatch`](crate::PartitionedTreeTNError::TopologyMismatch),
     /// [`PartitionedTreeTNError::SiteIndexMismatch`](crate::PartitionedTreeTNError::SiteIndexMismatch),
     /// [`PartitionedTreeTNError::DTypeMismatch`](crate::PartitionedTreeTNError::DTypeMismatch),
-    /// [`PartitionedTreeTNError::OverlappingProjectors`](crate::PartitionedTreeTNError::OverlappingProjectors),
     /// or a patch validation error.
     ///
     /// # Examples
@@ -105,6 +107,7 @@ where
     /// Collect the outputs of a per-patch map, given in the order of
     /// [`Self::iter`], into a validated partition that carries the coverage and
     /// derived regions of `self`. Shared by the serial, session and lanes maps.
+    /// Unlike [`Self::from_subdomains`], it refuses equal projectors.
     pub(super) fn collect_mapped_patches(&self, mapped: Vec<SubDomainTreeTN<V>>) -> Result<Self> {
         let projectors_preserved = self
             .projectors()
@@ -114,7 +117,13 @@ where
             Self::from_disjoint_subdomains(mapped)?
         } else {
             ensure_no_derived_regions(self.derived_regions())?;
-            Self::from_subdomains(mapped)?
+            let output_count = mapped.len();
+            let collected = Self::from_subdomains(mapped)?;
+            // `from_subdomains` keeps only the last patch of equal projectors.
+            if collected.len() < output_count {
+                return Err(PartitionedTreeTNError::OverlappingProjectors);
+            }
+            collected
         }
         .transport_coverage_strict(self.coverage())?;
         super::derived::preserve_derived_regions_after_map(result, self.derived_regions())

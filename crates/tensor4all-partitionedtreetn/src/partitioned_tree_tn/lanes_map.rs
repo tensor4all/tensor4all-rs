@@ -142,7 +142,8 @@ where
     /// and projector provided all returned patches share one named topology,
     /// site-index placement, and scalar dtype, and have pairwise disjoint
     /// projectors. The collected patches are validated through
-    /// [`Self::from_subdomains`].
+    /// [`Self::from_subdomains`], except that two patches with equal projectors
+    /// are refused, not replaced.
     ///
     /// When [`Self::coverage`] is `Some(cov)` and `cov` remains valid on the
     /// mapped site space, `cov` is preserved and every output projector must
@@ -166,15 +167,15 @@ where
     ///
     /// Returns the first error raised by `f` in canonical [`Self::iter`]
     /// order, [`PartitionedTreeTNError::LaneFanOut`] when the lane executor
-    /// fails, [`PartitionedTreeTNError::OutsideCoverage`] if `self.coverage()`
-    /// is `Some(cov)` on a compatible site space and a returned patch's
-    /// projector reaches outside `cov`, or the first validation error from
+    /// fails, [`PartitionedTreeTNError::OverlappingProjectors`] if two returned
+    /// patches have equal or overlapping projectors,
+    /// [`PartitionedTreeTNError::OutsideCoverage`] if `self.coverage()` is
+    /// `Some(cov)` on a compatible site space and a returned patch's projector
+    /// reaches outside `cov`, or the first validation error from
     /// [`Self::from_subdomains`]:
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`],
-    /// [`PartitionedTreeTNError::DTypeMismatch`],
-    /// [`PartitionedTreeTNError::OverlappingProjectors`], or a patch
-    /// validation error.
+    /// [`PartitionedTreeTNError::DTypeMismatch`], or a patch validation error.
     ///
     /// # Examples
     ///
