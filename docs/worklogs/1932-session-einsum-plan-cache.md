@@ -19,8 +19,11 @@
   prepared plans, including a permuted view, and cover typed errors and
   writes into a caller-provided destination.
 - The whole-fit comparison uses the [issue's six cases][fit-cases], a single
-  CPU thread, and the same fit harness for both revisions. The
-  [PR verification section][pr] describes the sampling method.
+  CPU thread, and the same fit harness for both revisions. The isolated run
+  passed its host-noise checks. For varied bonds capped at 18, the median paired
+  ratio for warm fits was 0.382. Warm fits took less time in all six cases, and
+  all paired output hashes matched. The [PR verification section][pr] records
+  the procedure and full results.
 
 [scope]: https://github.com/tensor4all/tensor4all-rs/issues/1932#issuecomment-8116189482
 [fit-cases]: https://github.com/tensor4all/tensor4all-rs/issues/1932#issuecomment-8098435928
