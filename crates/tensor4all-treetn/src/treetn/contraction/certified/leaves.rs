@@ -59,7 +59,6 @@ where
                 operator,
                 &classes,
                 &[],
-                "certified site block",
                 None,
                 self,
             );
@@ -203,7 +202,6 @@ where
                     operator,
                     &classes,
                     &[],
-                    "certified site block",
                     None,
                     self,
                 );

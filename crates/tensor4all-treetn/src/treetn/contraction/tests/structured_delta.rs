@@ -35,7 +35,6 @@ fn apply_delta(
         delta,
         &classes,
         orphan_legs,
-        "test node",
         None,
         &leaves,
     )

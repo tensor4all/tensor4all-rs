@@ -669,14 +669,28 @@ impl<'a, 'session> SessionViewLeaves<'a, 'session> {
     }
 }
 
+struct ZipupBlockLimit {
+    node_name: String,
+    max_block_entries: usize,
+}
+
+fn zipup_block_limit<V: Debug>(
+    node: &V,
+    max_block_entries: Option<usize>,
+) -> Option<ZipupBlockLimit> {
+    max_block_entries.map(|max_block_entries| ZipupBlockLimit {
+        node_name: format!("{node:?}"),
+        max_block_entries,
+    })
+}
+
 fn apply_structured_delta_block<T: TensorLike>(
     mut r_list: Vec<T>,
     mut tensor_a: T,
     tensor_b: &T,
     classes: &[Vec<T::Index>],
     orphan_legs: &[T::Index],
-    node_name: &str,
-    max_block_entries: Option<usize>,
+    block_limit: Option<ZipupBlockLimit>,
     leaves: &dyn LeafOps<T>,
 ) -> Result<T> {
     if tensor_b.is_complex() && !tensor_a.is_complex() {
@@ -721,9 +735,9 @@ fn apply_structured_delta_block<T: TensorLike>(
         tensor_a
     } else {
         r_list.push(tensor_a);
-        if let Some(limit) = max_block_entries {
+        if let Some(limit) = block_limit.as_ref() {
             let tensors: Vec<&T> = r_list.iter().collect();
-            check_zipup_block_entries_named(node_name, &tensors, limit)?;
+            check_zipup_block_entries_named(&limit.node_name, &tensors, limit.max_block_entries)?;
         }
         leaves
             .contract_list(&r_list)
@@ -735,8 +749,12 @@ fn apply_structured_delta_block<T: TensorLike>(
             c_temp = sum_out_identity_legs(&c_temp, std::slice::from_ref(&leg), leaves)?;
         } else if !orphan_legs.contains(&leg) {
             let ones = leaves.ones(std::slice::from_ref(&leg))?;
-            if let Some(limit) = max_block_entries {
-                check_zipup_block_entries_named(node_name, &[&c_temp, &ones], limit)?;
+            if let Some(limit) = block_limit.as_ref() {
+                check_zipup_block_entries_named(
+                    &limit.node_name,
+                    &[&c_temp, &ones],
+                    limit.max_block_entries,
+                )?;
             }
             c_temp = leaves.outer_product(&c_temp, &ones)?;
         }
@@ -2829,8 +2847,7 @@ where
                     &tensor_b,
                     &classes,
                     &orphan_legs,
-                    &format!("{source_name:?}"),
-                    block_limit,
+                    zipup_block_limit(source_name, block_limit),
                     leaves,
                 )?
             } else if is_leaf {
@@ -2944,8 +2961,7 @@ where
                     &root_tensor_b,
                     &classes,
                     &orphan_legs,
-                    &format!("{root_name:?}"),
-                    block_limit,
+                    zipup_block_limit(&root_name, block_limit),
                     leaves,
                 )?
             } else {
@@ -3000,8 +3016,7 @@ where
                         root_tensor_b,
                         &classes,
                         &orphan_legs,
-                        &format!("{root_name:?}"),
-                        block_limit,
+                        zipup_block_limit(&root_name, block_limit),
                         leaves,
                     )?
                 } else {
