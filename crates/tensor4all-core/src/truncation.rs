@@ -234,6 +234,84 @@ impl SvdTruncationPolicy {
     }
 }
 
+/// Frobenius norm that SVD truncation discards, with the share of the bond cap.
+///
+/// The norm of a set of singular values is `sqrt(Σ σ_i²)`. Reports of one SVD
+/// ([`FactorizeResult::discarded_norm`](crate::FactorizeResult::discarded_norm))
+/// and of whole truncations (`tensor4all-treetn`, `tensor4all-partitionedtreetn`)
+/// use this type.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::DiscardedNorm;
+///
+/// let discarded = DiscardedNorm { total: 0.5, by_max_bond_dim: 0.3 };
+/// // The same loss relative to a tensor of norm 10.
+/// let relative = discarded.relative_to(10.0);
+/// assert!((relative.total - 0.05).abs() < 1e-15);
+/// assert!((relative.by_max_bond_dim - 0.03).abs() < 1e-15);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DiscardedNorm {
+    /// Norm of everything discarded, by the [`SvdTruncationPolicy`] and by the
+    /// bond cap together.
+    pub total: f64,
+    /// Norm of the part that the policy alone would have kept and that
+    /// `max_bond_dim` discarded. Zero when the cap did not bind.
+    pub by_max_bond_dim: f64,
+}
+
+impl DiscardedNorm {
+    /// The same loss divided by `norm`, the norm of the tensor before the
+    /// truncation.
+    ///
+    /// # Arguments
+    ///
+    /// * `norm` - positive reference norm. It is ignored when nothing was
+    ///   discarded, so a zero tensor gives zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::DiscardedNorm;
+    ///
+    /// assert_eq!(DiscardedNorm::default().relative_to(0.0), DiscardedNorm::default());
+    /// ```
+    #[must_use]
+    pub fn relative_to(self, norm: f64) -> Self {
+        if self.total == 0.0 {
+            return Self::default();
+        }
+        Self {
+            total: self.total / norm,
+            by_max_bond_dim: self.by_max_bond_dim / norm,
+        }
+    }
+
+    /// The loss of keeping the first `rank` of the nonincreasing
+    /// `singular_values` when the policy alone keeps the first `policy_rank`.
+    pub(crate) fn of_singular_values(
+        singular_values: &[f64],
+        policy_rank: usize,
+        rank: usize,
+    ) -> Self {
+        // Smallest values first; `hypot` avoids the overflow and underflow of squares.
+        let norm = |values: Option<&[f64]>| {
+            values
+                .unwrap_or_default()
+                .iter()
+                .rev()
+                .copied()
+                .fold(0.0, f64::hypot)
+        };
+        Self {
+            total: norm(singular_values.get(rank..)),
+            by_max_bond_dim: norm(singular_values.get(rank..policy_rank)),
+        }
+    }
+}
+
 /// Error for invalid SVD truncation thresholds.
 #[derive(Debug, Error, Clone, Copy, PartialEq)]
 #[error("Invalid SVD truncation threshold: {0}. Threshold must be finite and non-negative.")]

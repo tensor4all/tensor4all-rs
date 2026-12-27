@@ -95,6 +95,9 @@ pub use swap::{ScheduledSwapStep, SwapOptions, SwapSchedule};
 // Re-export general-tree site-fixing operations
 pub use site_ops::fix_and_remove_site;
 
+// Re-export the truncation report types
+pub use truncate::{TruncationReport, TruncationStep};
+
 /// Legs grouped by full index, in first-occurrence order: each entry is an
 /// index and the `(node, leg)` pairs that carry it (used by `from_tensors`).
 type IndexGroups<I> = Vec<(I, Vec<(NodeIndex, I)>)>;
@@ -199,13 +202,15 @@ where
     let right = select(&result.right, &right_boundary, 0)
         .context("failed to remove right singleton boundary")?;
 
-    Ok(tensor4all_core::FactorizeResult::new(
+    let mut factors = tensor4all_core::FactorizeResult::new(
         left,
         right,
         result.bond_index,
         result.singular_values,
         result.rank,
-    ))
+    );
+    factors.discarded_norm = result.discarded_norm;
+    Ok(factors)
 }
 
 /// Add a dimension-one axis eagerly, the process-global singleton move.

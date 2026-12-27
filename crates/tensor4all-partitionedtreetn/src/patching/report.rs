@@ -20,10 +20,9 @@ use crate::subdomain_tree_tn::{PatchOrderKey, SubDomainTreeTN};
 ///
 /// # Discarded weight
 ///
-/// The record carries no discarded weight. `TreeTN::truncate` returns no
-/// singular values, so the weight the cap discarded would need a separate
-/// decomposition of the patch; the flag and the bond dimensions are what the
-/// operation already has.
+/// The record carries no discarded weight, only the flag and the bond
+/// dimensions. A truncation of a partition that reports the norm it discarded is
+/// [`truncate_adaptive_with_report_on_session`](crate::truncate_adaptive_with_report_on_session).
 ///
 /// # Examples
 ///

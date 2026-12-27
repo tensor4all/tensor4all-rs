@@ -123,6 +123,32 @@ assert_eq!(ttn.node_count(), 2);
 (`with_rtol`). Truncation discards small singular values on each bond, reducing memory and
 contraction cost at the expense of a controlled approximation error.
 
+A bond that equals the maximum rank does not show whether the cap cut anything: the exact rank may
+be the same number. `truncate_with_report` returns the same network and a `TruncationReport` that
+answers this. `error_bound()` bounds the Frobenius distance to the input, and its field
+`by_max_bond_dim` is the part that the cap discarded and the tolerance would have kept:
+
+```rust
+use tensor4all_core::{DynIndex, IdxTensor};
+use tensor4all_treetn::{TreeTN, TruncationOptions};
+
+// The matrix diag(4, 3) has norm 5 and the singular values 4 and 3.
+let (s0, s1, bond) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+let t0 = IdxTensor::from_dense(vec![s0, bond.clone()], vec![1.0, 0.0, 0.0, 1.0]).unwrap();
+let t1 = IdxTensor::from_dense(vec![bond, s1], vec![4.0, 0.0, 0.0, 3.0]).unwrap();
+let ttn = TreeTN::<_, i32>::from_tensors(vec![t0, t1], vec![0, 1]).unwrap();
+
+// A cap of 2 equals the rank and cuts nothing.
+let options = TruncationOptions::default().with_max_bond_dim(2);
+let (_, report) = ttn.clone().truncate_with_report([0], options).unwrap();
+assert_eq!(report.error_bound().by_max_bond_dim, 0.0);
+
+// A cap of 1 drops the singular value 3, which is 60 % of the norm.
+let options = TruncationOptions::default().with_max_bond_dim(1);
+let (_, report) = ttn.truncate_with_report([0], options).unwrap();
+assert!((report.relative_error_bound().by_max_bond_dim - 0.6).abs() < 1e-14);
+```
+
 ## Operations
 
 ### Batched Readout

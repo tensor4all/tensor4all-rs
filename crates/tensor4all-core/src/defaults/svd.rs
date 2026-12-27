@@ -12,8 +12,9 @@ use crate::defaults::idx_tensor::{unfold_index_sets, unfold_split_inner, unfold_
 use crate::defaults::DynIndex;
 use crate::index_like::IndexLike;
 use crate::truncation::{
-    validate_svd_truncation_options, validate_svd_truncation_policy, SingularValueMeasure,
-    SvdTruncationOptionsError, SvdTruncationPolicy, ThresholdScale, TruncationRule,
+    validate_svd_truncation_options, validate_svd_truncation_policy, DiscardedNorm,
+    SingularValueMeasure, SvdTruncationOptionsError, SvdTruncationPolicy, ThresholdScale,
+    TruncationRule,
 };
 use crate::{ExecutionContext, IdxTensor, TensorElement};
 use num_complex::{Complex32, Complex64, ComplexFloat};
@@ -300,6 +301,7 @@ type SvdTruncatedEagerResult = (
     EagerTensor,
     EagerTensor,
     Vec<f64>,
+    Option<DiscardedNorm>,
     DynIndex,
     Vec<DynIndex>,
     Vec<DynIndex>,
@@ -385,7 +387,7 @@ fn svd_truncated_inner_scoped(
         Some(order) => order.iter().map(|&i| s_full[i]).collect(),
         None => s_full,
     };
-    let mut r = retained_svd_rank(&s_full, k, options)?;
+    let (mut r, discarded_norm) = retained_svd_rank(&s_full, k, options)?;
     r = r.min(s_full.len());
     if r < k || order.is_some() {
         let keep: Vec<usize> = match &order {
@@ -422,6 +424,7 @@ fn svd_truncated_inner_scoped(
         s_inner,
         vt_inner,
         singular_values,
+        discarded_norm,
         bond_index,
         left_indices,
         right_indices,
@@ -506,7 +509,7 @@ pub fn svd_with<T>(
     left_inds: &[DynIndex],
     options: &SvdOptions,
 ) -> Result<(IdxTensor, IdxTensor, IdxTensor), SvdError> {
-    let (u_inner, s_inner, vt_inner, _singular_values, bond_index, left_indices, right_indices) =
+    let (u_inner, s_inner, vt_inner, _, _, bond_index, left_indices, right_indices) =
         svd_truncated_inner(t, left_inds, options)?;
 
     svd_assemble(
@@ -572,7 +575,7 @@ pub fn svd_with_in<T>(
     options: &SvdOptions,
     context: &ExecutionContext,
 ) -> Result<(IdxTensor, IdxTensor, IdxTensor), SvdError> {
-    let (u_inner, s_inner, vt_inner, _singular_values, bond_index, left_indices, right_indices) =
+    let (u_inner, s_inner, vt_inner, _, _, bond_index, left_indices, right_indices) =
         svd_truncated_inner_in(t, left_inds, options, context)?;
 
     svd_assemble(
@@ -644,6 +647,8 @@ pub(crate) struct SvdFactorizeResult {
     pub bond_index: DynIndex,
     pub singular_values: Vec<f64>,
     pub rank: usize,
+    /// See [`FactorizeResult::discarded_norm`](crate::FactorizeResult::discarded_norm).
+    pub discarded_norm: Option<DiscardedNorm>,
 }
 
 /// The permutation that sorts `singular_values` in nonincreasing order, or `None` when they
@@ -662,18 +667,18 @@ fn descending_order(singular_values: &[f64]) -> Option<Vec<usize>> {
     Some(order)
 }
 
-/// The retained rank of one SVD, from its singular values.
+/// The retained rank of one SVD and the norm it discards, from its nonincreasing singular values.
 ///
 /// This is the one place the SVD truncation policy is applied: the eager, context-scoped and
 /// explicit-session routes all funnel their singular values through it, so a policy change cannot
-/// diverge between the frontends.
+/// diverge between the frontends. The norm is `None` when `options` apply no truncation policy.
 fn retained_svd_rank(
     singular_values: &[f64],
     k: usize,
     options: &SvdOptions,
-) -> Result<usize, SvdError> {
+) -> Result<(usize, Option<DiscardedNorm>), SvdError> {
     if !options.truncate {
-        return Ok(options.max_bond_dim.unwrap_or(k).min(k).max(1));
+        return Ok((options.max_bond_dim.unwrap_or(k).min(k).max(1), None));
     }
     // Shared root guard: reject `max_bond_dim == Some(0)` and invalid
     // explicit policies before any truncation, so the caller cannot
@@ -688,11 +693,14 @@ fn retained_svd_rank(
     })?;
     let policy = options.policy.unwrap_or_else(default_svd_truncation_policy);
     validate_svd_truncation_policy(policy).map_err(|e| SvdError::InvalidThreshold(e.0))?;
-    let mut retained = compute_retained_rank(singular_values, &policy);
+    let policy_rank = compute_retained_rank(singular_values, &policy);
+    let mut retained = policy_rank;
     if let Some(max_bond_dim) = options.max_bond_dim {
         retained = retained.min(max_bond_dim);
     }
-    Ok(retained.max(1).min(k))
+    let rank = retained.max(1).min(k);
+    let discarded_norm = DiscardedNorm::of_singular_values(singular_values, policy_rank, rank);
+    Ok((rank, Some(discarded_norm)))
 }
 
 /// Truncated SVD for factorization on a caller-held explicit session.
@@ -720,9 +728,19 @@ where
     <T as TensorScalar>::Real: Into<f64>,
     T: num_traits::NumCast,
 {
-    svd_for_factorize_with_rank_on_session::<T>(session, t, left_inds, |singular_values, k| {
-        retained_svd_rank(singular_values, k, options)
-    })
+    let mut discarded_norm = None;
+    let mut result = svd_for_factorize_with_rank_on_session::<T>(
+        session,
+        t,
+        left_inds,
+        |singular_values, k| {
+            let (rank, discarded) = retained_svd_rank(singular_values, k, options)?;
+            discarded_norm = discarded;
+            Ok(rank)
+        },
+    )?;
+    result.discarded_norm = discarded_norm;
+    Ok(result)
 }
 
 /// [`svd_for_factorize_on_session`] with the retained rank chosen by `rank_of`.
@@ -731,7 +749,8 @@ where
 /// width `k = min(m, n)`, and returns the number of leading singular directions to keep. The
 /// decomposition is computed exactly as in [`svd_for_factorize_on_session`]; only the first
 /// `rank` columns of `U` and rows of `V^H` are copied into the published factors, so a rank
-/// below `k` never materializes the discarded directions.
+/// below `k` never materializes the discarded directions. The result carries no discarded norm:
+/// only the caller knows why `rank_of` dropped a value.
 ///
 /// # Errors
 ///
@@ -871,6 +890,7 @@ where
         bond_index,
         singular_values: s_full[..rank].to_vec(),
         rank,
+        discarded_norm: None,
     })
 }
 
@@ -880,20 +900,7 @@ pub(crate) fn svd_for_factorize(
     left_inds: &[DynIndex],
     options: &SvdOptions,
 ) -> Result<SvdFactorizeResult, SvdError> {
-    let (u_inner, s_inner, vt_inner, singular_values, bond_index, left_indices, right_indices) =
-        svd_truncated_inner(t, left_inds, options)?;
-    svd_factorize_assemble(
-        (
-            u_inner,
-            s_inner,
-            vt_inner,
-            singular_values,
-            bond_index,
-            left_indices,
-            right_indices,
-        ),
-        None,
-    )
+    svd_factorize_assemble(svd_truncated_inner(t, left_inds, options)?, None)
 }
 
 /// Compute truncated SVD for factorization in a caller-owned context.
@@ -913,18 +920,8 @@ pub(crate) fn svd_for_factorize_in(
     options: &SvdOptions,
     context: &ExecutionContext,
 ) -> Result<SvdFactorizeResult, SvdError> {
-    let (u_inner, s_inner, vt_inner, singular_values, bond_index, left_indices, right_indices) =
-        svd_truncated_inner_in(t, left_inds, options, context)?;
     svd_factorize_assemble(
-        (
-            u_inner,
-            s_inner,
-            vt_inner,
-            singular_values,
-            bond_index,
-            left_indices,
-            right_indices,
-        ),
+        svd_truncated_inner_in(t, left_inds, options, context)?,
         Some(context),
     )
 }
@@ -936,6 +933,7 @@ fn svd_factorize_assemble(
         s_inner,
         vt_inner,
         singular_values,
+        discarded_norm,
         bond_index,
         left_indices,
         right_indices,
@@ -998,6 +996,7 @@ fn svd_factorize_assemble(
         bond_index,
         singular_values,
         rank,
+        discarded_norm,
     })
 }
 

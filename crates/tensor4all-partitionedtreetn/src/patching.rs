@@ -384,11 +384,9 @@ where
 /// bonds sits exactly at the cap, which is the case in which the split loop
 /// ran out of `patch_order` indices. A patch whose exact rank equals the cap,
 /// and one that the cutoff alone brought below it, are not reported. Reports
-/// are in canonical patch order. The discarded weight is not reported: the
-/// truncation returns no singular values, so it would need a second
-/// decomposition of the patch. Recording costs one extra truncation of each
-/// patch that keeps a bond exactly at the cap; the plain function pays
-/// nothing.
+/// are in canonical patch order and do not hold the discarded weight. Recording
+/// costs one extra truncation of each patch that keeps a bond exactly at the
+/// cap; the plain function pays nothing.
 ///
 /// # Errors
 ///
@@ -687,8 +685,8 @@ where
 /// from one whose exact rank equals the cap. A patch is reported as
 /// cap-truncated when the same cutoff applied without the cap retains a larger
 /// bond dimension while one of the returned patch's bonds sits exactly at the
-/// cap; a patch whose exact rank equals the cap is not reported. The discarded
-/// weight is not reported, because the truncation returns no singular values.
+/// cap; a patch whose exact rank equals the cap is not reported. The records do
+/// not hold the discarded weight.
 /// Recording costs one extra truncation of each patch that keeps a bond
 /// exactly at the cap; the plain function pays nothing.
 ///

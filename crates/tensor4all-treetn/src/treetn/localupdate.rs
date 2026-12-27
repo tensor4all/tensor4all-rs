@@ -451,7 +451,34 @@ where
 // TruncateUpdater - LocalUpdater implementation for truncation
 // ============================================================================
 
-use tensor4all_core::{Canonical, FactorizeOptions, SvdTruncationPolicy};
+use tensor4all_core::{Canonical, DiscardedNorm, FactorizeOptions, SvdTruncationPolicy};
+
+/// What the truncated SVD of one sweep step reports about its singular values.
+///
+/// A field is `None` when the factorization of the tensor type does not report it.
+pub(super) struct StepSpectrum {
+    /// The singular values that the step kept, nonincreasing.
+    pub(super) retained: Option<Vec<f64>>,
+    /// The norm that the step discarded.
+    pub(super) discarded_norm: Option<DiscardedNorm>,
+}
+
+/// The two-site truncation step of an updater, with the spectrum of its SVD.
+///
+/// [`LocalUpdater::update`] of the truncation updaters is this step without the
+/// spectrum; a truncation that reports what it discarded reads the spectrum.
+pub(super) trait TruncateStep<T, V>
+where
+    T: TensorLike,
+    V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
+{
+    /// Truncate the edge of `step` in the two-node `subtree`.
+    fn truncate_step(
+        &mut self,
+        subtree: TreeTN<T, V>,
+        step: &LocalUpdateStep<V>,
+    ) -> std::result::Result<(TreeTN<T, V>, StepSpectrum), TreeTNOperationError>;
+}
 
 /// Truncation updater for nsite=2 sweeps.
 ///
@@ -559,6 +586,21 @@ where
         step: &LocalUpdateStep<V>,
         _full_treetn: &TreeTN<T, V>,
     ) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError> {
+        let (subtree, _) = self.truncate_step(subtree, step)?;
+        Ok(subtree)
+    }
+}
+
+impl<T, V> TruncateStep<T, V> for TruncateUpdater
+where
+    T: TensorLike,
+    V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
+{
+    fn truncate_step(
+        &mut self,
+        subtree: TreeTN<T, V>,
+        step: &LocalUpdateStep<V>,
+    ) -> std::result::Result<(TreeTN<T, V>, StepSpectrum), TreeTNOperationError> {
         let context = self.context.as_ref();
         truncate_two_site_step_with(
             subtree,
@@ -593,7 +635,7 @@ fn truncate_two_site_step_with<T, V, Factorize, Contract, Stack, Select>(
     contract_pair: Contract,
     stack: Stack,
     select: Select,
-) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
+) -> std::result::Result<(TreeTN<T, V>, StepSpectrum), TreeTNOperationError>
 where
     T: TensorLike,
     V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
@@ -720,6 +762,10 @@ where
         stack,
         select,
     )?;
+    let spectrum = StepSpectrum {
+        retained: factorize_result.singular_values,
+        discarded_norm: factorize_result.discarded_norm,
+    };
 
     let new_tensor_a = match left_prefix {
         Some(q) => contract_pair(&q, &factorize_result.left)
@@ -740,7 +786,7 @@ where
     subtree.set_ortho_towards(&new_bond, Some(step.new_center.clone()));
     subtree.set_canonical_region([step.new_center.clone()])?;
 
-    Ok(subtree)
+    Ok((subtree, spectrum))
 }
 
 /// Two-site truncation updater bound to a caller-owned explicit `Session`.
@@ -810,6 +856,23 @@ where
         step: &LocalUpdateStep<V>,
         _full_treetn: &TreeTN<tensor4all_core::IdxTensor, V>,
     ) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, V>, TreeTNOperationError> {
+        let (subtree, _) = self.truncate_step(subtree, step)?;
+        Ok(subtree)
+    }
+}
+
+impl<V> TruncateStep<tensor4all_core::IdxTensor, V> for SessionTruncateUpdater<'_, '_>
+where
+    V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
+{
+    fn truncate_step(
+        &mut self,
+        subtree: TreeTN<tensor4all_core::IdxTensor, V>,
+        step: &LocalUpdateStep<V>,
+    ) -> std::result::Result<
+        (TreeTN<tensor4all_core::IdxTensor, V>, StepSpectrum),
+        TreeTNOperationError,
+    > {
         use tensor4all_core::{
             contract_pair_on_session, factorize_on_session, select_indices_on_session,
             stack_along_new_index_on_session, PairwiseContractionOptions,

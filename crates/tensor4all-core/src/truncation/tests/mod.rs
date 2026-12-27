@@ -54,3 +54,42 @@ fn test_svd_truncation_policy_retained_rank() {
     assert_eq!(SvdTruncationPolicy::new(0.5).retained_rank(&[]), 1);
     assert_eq!(SvdTruncationPolicy::new(0.5).retained_rank(&[0.0, 0.0]), 1);
 }
+
+#[test]
+fn discarded_norm_splits_the_dropped_singular_values() {
+    let s = [12.0, 4.0, 3.0, 0.0];
+    let of = |policy_rank, rank| DiscardedNorm::of_singular_values(&s, policy_rank, rank);
+    // The policy keeps three values and a cap of one drops two of them.
+    let both = DiscardedNorm {
+        total: 5.0,
+        by_max_bond_dim: 5.0,
+    };
+    assert_eq!(of(3, 1), both);
+    assert_eq!(of(2, 1).by_max_bond_dim, 4.0);
+    assert_eq!(of(2, 1).total, 5.0);
+    assert_eq!(of(2, 2).by_max_bond_dim, 0.0);
+    assert_eq!(of(2, 2).total, 3.0);
+    assert_eq!(of(4, 4), DiscardedNorm::default());
+    // An empty spectrum has the policy rank one and the rank zero.
+    let empty = DiscardedNorm::of_singular_values(&[], 1, 0);
+    assert_eq!(empty, DiscardedNorm::default());
+    // The squares of these values underflow and overflow.
+    for scale in [1e-200, 1e200] {
+        let values = [4.0 * scale, 3.0 * scale];
+        let all = DiscardedNorm::of_singular_values(&values, 2, 0).total;
+        assert!((all - 5.0 * scale).abs() < 1e-14 * scale);
+    }
+}
+
+#[test]
+fn relative_discarded_norm_divides_both_parts() {
+    let discarded = DiscardedNorm {
+        total: 5.0,
+        by_max_bond_dim: 4.0,
+    };
+    let relative = discarded.relative_to(20.0);
+    assert_eq!((relative.total, relative.by_max_bond_dim), (0.25, 0.2));
+    // A zero tensor loses nothing, so the division by zero is not taken.
+    let nothing = DiscardedNorm::default();
+    assert_eq!(nothing.relative_to(0.0), nothing);
+}

@@ -7,10 +7,11 @@ use std::hash::Hash;
 use hataori_tenferro::TenferroLanes;
 use tensor4all_core::{DynIndex, SvdTruncationPolicy};
 use tensor4all_tensorbackend::explicit::Session;
-use tensor4all_treetn::TruncationOptions;
+use tensor4all_treetn::{TruncationOptions, TruncationReport};
 
 use super::lanes_add::{group_patch_keys, patch_logical_key, template_site_positions};
 use super::lanes_map::PatchRunner;
+use super::truncation_report::{PartitionTruncationReport, PatchTruncation};
 use super::{ensure_center, PartitionedTreeTN};
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::lpt::WorkCost;
@@ -23,6 +24,13 @@ use crate::subdomain_tree_tn::SubDomainTreeTN;
 
 type SitePositions<V> = FxHashMap<DynIndex, (V, usize, usize)>;
 
+/// The records of a truncation that reports. A patch counts as dropped until
+/// its sweep has run.
+type PatchTruncations<V> = FxHashMap<Projector, PatchTruncation<V>>;
+
+/// One truncated patch, with the report of its sweep if the caller wants one.
+type TruncatedPatch<V> = (Projector, SubDomainTreeTN<V>, Option<TruncationReport<V>>);
+
 fn truncation_options(
     policy: SvdTruncationPolicy,
     max_bond_dim: Option<usize>,
@@ -32,6 +40,25 @@ fn truncation_options(
         options = options.with_max_bond_dim(cap);
     }
     options
+}
+
+/// Truncate `patch` in place, and return the report of its sweep if `reporting`.
+fn truncate_patch<V>(
+    patch: &mut SubDomainTreeTN<V>,
+    center: &V,
+    options: TruncationOptions,
+    reporting: bool,
+    session: &mut Session<'_>,
+) -> Result<Option<TruncationReport<V>>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if reporting {
+        let report = patch.truncate_with_report_on_session(center, options, session)?;
+        return Ok(Some(report));
+    }
+    patch.truncate_on_session(center, options, session)?;
+    Ok(None)
 }
 
 /// Truncate every patch adaptively on caller-owned scheduler lanes.
@@ -278,6 +305,109 @@ where
         max_bond_dim,
         item_sites,
         budget_sites,
+        None,
+    )
+}
+
+/// Truncate every patch adaptively on caller-owned scheduler lanes, and report
+/// the norm that was discarded.
+///
+/// The arguments, the budgets and the returned partition are those of
+/// [`truncate_adaptive_with_budget_sites_on_lanes`], bit for bit; with
+/// `budget_sites = None` they are those of [`truncate_adaptive_on_lanes`]. The
+/// report holds one record per input patch, so a caller can tell how much of the
+/// error the bond cap caused, and in which patches. It comes from the singular
+/// values and norms that the truncation computes anyway, and it is the same for
+/// every lane count and `item_sites` grouping.
+///
+/// # Arguments
+///
+/// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
+/// * `partitioned` - Partition to truncate.
+/// * `center` - Node of the shared topology that each truncated patch's
+///   TreeTN is canonicalized towards.
+/// * `cutoff` - Non-negative finite squared discarded-weight cutoff.
+/// * `allocation` - [`BudgetAllocation::Volume`] or [`BudgetAllocation::Norm`].
+/// * `max_bond_dim` - Optional positive upper bound on every internal bond
+///   dimension.
+/// * `item_sites` - Optional projected sites that group patches into one lane
+///   item. Pass `None` for one patch per lane item.
+/// * `budget_sites` - Optional projected sites that define independent
+///   [`BudgetAllocation::Volume`] budget groups. Pass `None` for one reference
+///   over the whole partition.
+///
+/// # Errors
+///
+/// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when a patch
+/// has implicit-identity nodes, whose norm needs explicit site dimensions, and
+/// the errors of [`truncate_adaptive_with_budget_sites_on_lanes`].
+///
+/// # Examples
+///
+/// ```
+/// use hataori_tenferro::TenferroLanes;
+/// use tenferro_cpu::CpuEngine;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     truncate_adaptive_with_report_on_lanes, BudgetAllocation, PartitionedTreeTN, Projector,
+///     SubDomainTreeTN,
+/// };
+/// use tensor4all_treetn::TreeTN;
+///
+/// let site = DynIndex::new_dyn(2);
+/// let patch = |values: Vec<f64>, coordinate: usize| {
+///     let tensor = IdxTensor::from_dense(vec![site.clone()], values)?;
+///     let tree = TreeTN::from_tensors(vec![tensor], vec![0usize])?;
+///     let projector = Projector::from_pairs([(site.clone(), coordinate)])?;
+///     Ok::<_, Box<dyn std::error::Error>>(SubDomainTreeTN::new(tree, projector)?)
+/// };
+/// let partition = PartitionedTreeTN::from_subdomains(vec![
+///     patch(vec![10.0, 0.0], 0)?,
+///     patch(vec![0.0, 0.01], 1)?,
+/// ])?;
+/// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+///
+/// let (truncated, report) = truncate_adaptive_with_report_on_lanes(
+///     &mut lanes,
+///     &partition,
+///     &0,
+///     1e-2,
+///     BudgetAllocation::Volume,
+///     Some(2),
+///     None,
+///     None,
+/// )?;
+/// // The budget drops the second patch, so its whole norm counts as discarded.
+/// assert_eq!(truncated.len(), 1);
+/// assert_eq!(report.patches.len(), 2);
+/// assert!(report.patches[1].truncation.is_none());
+/// assert!((report.error_bound().total - 0.01).abs() < 1e-15);
+/// assert_eq!(report.error_bound().by_max_bond_dim, 0.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn truncate_adaptive_with_report_on_lanes<V>(
+    lanes: &mut TenferroLanes,
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    allocation: BudgetAllocation,
+    max_bond_dim: Option<usize>,
+    item_sites: Option<&[DynIndex]>,
+    budget_sites: Option<&[DynIndex]>,
+) -> Result<(PartitionedTreeTN<V>, PartitionTruncationReport<V>)>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    truncate_adaptive_with_report_with(
+        &mut PatchRunner::Lanes(lanes),
+        partitioned,
+        center,
+        cutoff,
+        allocation,
+        max_bond_dim,
+        item_sites,
+        budget_sites,
     )
 }
 
@@ -363,6 +493,7 @@ where
         cutoff,
         allocation,
         max_bond_dim,
+        None,
         None,
         None,
     )
@@ -463,9 +594,144 @@ where
         max_bond_dim,
         None,
         budget_sites,
+        None,
     )
 }
 
+/// Truncate every patch adaptively, one patch after another on the caller's
+/// `session`, and report the norm that was discarded.
+///
+/// This is the session counterpart of [`truncate_adaptive_with_report_on_lanes`]
+/// and returns the same partition and the same report, bit for bit.
+///
+/// # Arguments
+///
+/// * `session` - Explicit session every patch runs on.
+/// * `partitioned` - Partition to truncate.
+/// * `center` - Node of the shared topology that each truncated patch's
+///   TreeTN is canonicalized towards.
+/// * `cutoff` - Non-negative finite squared discarded-weight cutoff.
+/// * `allocation` - [`BudgetAllocation::Volume`] or [`BudgetAllocation::Norm`].
+/// * `max_bond_dim` - Optional positive upper bound on every internal bond
+///   dimension.
+/// * `budget_sites` - Optional projected sites that define independent
+///   [`BudgetAllocation::Volume`] budget groups. Pass `None` for one reference
+///   over the whole partition.
+///
+/// # Errors
+///
+/// Returns the same errors as [`truncate_adaptive_with_report_on_lanes`] except
+/// [`PartitionedTreeTNError::LaneFanOut`];
+/// [`PartitionedTreeTNError::InvalidItemSites`] refers to `budget_sites`.
+///
+/// # Examples
+///
+/// ```
+/// use tenferro_cpu::CpuEngine;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     truncate_adaptive_with_report_on_session, BudgetAllocation, PartitionedTreeTN,
+///     SubDomainTreeTN,
+/// };
+/// use tensor4all_tensorbackend::explicit::Session;
+/// use tensor4all_treetn::TreeTN;
+///
+/// // One patch that covers everything: the matrix diag(4, 3) of norm 5.
+/// let (s0, s1, bond) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+/// let left = IdxTensor::from_dense(vec![s0, bond.clone()], vec![1.0, 0.0, 0.0, 1.0])?;
+/// let right = IdxTensor::from_dense(vec![bond, s1], vec![4.0, 0.0, 0.0, 3.0])?;
+/// let tree = TreeTN::from_tensors(vec![left, right], vec![0usize, 1])?;
+/// let partition = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
+///
+/// let mut engine = CpuEngine::serial();
+/// let mut session = Session::new(&mut engine);
+/// let (truncated, report) = truncate_adaptive_with_report_on_session(
+///     &mut session,
+///     &partition,
+///     &0,
+///     1e-20,
+///     BudgetAllocation::Volume,
+///     Some(1),
+///     None,
+/// )?;
+/// // The cap of 1 drops the singular value 3.
+/// assert_eq!(truncated.len(), 1);
+/// assert!((report.relative_error_bound().by_max_bond_dim - 0.6).abs() < 1e-14);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn truncate_adaptive_with_report_on_session<V>(
+    session: &mut Session<'_>,
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    allocation: BudgetAllocation,
+    max_bond_dim: Option<usize>,
+    budget_sites: Option<&[DynIndex]>,
+) -> Result<(PartitionedTreeTN<V>, PartitionTruncationReport<V>)>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    truncate_adaptive_with_report_with(
+        &mut PatchRunner::Session(session),
+        partitioned,
+        center,
+        cutoff,
+        allocation,
+        max_bond_dim,
+        None,
+        budget_sites,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn truncate_adaptive_with_report_with<V>(
+    runner: &mut PatchRunner<'_, '_>,
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    allocation: BudgetAllocation,
+    max_bond_dim: Option<usize>,
+    item_sites: Option<&[DynIndex]>,
+    budget_sites: Option<&[DynIndex]>,
+) -> Result<(PartitionedTreeTN<V>, PartitionTruncationReport<V>)>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if partitioned
+        .data
+        .values()
+        .any(SubDomainTreeTN::has_implicit_identity_nodes)
+    {
+        return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "truncate_adaptive_with_report",
+            reason: "the norm of an implicit-identity patch needs explicit site dimensions; truncate without a report",
+        });
+    }
+    let mut truncations = PatchTruncations::default();
+    let truncated = truncate_adaptive_with_budget_sites_with(
+        runner,
+        partitioned,
+        center,
+        cutoff,
+        allocation,
+        max_bond_dim,
+        item_sites,
+        budget_sites,
+        Some(&mut truncations),
+    )?;
+
+    // The logical order makes the report, and the rounding of its sums,
+    // independent of the lane count and of the index allocation.
+    let mut patches: Vec<PatchTruncation<V>> = truncations.into_values().collect();
+    if let Some(template) = partitioned.values().next() {
+        let site_positions = template_site_positions(template.data());
+        patches.sort_by_cached_key(|patch| patch_logical_key(&patch.projector, &site_positions));
+    }
+    Ok((truncated, PartitionTruncationReport { patches }))
+}
+
+/// Body of the budgeted truncations; `truncations` receives one record per
+/// input patch when the caller reports.
 #[allow(clippy::too_many_arguments)]
 fn truncate_adaptive_with_budget_sites_with<V>(
     runner: &mut PatchRunner<'_, '_>,
@@ -476,6 +742,7 @@ fn truncate_adaptive_with_budget_sites_with<V>(
     max_bond_dim: Option<usize>,
     item_sites: Option<&[DynIndex]>,
     budget_sites: Option<&[DynIndex]>,
+    truncations: Option<&mut PatchTruncations<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -515,10 +782,17 @@ where
             cutoff,
             None,
             max_bond_dim,
+            truncations,
         )?,
-        BudgetAllocation::Norm => {
-            truncate_adaptive_norm_with(runner, partitioned, groups, center, cutoff, max_bond_dim)?
-        }
+        BudgetAllocation::Norm => truncate_adaptive_norm_with(
+            runner,
+            partitioned,
+            groups,
+            center,
+            cutoff,
+            max_bond_dim,
+            truncations,
+        )?,
     };
     Ok(truncated.with_canonical_coverage(coverage))
 }
@@ -703,6 +977,7 @@ where
         cutoff,
         Some((reference_norm_squared, total_volume)),
         max_bond_dim,
+        None,
     )?;
     Ok(truncated.with_canonical_coverage(coverage))
 }
@@ -718,6 +993,7 @@ fn truncate_adaptive_volume_with<V>(
     cutoff: f64,
     reference: Option<(f64, f64)>,
     max_bond_dim: Option<usize>,
+    mut truncations: Option<&mut PatchTruncations<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -756,6 +1032,18 @@ where
     )?;
     let grouped_stats: Vec<Vec<(Projector, f64, f64)>> =
         norm_results.into_iter().collect::<Result<Vec<_>>>()?;
+    if let Some(truncations) = truncations.as_deref_mut() {
+        for (projector, _, norm_squared) in grouped_stats.iter().flatten() {
+            truncations.insert(
+                projector.clone(),
+                PatchTruncation {
+                    projector: projector.clone(),
+                    input_norm: norm_squared.sqrt(),
+                    truncation: None,
+                },
+            );
+        }
+    }
 
     let work_groups: Vec<Vec<(Projector, f64)>> = if let Some(budget_groups) = budget_groups {
         let stats_by_projector: FxHashMap<&Projector, (f64, f64)> = grouped_stats
@@ -870,6 +1158,7 @@ where
     }
 
     // Phase 2: truncate retained patches on lanes, keeping the same `item_sites` grouping.
+    let reporting = truncations.is_some();
     let trunc_results = runner.run_lpt(
         work_groups,
         |items| {
@@ -883,7 +1172,7 @@ where
             })
         },
         |items, session| {
-            let mut results: Vec<(Projector, SubDomainTreeTN<V>)> = Vec::with_capacity(items.len());
+            let mut results: Vec<TruncatedPatch<V>> = Vec::with_capacity(items.len());
             for (projector, local_cutoff_squared) in items {
                 let Some(subdomain) = partitioned.data.get(&projector) else {
                     continue;
@@ -894,9 +1183,9 @@ where
                     .with_discarded_tail_sum()
                     .with_absolute();
                 let options = truncation_options(policy, max_bond_dim);
-                patch.truncate_on_session(center, options, session)?;
+                let report = truncate_patch(&mut patch, center, options, reporting, session)?;
                 let patch = patch.with_budget_squared(local_cutoff_squared)?;
-                results.push((projector, patch));
+                results.push((projector, patch, report));
             }
             Ok(results)
         },
@@ -904,7 +1193,13 @@ where
     let results = trunc_results.into_iter().collect::<Result<Vec<_>>>()?;
 
     let mut data = FxHashMap::with_capacity_and_hasher(partitioned.data.len(), Default::default());
-    for (projector, patch) in results.into_iter().flatten() {
+    for (projector, patch, report) in results.into_iter().flatten() {
+        if let Some(record) = truncations
+            .as_deref_mut()
+            .and_then(|truncations| truncations.get_mut(&projector))
+        {
+            record.truncation = report;
+        }
         data.insert(projector, patch);
     }
     Ok(PartitionedTreeTN {
@@ -922,10 +1217,12 @@ fn truncate_adaptive_norm_with<V>(
     center: &V,
     cutoff: f64,
     max_bond_dim: Option<usize>,
+    mut truncations: Option<&mut PatchTruncations<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    let reporting = truncations.is_some();
     let policy = SvdTruncationPolicy::new(cutoff)
         .with_squared_values()
         .with_discarded_tail_sum()
@@ -945,7 +1242,7 @@ where
             })
         },
         |keys, session| {
-            let mut results: Vec<(Projector, SubDomainTreeTN<V>)> = Vec::with_capacity(keys.len());
+            let mut results: Vec<(TruncatedPatch<V>, f64)> = Vec::with_capacity(keys.len());
             for projector in keys {
                 let Some(subdomain) = partitioned.data.get(&projector) else {
                     continue;
@@ -958,8 +1255,9 @@ where
                 if !norm_squared.is_finite() {
                     return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
                 }
-                patch.truncate_on_session(center, options, session)?;
-                results.push((projector, patch.without_budget_squared()));
+                let report = truncate_patch(&mut patch, center, options, reporting, session)?;
+                let truncated = (projector, patch.without_budget_squared(), report);
+                results.push((truncated, norm_squared));
             }
             Ok(results)
         },
@@ -967,7 +1265,17 @@ where
     let results = outcome.into_iter().collect::<Result<Vec<_>>>()?;
 
     let mut data = FxHashMap::with_capacity_and_hasher(partitioned.data.len(), Default::default());
-    for (projector, patch) in results.into_iter().flatten() {
+    for ((projector, patch, report), norm_squared) in results.into_iter().flatten() {
+        if let Some(truncations) = truncations.as_deref_mut() {
+            truncations.insert(
+                projector.clone(),
+                PatchTruncation {
+                    projector: projector.clone(),
+                    input_norm: norm_squared.sqrt(),
+                    truncation: report,
+                },
+            );
+        }
         data.insert(projector, patch);
     }
     Ok(PartitionedTreeTN {

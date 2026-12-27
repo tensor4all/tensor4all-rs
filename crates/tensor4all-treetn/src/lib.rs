@@ -159,6 +159,8 @@ pub use treetn::{
     TreeTNEvaluator,
     TreeTopology,
     TruncateUpdater,
+    TruncationReport,
+    TruncationStep,
 };
 
 // Re-export linsolve types from new location

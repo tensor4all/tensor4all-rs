@@ -69,6 +69,12 @@ inherit no absolute budget. The same choice applies to `add_with_patching`,
 `contract_adaptive`, and `truncate_adaptive`. `cutoff` is best effort for the final whole-network error;
 `max_bond_dim` is a hard cap.
 
+`truncate_adaptive_with_report_on_lanes` and `truncate_adaptive_with_report_on_session`
+also say what the truncation discarded. Their `PartitionTruncationReport` holds one
+record per input patch with a bound on the patch's error, the share that only the
+bond cap caused, and the patches that the budget dropped; `error_bound()` and
+`relative_error_bound()` combine them for the whole partition.
+
 When several patches are summed exactly (contributions to one output projector in
 `contract` and `contract_adaptive`, inputs with an equal key in `add_with_patching`,
 and all patches in `to_treetn`), the sum is built with a `SumEngine`.
