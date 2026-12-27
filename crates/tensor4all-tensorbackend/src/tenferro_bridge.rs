@@ -267,8 +267,8 @@ pub(crate) fn concrete_einsum_preparation_count() -> usize {
     CONCRETE_EINSUM_PREPARATIONS.with(Cell::get)
 }
 
-#[cfg(all(test, feature = "global-defaults"))]
-fn reset_concrete_einsum_plan_cache() {
+#[cfg(test)]
+pub(crate) fn reset_concrete_einsum_plan_cache() {
     CONCRETE_EINSUM_PLAN_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 

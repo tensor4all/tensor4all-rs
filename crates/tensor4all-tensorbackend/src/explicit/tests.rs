@@ -573,9 +573,12 @@ fn einsum_reads_contracts_borrowed_inputs() {
 
 #[test]
 fn einsum_reads_reuses_plans_by_labels_shapes_and_dtype() {
-    use crate::tenferro_bridge::concrete_einsum_preparation_count;
+    use crate::tenferro_bridge::{
+        concrete_einsum_preparation_count, reset_concrete_einsum_plan_cache,
+    };
     use num_complex::Complex64;
 
+    reset_concrete_einsum_plan_cache();
     let mut backend = CpuBackend::with_threads(1).unwrap();
     let mut session = Session::new(backend.engine_mut());
     let before = concrete_einsum_preparation_count();
@@ -671,9 +674,12 @@ fn einsum_reads_preserves_typed_planner_and_dtype_errors() {
 
 #[test]
 fn contraction_into_reuses_a_plan_across_destinations() {
-    use crate::tenferro_bridge::concrete_einsum_preparation_count;
+    use crate::tenferro_bridge::{
+        concrete_einsum_preparation_count, reset_concrete_einsum_plan_cache,
+    };
     use tenferro_tensor::TensorWrite;
 
+    reset_concrete_einsum_plan_cache();
     let mut backend = CpuBackend::with_threads(1).unwrap();
     let mut session = Session::new(backend.engine_mut());
     let a = matrix();

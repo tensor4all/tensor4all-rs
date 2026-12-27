@@ -19,8 +19,8 @@
   prepared plans, including a permuted view, and cover typed errors and
   writes into a caller-provided destination.
 - The whole-fit comparison uses the [issue's six cases][fit-cases], a single
-  CPU thread, and the same fit harness for both revisions. The sampling method
-  and results are recorded in [the PR verification section][pr].
+  CPU thread, and the same fit harness for both revisions. The
+  [PR verification section][pr] describes the sampling method.
 
 [scope]: https://github.com/tensor4all/tensor4all-rs/issues/1932#issuecomment-8116189482
 [fit-cases]: https://github.com/tensor4all/tensor4all-rs/issues/1932#issuecomment-8098435928
