@@ -1802,3 +1802,63 @@ fn contract_unequal_depth_within_limit_matches_value_grid_within_rounding() {
         "unequal-depth rounding",
     );
 }
+
+#[test]
+fn contract_common_refinement_is_independent_of_index_id_order() {
+    let mut idx_a = DynIndex::new_dyn(2);
+    let mut idx_b = DynIndex::new_dyn(2);
+    assert_ne!(idx_a.id, idx_b.id);
+    if idx_a.id > idx_b.id {
+        std::mem::swap(&mut idx_a, &mut idx_b);
+    }
+
+    let k = DynIndex::new_dyn(2);
+    let a = DynIndex::new_dyn(2);
+    let options = ContractionOptions::default();
+    let mut results = Vec::new();
+    for (x0, x1) in [(idx_a.clone(), idx_b.clone()), (idx_b, idx_a)] {
+        let left_tree = chain(&[k.clone(), x0.clone(), x1.clone()], &a, 181);
+        let right_tree = chain(std::slice::from_ref(&k), &a, 191);
+        let left = layout(
+            &left_tree,
+            &[
+                projector(&[(&k, 0)]),
+                projector(&[(&k, 1), (&x0, 0), (&x1, 0)]),
+            ],
+        );
+        let right = layout(&right_tree, &[projector(&[(&k, 0)]), projector(&[(&k, 1)])]);
+        let result = left.contract(&right, &0, options.clone()).unwrap();
+        assert_eq!(result.len(), 3);
+        assert!(result.contains(&projector(&[(&x0, 1)])));
+        results.push((x0, x1, result));
+    }
+
+    let (ref fx0, ref fx1, ref first) = results[0];
+    let (ref rx0, ref rx1, ref second) = results[1];
+    for (f_pairs, r_pairs) in [
+        (vec![(fx0, 0), (fx1, 0)], vec![(rx0, 0), (rx1, 0)]),
+        (vec![(fx0, 0), (fx1, 1)], vec![(rx0, 0), (rx1, 1)]),
+        (vec![(fx0, 1)], vec![(rx0, 1)]),
+    ] {
+        let fv = first
+            .get(&projector(&f_pairs))
+            .unwrap()
+            .data()
+            .to_dense()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        let rv = second
+            .get(&projector(&r_pairs))
+            .unwrap()
+            .data()
+            .to_dense()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        assert_eq!(
+            fv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            rv.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+}

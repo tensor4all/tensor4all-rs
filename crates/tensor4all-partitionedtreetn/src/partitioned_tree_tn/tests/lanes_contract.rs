@@ -197,86 +197,107 @@ fn lane_contract_refines_unequal_depth_and_matches_serial_bit_for_bit() {
 }
 
 #[test]
-fn lane_contract_falls_back_to_full_grid_when_item_sites_needs_unprojected_index() {
+fn lane_contract_is_independent_of_item_sites_and_index_id_order() {
+    let mut a = DynIndex::new_dyn(2);
+    let mut b = DynIndex::new_dyn(2);
+    assert_ne!(a.id, b.id);
+    if a.id > b.id {
+        std::mem::swap(&mut a, &mut b);
+    }
+
     let k = DynIndex::new_dyn(2);
-    let x0 = DynIndex::new_dyn(2);
-    let x1 = DynIndex::new_dyn(2);
-    let left_tree = TreeTN::from_tensors(
-        vec![IdxTensor::from_dense(
-            vec![k.clone(), x0.clone(), x1.clone()],
-            (0..8).map(|i| 1.0 + i as f64).collect(),
-        )
-        .unwrap()],
-        vec![0usize],
-    )
-    .unwrap();
-    let right_tree = TreeTN::from_tensors(
-        vec![IdxTensor::from_dense(vec![k.clone()], vec![2.0_f64, 3.0]).unwrap()],
-        vec![0usize],
-    )
-    .unwrap();
-    let left = PartitionedTreeTN::from_subdomains(vec![
-        SubDomainTreeTN::new(
-            left_tree.clone(),
-            Projector::from_pairs([(k.clone(), 0)]).unwrap(),
-        )
-        .unwrap(),
-        SubDomainTreeTN::new(
-            left_tree,
-            Projector::from_pairs([(k.clone(), 1), (x0.clone(), 0), (x1.clone(), 0)]).unwrap(),
-        )
-        .unwrap(),
-    ])
-    .unwrap();
-    let right = PartitionedTreeTN::from_subdomains(vec![
-        SubDomainTreeTN::new(
-            right_tree.clone(),
-            Projector::from_pairs([(k.clone(), 0)]).unwrap(),
-        )
-        .unwrap(),
-        SubDomainTreeTN::new(right_tree, Projector::from_pairs([(k.clone(), 1)]).unwrap()).unwrap(),
-    ])
-    .unwrap();
+    let unused_site = DynIndex::new_dyn(2);
     let opts = ContractionOptions::zipup().with_max_bond_dim(4);
-    let grid = vec![
-        Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 0)]).unwrap(),
-        Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 1)]).unwrap(),
-        Projector::from_pairs([(x0.clone(), 1), (x1.clone(), 0)]).unwrap(),
-        Projector::from_pairs([(x0.clone(), 1), (x1.clone(), 1)]).unwrap(),
-    ];
-    let expected = left
-        .refine_to(&grid)
-        .unwrap()
-        .contract(&right, &0, opts.clone())
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+
+    for (x0, x1) in [(a.clone(), b.clone()), (b, a)] {
+        let left_tree = TreeTN::from_tensors(
+            vec![IdxTensor::from_dense(
+                vec![k.clone(), x0.clone(), x1.clone(), unused_site.clone()],
+                (0..16).map(|i| 1.0 + i as f64).collect(),
+            )
+            .unwrap()],
+            vec![0usize],
+        )
+        .unwrap();
+        let right_tree = TreeTN::from_tensors(
+            vec![IdxTensor::from_dense(vec![k.clone()], vec![2.0_f64, 3.0]).unwrap()],
+            vec![0usize],
+        )
+        .unwrap();
+        let left = PartitionedTreeTN::from_subdomains(vec![
+            SubDomainTreeTN::new(
+                left_tree.clone(),
+                Projector::from_pairs([(k.clone(), 0)]).unwrap(),
+            )
+            .unwrap(),
+            SubDomainTreeTN::new(
+                left_tree,
+                Projector::from_pairs([(k.clone(), 1), (x0.clone(), 0), (x1.clone(), 0)]).unwrap(),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let right = PartitionedTreeTN::from_subdomains(vec![
+            SubDomainTreeTN::new(
+                right_tree.clone(),
+                Projector::from_pairs([(k.clone(), 0)]).unwrap(),
+            )
+            .unwrap(),
+            SubDomainTreeTN::new(right_tree, Projector::from_pairs([(k.clone(), 1)]).unwrap())
+                .unwrap(),
+        ])
         .unwrap();
 
-    // Test both indices so the result does not depend on DynIndex ID ordering:
-    // the leading index is projected in all 3 common-refinement cells and stays
-    // on 3 patches; the trailing index is unprojected on the complement cell so
-    // `contract_on_lanes` falls back to the 4-cell Cartesian grid with the same
-    // bits as today.
-    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
-    let mut counts = Vec::new();
-    for site in [&x0, &x1] {
-        let actual = left
+        let expected_keys = [
+            Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 0)]).unwrap(),
+            Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 1)]).unwrap(),
+            Projector::from_pairs([(x0.clone(), 1)]).unwrap(),
+        ];
+
+        // Logical axis order is always (x0, x1), so `{x0=1}` stays unsplit
+        // regardless of which index has the smaller DynIndex id.
+        let serial = left.contract(&right, &0, opts.clone()).unwrap();
+        assert_eq!(serial.len(), 3);
+        for key in &expected_keys {
+            assert!(
+                serial.contains(key),
+                "missing expected key {key:?} for x0.id={:?}, x1.id={:?}",
+                x0.id,
+                x1.id
+            );
+        }
+
+        // `item_sites` is a scheduling hint only: None, [x0], and [x1] must
+        // all return the exact same 3 cells and bit-identical patches.
+        for item_sites in [
+            None,
+            Some(std::slice::from_ref(&x0)),
+            Some(std::slice::from_ref(&x1)),
+        ] {
+            let on_lanes = left
+                .contract_on_lanes(&right, &0, opts.clone(), item_sites, &mut lanes)
+                .unwrap();
+            assert_eq!(on_lanes.len(), 3);
+            assert_partitions_bit_identical(&on_lanes, &serial);
+        }
+
+        // A site projected by no output cell is still rejected.
+        let err = left
             .contract_on_lanes(
                 &right,
                 &0,
                 opts.clone(),
-                Some(std::slice::from_ref(site)),
+                Some(std::slice::from_ref(&unused_site)),
                 &mut lanes,
             )
-            .unwrap();
-        counts.push(actual.len());
-        if actual.len() == 4 {
-            assert_partitions_bit_identical(&actual, &expected);
-        } else {
-            let actual_dense = actual.to_treetn().unwrap().to_dense().unwrap();
-            let expected_dense = expected.to_treetn().unwrap().to_dense().unwrap();
-            let diff = actual_dense.sub(&expected_dense).unwrap().maxabs().unwrap();
-            assert!(diff <= 1e-12, "dense diff {diff:e}");
-        }
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PartitionedTreeTNError::InvalidItemSites { ref index } if index == &unused_site
+            ),
+            "expected InvalidItemSites for unprojected site, got {err:?}"
+        );
     }
-    counts.sort_unstable();
-    assert_eq!(counts, vec![3, 4]);
 }

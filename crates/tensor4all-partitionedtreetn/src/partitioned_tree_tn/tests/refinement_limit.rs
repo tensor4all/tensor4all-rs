@@ -217,6 +217,53 @@ fn cell_counts_before_and_after_for_reproducers_and_three_level_adaptive_partiti
 }
 
 #[test]
+fn common_refinement_of_projectors_exact_limit_with_dim_one_indices() {
+    // Multiple patches covered by unions of earlier cells with dim-1 indices:
+    // the exact common refinement has 4 cells and must never be refused at
+    // limit 4.
+    let w = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    let d1 = DynIndex::new_dyn(1);
+    let d2 = DynIndex::new_dyn(1);
+    let projectors = vec![
+        Projector::from_pairs([(w.clone(), 0), (x.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(w.clone(), 0), (x.clone(), 1)]).unwrap(),
+        Projector::from_pairs([(w.clone(), 1), (x.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(w.clone(), 1), (x.clone(), 1)]).unwrap(),
+        Projector::from_pairs([(w.clone(), 0), (d1.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(x, 0), (d2.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(w, 0), (d1, 0), (d2, 0)]).unwrap(),
+    ];
+    let cells = common_refinement_of_projectors(&projectors, Some(4)).unwrap();
+    assert_eq!(cells.len(), 4);
+    assert!(matches!(
+        common_refinement_of_projectors(&projectors, Some(3)),
+        Err(PartitionedTreeTNError::RefinementTooLarge { atoms, limit: 3 }) if atoms > 3
+    ));
+}
+
+#[test]
+fn common_refinement_of_projectors_prunes_compatible_patches() {
+    // Full 10-bit grid (1024 patches) plus `{}`: exact common refinement has
+    // 1024 cells and must succeed at limit 1024 and fail at limit 1023.
+    let bits: Vec<DynIndex> = (0..10).map(|_| DynIndex::new_dyn(2)).collect();
+    let mut projectors = vec![Projector::new()];
+    for mask in 0usize..(1 << bits.len()) {
+        let pairs = bits
+            .iter()
+            .enumerate()
+            .map(|(i, bit)| (bit.clone(), (mask >> i) & 1));
+        projectors.push(Projector::from_pairs(pairs).unwrap());
+    }
+    let cells = common_refinement_of_projectors(&projectors, Some(1024)).unwrap();
+    assert_eq!(cells.len(), 1024);
+    assert!(matches!(
+        common_refinement_of_projectors(&projectors, Some(1023)),
+        Err(PartitionedTreeTNError::RefinementTooLarge { atoms, limit: 1023 }) if atoms > 1023
+    ));
+}
+
+#[test]
 fn bounded_output_grid_handles_empty_dimension_one_and_saturating_counts() {
     assert_eq!(bounded_value_grid(&[], 1).unwrap(), vec![Projector::new()]);
     assert!(matches!(

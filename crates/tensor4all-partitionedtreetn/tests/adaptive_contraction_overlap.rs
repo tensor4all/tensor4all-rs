@@ -504,3 +504,84 @@ fn adaptive_contract_unequal_depth_within_limit_matches_value_grid_within_roundi
     let diff = actual_dense.sub(&old_dense).unwrap().maxabs().unwrap();
     assert!(diff <= 1e-12 * scale, "diff {diff:e} (scale {scale:e})");
 }
+
+#[test]
+fn adaptive_contract_common_refinement_is_independent_of_index_id_order() {
+    let mut idx_a = DynIndex::new_dyn(2);
+    let mut idx_b = DynIndex::new_dyn(2);
+    assert_ne!(idx_a.id, idx_b.id);
+    if idx_a.id > idx_b.id {
+        std::mem::swap(&mut idx_a, &mut idx_b);
+    }
+
+    let k = DynIndex::new_dyn(2);
+    let d0 = DynIndex::new_dyn(1);
+    let d1 = DynIndex::new_dyn(1);
+    let right_tree = bit_chain(&k, [3.0, 5.0], &[d0, d1]);
+    let patch = |tree: &TreeTN<IdxTensor, usize>, pairs: Vec<(DynIndex, usize)>| {
+        SubDomainTreeTN::new(tree.clone(), Projector::from_pairs(pairs).unwrap()).unwrap()
+    };
+    let right = PartitionedTreeTN::from_subdomains(vec![
+        patch(&right_tree, vec![(k.clone(), 0)]),
+        patch(&right_tree, vec![(k.clone(), 1)]),
+    ])
+    .unwrap();
+    let options = PatchingOptions {
+        cutoff: 0.0,
+        max_bond_dim: None,
+        ..PatchingOptions::default()
+    };
+
+    let mut results = Vec::new();
+    for (x0, x1) in [(idx_a.clone(), idx_b.clone()), (idx_b, idx_a)] {
+        let left_tree = bit_chain(&k, [1.5, -2.25], &[x0.clone(), x1.clone()]);
+        let left = PartitionedTreeTN::from_subdomains(vec![
+            patch(&left_tree, vec![(k.clone(), 0)]),
+            patch(
+                &left_tree,
+                vec![(k.clone(), 1), (x0.clone(), 0), (x1.clone(), 0)],
+            ),
+        ])
+        .unwrap();
+        let result =
+            contract_adaptive(&left, &right, &1, &ContractionOptions::zipup(), &options).unwrap();
+        assert_eq!(result.len(), 3);
+        assert!(result.contains(&Projector::from_pairs([(x0.clone(), 1)]).unwrap()));
+        results.push((x0, x1, result));
+    }
+
+    let (ref fx0, ref fx1, ref first) = results[0];
+    let (ref rx0, ref rx1, ref second) = results[1];
+    for (f_pairs, r_pairs) in [
+        (
+            vec![(fx0.clone(), 0), (fx1.clone(), 0)],
+            vec![(rx0.clone(), 0), (rx1.clone(), 0)],
+        ),
+        (
+            vec![(fx0.clone(), 0), (fx1.clone(), 1)],
+            vec![(rx0.clone(), 0), (rx1.clone(), 1)],
+        ),
+        (vec![(fx0.clone(), 1)], vec![(rx0.clone(), 1)]),
+    ] {
+        let fv = first
+            .get(&Projector::from_pairs(f_pairs).unwrap())
+            .unwrap()
+            .data()
+            .to_dense()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        let rv = second
+            .get(&Projector::from_pairs(r_pairs).unwrap())
+            .unwrap()
+            .data()
+            .to_dense()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        assert_eq!(
+            fv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            rv.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+}
