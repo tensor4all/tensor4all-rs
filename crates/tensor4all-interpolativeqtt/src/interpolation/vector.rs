@@ -171,8 +171,9 @@ pub(crate) fn unfuse_external_index<T: InterpolativeScalar>(
 /// Returns [`InterpolativeQttError::InvalidArgument`] when `num_components == 0`
 /// or the domain, `num_bits`, `polynomial_degree`, or `options` are invalid,
 /// [`InterpolativeQttError::BatchLength`] when `evaluate` returns the wrong
-/// number of values, and [`InterpolativeQttError::Tree`] when core construction
-/// or compression fails.
+/// number of values, [`InterpolativeQttError::NonFinite`] when a sampled value is
+/// NaN or infinite, and [`InterpolativeQttError::Tree`] when core construction or
+/// compression fails.
 ///
 /// # Examples
 ///
@@ -246,8 +247,9 @@ where
 /// Returns [`InterpolativeQttError::InvalidArgument`] when `num_components == 0`
 /// or the domain, `num_bits`, `polynomial_degree`, or `options` are invalid,
 /// [`InterpolativeQttError::BatchLength`] when `evaluate` returns the wrong
-/// number of values, and [`InterpolativeQttError::Tree`] when core construction
-/// or compression fails.
+/// number of values, [`InterpolativeQttError::NonFinite`] when a sampled value is
+/// NaN or infinite, and [`InterpolativeQttError::Tree`] when core construction or
+/// compression fails.
 ///
 /// # Examples
 ///
@@ -384,8 +386,9 @@ where
 ///
 /// Returns [`InterpolativeQttError::InvalidArgument`] when `num_components == 0`
 /// or the domain, `num_bits`, `polynomial_degree`, `window_radius`, or `options`
-/// are invalid, [`InterpolativeQttError::BatchLength`] on length mismatch, and
-/// [`InterpolativeQttError::Tree`] on core or compression failure.
+/// are invalid, [`InterpolativeQttError::BatchLength`] on length mismatch,
+/// [`InterpolativeQttError::NonFinite`] when a sampled value is NaN or infinite,
+/// and [`InterpolativeQttError::Tree`] on core or compression failure.
 ///
 /// # Examples
 ///
@@ -456,8 +459,9 @@ where
 ///
 /// Returns [`InterpolativeQttError::InvalidArgument`] when `num_components == 0`
 /// or the domain, `num_bits`, `polynomial_degree`, `window_radius`, or `options`
-/// are invalid, [`InterpolativeQttError::BatchLength`] on length mismatch, and
-/// [`InterpolativeQttError::Tree`] on core or compression failure.
+/// are invalid, [`InterpolativeQttError::BatchLength`] on length mismatch,
+/// [`InterpolativeQttError::NonFinite`] when a sampled value is NaN or infinite,
+/// and [`InterpolativeQttError::Tree`] on core or compression failure.
 ///
 /// # Examples
 ///
@@ -789,8 +793,9 @@ where
 ///
 /// Returns [`InterpolativeQttError::InvalidArgument`] for invalid inputs,
 /// [`InterpolativeQttError::BatchLength`] when `evaluate` returns the wrong
-/// number of values, and [`InterpolativeQttError::Tree`] on core or compression
-/// failure.
+/// number of values, [`InterpolativeQttError::NonFinite`] when no interval needs
+/// refinement and the final sampling returns NaN or infinity, and
+/// [`InterpolativeQttError::Tree`] on core or compression failure.
 ///
 /// # Examples
 ///
@@ -865,8 +870,9 @@ where
 ///
 /// Returns [`InterpolativeQttError::InvalidArgument`] for invalid inputs,
 /// [`InterpolativeQttError::BatchLength`] when `evaluate` returns the wrong
-/// number of values, and [`InterpolativeQttError::Tree`] on core or compression
-/// failure.
+/// number of values, [`InterpolativeQttError::NonFinite`] when no interval needs
+/// refinement and the final sampling returns NaN or infinity, and
+/// [`InterpolativeQttError::Tree`] on core or compression failure.
 ///
 /// # Examples
 ///
