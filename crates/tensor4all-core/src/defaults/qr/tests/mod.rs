@@ -367,14 +367,154 @@ fn compute_retained_rows_qr_from_dense_ranks_rows_whose_squared_norm_overflows()
         compute_retained_rows_qr_from_dense(&r, 2, 2, 1.0e-15).unwrap(),
         vec![0]
     );
+    // Wide dynamic range: squaring after a global scale would underflow
+    // `(1e-100 / 1e100)^2` to zero, whereas per-row scaling keeps `1e-100 >= 1e-201 * 1e100`.
+    let r = [1.0e100, 0.0, 0.0, 1.0e-100];
+    assert_eq!(
+        compute_retained_rows_qr_from_dense(&r, 2, 2, 1.0e-201).unwrap(),
+        vec![0, 1]
+    );
+    assert_eq!(
+        compute_retained_rows_qr_from_dense(&r, 2, 2, 1.0e-199).unwrap(),
+        vec![0]
+    );
+    // Complex entry with finite components whose `hypot(re, im)` overflows `f64::MAX`:
+    // both components are finite, so the entry is accepted and ranked accurately.
+    let huge = Complex64::new(1.3e308, 1.3e308);
+    let zero = Complex64::new(0.0, 0.0);
+    let r_keep = [huge, zero, zero, Complex64::new(1.3e300, 0.0)];
+    assert_eq!(
+        compute_retained_rows_qr_from_dense(&r_keep, 2, 2, 1.0e-15).unwrap(),
+        vec![0, 1]
+    );
+    let r_drop = [huge, zero, zero, Complex64::new(1.3e290, 0.0)];
+    assert_eq!(
+        compute_retained_rows_qr_from_dense(&r_drop, 2, 2, 1.0e-15).unwrap(),
+        vec![0]
+    );
+}
+
+#[test]
+fn resident_row_norms_scales_per_row_and_rejects_non_finite_entries() {
+    let cpu = std::sync::Arc::new(tensor4all_tensorbackend::CpuExecutionContext::from_backend(
+        tensor4all_tensorbackend::CpuBackend::new(),
+    ));
+    let context = ExecutionContext::Cpu(cpu.clone());
+    let runtime = cpu.eager_runtime().unwrap();
+
+    let eager_f64 = |k: usize, n: usize, values: Vec<f64>| {
+        runtime
+            .constant_from(tenferro::Tensor::from_vec_col_major(vec![k, n], values).unwrap())
+            .unwrap()
+    };
+    let eager_c64 = |k: usize, n: usize, values: Vec<Complex64>| {
+        runtime
+            .constant_from(tenferro::Tensor::from_vec_col_major(vec![k, n], values).unwrap())
+            .unwrap()
+    };
+
+    // Overflowing unscaled squares: `diag(1e155, 1e150)`.
+    let norms = resident_row_norms(
+        &eager_f64(2, 2, vec![1.0e155, 0.0, 0.0, 1.0e150]),
+        2,
+        &context,
+    )
+    .unwrap();
+    assert_eq!(
+        retained_rows_from_row_norms(&norms, 1.0e-15).unwrap(),
+        vec![0, 1]
+    );
+
+    // Wide dynamic range: `diag(1e100, 1e-100)` at `rtol = 1e-201` vs `1e-199`.
+    let norms = resident_row_norms(
+        &eager_f64(2, 2, vec![1.0e100, 0.0, 0.0, 1.0e-100]),
+        2,
+        &context,
+    )
+    .unwrap();
+    assert_eq!(
+        retained_rows_from_row_norms(&norms, 1.0e-201).unwrap(),
+        vec![0, 1]
+    );
+    assert_eq!(
+        retained_rows_from_row_norms(&norms, 1.0e-199).unwrap(),
+        vec![0]
+    );
+
+    // Finite complex components whose `hypot` overflows `f64::MAX`.
+    let huge = Complex64::new(1.3e308, 1.3e308);
+    let zero = Complex64::new(0.0, 0.0);
+    let norms = resident_row_norms(
+        &eager_c64(2, 2, vec![huge, zero, zero, Complex64::new(1.3e300, 0.0)]),
+        2,
+        &context,
+    )
+    .unwrap();
+    assert_eq!(
+        retained_rows_from_row_norms(&norms, 1.0e-15).unwrap(),
+        vec![0, 1]
+    );
+    let norms = resident_row_norms(
+        &eager_c64(2, 2, vec![huge, zero, zero, Complex64::new(1.3e290, 0.0)]),
+        2,
+        &context,
+    )
+    .unwrap();
+    assert_eq!(
+        retained_rows_from_row_norms(&norms, 1.0e-15).unwrap(),
+        vec![0]
+    );
+
+    // All-zero matrix keeps row 0.
+    let norms = resident_row_norms(&eager_f64(2, 2, vec![0.0; 4]), 2, &context).unwrap();
+    assert_eq!(
+        retained_rows_from_row_norms(&norms, 1.0e-15).unwrap(),
+        vec![0]
+    );
+
+    // Non-finite entries (real and complex) are refused.
+    for bad in [
+        eager_f64(2, 2, vec![1.0, 0.0, f64::NAN, 1.0]),
+        eager_f64(2, 2, vec![1.0, 0.0, 0.0, f64::INFINITY]),
+        eager_c64(
+            2,
+            2,
+            vec![
+                Complex64::new(1.0, 0.0),
+                zero,
+                Complex64::new(1.0, f64::NAN),
+                Complex64::new(1.0, 0.0),
+            ],
+        ),
+        eager_c64(
+            2,
+            2,
+            vec![
+                Complex64::new(1.0, 0.0),
+                zero,
+                zero,
+                Complex64::new(1.0, f64::INFINITY),
+            ],
+        ),
+    ] {
+        let err = resident_row_norms(&bad, 2, &context).unwrap_err();
+        assert!(matches!(err, QrError::ComputationError(_)), "{err:?}");
+    }
 }
 
 /// The name of a QR route and its result.
 type RouteResult = (&'static str, Result<(IdxTensor, IdxTensor), QrError>);
 
 /// Truncated QR of `tensor` on the eager, context-scoped and explicit-session routes.
-fn truncated_qr_on_every_route(tensor: &IdxTensor, left: &[DynIndex]) -> Vec<RouteResult> {
-    let options = QrOptions::default();
+fn truncated_qr_on_every_route_with<T>(
+    tensor: &IdxTensor,
+    left: &[DynIndex],
+    options: &QrOptions,
+) -> Vec<RouteResult>
+where
+    T: TensorElement + ComplexFloat + tensor4all_tensorbackend::StorageScalar,
+    <T as ComplexFloat>::Real: Into<f64>,
+{
     let context = ExecutionContext::Cpu(std::sync::Arc::new(
         tensor4all_tensorbackend::CpuExecutionContext::from_backend(
             tensor4all_tensorbackend::CpuBackend::new(),
@@ -383,22 +523,26 @@ fn truncated_qr_on_every_route(tensor: &IdxTensor, left: &[DynIndex]) -> Vec<Rou
     let in_context = IdxTensor::from_dense_in(
         &context,
         tensor.indices().to_vec(),
-        tensor.to_vec::<f64>().unwrap(),
+        tensor.to_vec::<T>().unwrap(),
     )
     .unwrap();
     let mut backend = tensor4all_tensorbackend::CpuBackend::with_threads(1).unwrap();
     let mut session = tensor4all_tensorbackend::explicit::Session::new(backend.engine_mut());
     vec![
-        ("qr_with", qr_with::<f64>(tensor, left, &options)),
+        ("qr_with", qr_with::<T>(tensor, left, options)),
         (
             "qr_with_in",
-            qr_with_in::<f64>(&in_context, left, &options, &context),
+            qr_with_in::<T>(&in_context, left, options, &context),
         ),
         (
             "qr_with_on_session",
-            qr_with_on_session::<f64>(&mut session, tensor, left, &options),
+            qr_with_on_session::<T>(&mut session, tensor, left, options),
         ),
     ]
+}
+
+fn truncated_qr_on_every_route(tensor: &IdxTensor, left: &[DynIndex]) -> Vec<RouteResult> {
+    truncated_qr_on_every_route_with::<f64>(tensor, left, &QrOptions::default())
 }
 
 #[test]
@@ -435,6 +579,10 @@ fn truncated_qr_keeps_a_row_whose_squared_norm_overflows_on_every_route() {
         assert_eq!(q.dims(), vec![2, 2], "{route}");
         let product = q.contract_pair(&r).unwrap();
         let recovered = product.to_vec::<f64>().unwrap();
+        assert!(
+            recovered.iter().all(|value| value.is_finite()),
+            "{route}: non-finite entry in {recovered:?}"
+        );
         // The relative error of each entry, measured against the largest one.
         let error = recovered
             .iter()
@@ -445,6 +593,65 @@ fn truncated_qr_keeps_a_row_whose_squared_norm_overflows_on_every_route() {
         // The small diagonal entry keeps its own relative accuracy.
         assert!(
             (recovered[3] / 1.0e150 - 1.0).abs() < 1.0e-12,
+            "{route}: {recovered:?}"
+        );
+    }
+}
+
+#[test]
+fn truncated_qr_retains_wide_dynamic_range_and_overflowing_complex_magnitude_on_every_route() {
+    // Finding 1: `diag(1e100, 1e-100)` at `rtol = 1e-201` keeps both rows on every route.
+    let i = Index::new_dyn(2);
+    let j = Index::new_dyn(2);
+    let diag_data = vec![1.0e100, 0.0, 0.0, 1.0e-100];
+    let diag = IdxTensor::from_dense(vec![i.clone(), j], diag_data).unwrap();
+    let opts = QrOptions::new().with_rtol(1.0e-201);
+    for (route, result) in
+        truncated_qr_on_every_route_with::<f64>(&diag, std::slice::from_ref(&i), &opts)
+    {
+        let (q, r) = result.unwrap_or_else(|error| panic!("{route}: {error:?}"));
+        assert_eq!(q.dims(), vec![2, 2], "{route}");
+        let recovered = q.contract_pair(&r).unwrap().to_vec::<f64>().unwrap();
+        assert!(
+            recovered.iter().all(|value| value.is_finite()),
+            "{route}: non-finite entry in {recovered:?}"
+        );
+        assert!((recovered[0] / 1.0e100 - 1.0).abs() < 1.0e-12, "{route}");
+        assert!((recovered[3] / 1.0e-100 - 1.0).abs() < 1.0e-12, "{route}");
+    }
+
+    // Finding 2: upper-triangular `[[1, 1.3e308 + 1.3e308i], [0, 1.3e300]]` has finite
+    // components while `hypot(1.3e308, 1.3e308)` overflows `f64::MAX`.
+    let i = Index::new_dyn(2);
+    let j = Index::new_dyn(2);
+    let c_data = vec![
+        Complex64::new(1.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(1.3e308, 1.3e308),
+        Complex64::new(1.3e300, 0.0),
+    ];
+    let c_tensor = IdxTensor::from_dense(vec![i.clone(), j], c_data.clone()).unwrap();
+    for (route, result) in truncated_qr_on_every_route_with::<Complex64>(
+        &c_tensor,
+        std::slice::from_ref(&i),
+        &QrOptions::default(),
+    ) {
+        let (q, r) = result.unwrap_or_else(|error| panic!("{route}: {error:?}"));
+        assert_eq!(q.dims(), vec![2, 2], "{route}");
+        let recovered = q.contract_pair(&r).unwrap().to_vec::<Complex64>().unwrap();
+        assert!(
+            recovered
+                .iter()
+                .all(|z| z.re.is_finite() && z.im.is_finite()),
+            "{route}: non-finite entry in {recovered:?}"
+        );
+        assert!(
+            (recovered[2].re / 1.3e308 - 1.0).abs() < 1.0e-12
+                && (recovered[2].im / 1.3e308 - 1.0).abs() < 1.0e-12,
+            "{route}: {recovered:?}"
+        );
+        assert!(
+            (recovered[3].re / 1.3e300 - 1.0).abs() < 1.0e-12,
             "{route}: {recovered:?}"
         );
     }
