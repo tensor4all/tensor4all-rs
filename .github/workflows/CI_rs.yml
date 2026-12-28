@@ -323,6 +323,75 @@ jobs:
       - name: Check one version per dependency identity
         run: ./scripts/check-single-versions.sh
 
+      # Wave 1 single-version rollout (tensor4all/tensor4all-meta#197): run the
+      # pinned offline checker in reporting mode alongside the legacy check
+      # above. Reporting only and continue-on-error keep it out of the merge
+      # gate; the tracked lockfiles stay byte-identical.
+      - name: Checkout pinned single-version checker and inventory
+        id: meta_checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          repository: tensor4all/tensor4all-meta
+          ref: 3058450480866f47f21574bb9eb06527a482f2eb
+          path: .single-version-checker
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run offline single-version check (reporting)
+        id: run_check
+        continue-on-error: true
+        if: ${{ steps.meta_checkout.outcome == 'success' }}
+        env:
+          CONSUMER_REPO: ${{ github.repository }}
+          CONSUMER_SHA: ${{ github.sha }}
+          CHECKER_SHA: 3058450480866f47f21574bb9eb06527a482f2eb
+          REPORT_DIR: ${{ runner.temp }}/single-version-report
+        run: |
+          set -u
+          mkdir -p "${REPORT_DIR}"
+          status=0
+          for manifest in \
+            Cargo.toml \
+            crates/tensor4all-py/Cargo.toml \
+            tests/feature-configurations/core-backend-cuda/Cargo.toml \
+            tests/feature-configurations/explicit-only/Cargo.toml; do
+            slug="$(printf '%s' "${manifest}" | tr '/.' '__')"
+            echo "::group::single-version check ${manifest}"
+            rc=0
+            python3 .single-version-checker/scripts/run-single-version-check.py \
+              --repo-root . \
+              --repo "${CONSUMER_REPO}" \
+              --manifest-path "${manifest}" \
+              --inventory .single-version-checker/stack/owned.json \
+              --lock-policy tracked \
+              --config-id manifest-default \
+              --target x86_64-unknown-linux-gnu \
+              --prefetch \
+              --mode reporting \
+              --fail-on-error \
+              --consumer-sha "${CONSUMER_SHA}" \
+              --checker-sha "${CHECKER_SHA}" \
+              --require-pinned-checker-sha \
+              --json-out "${REPORT_DIR}/${slug}/report.json" \
+              --markdown-out "${REPORT_DIR}/${slug}/report.md" || rc=$?
+            echo "::endgroup::"
+            if [ "${rc}" -ne 0 ] && [ "${status}" -eq 0 ]; then
+              status="${rc}"
+            fi
+          done
+          exit "${status}"
+
+      - name: Upload structured single-version report
+        continue-on-error: true
+        if: ${{ always() && steps.meta_checkout.outcome == 'success' && steps.run_check.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: single-version-check-report
+          path: ${{ runner.temp }}/single-version-report
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Check the Fourier-only dependency graph
         run: ./scripts/check-fourier-dependencies.sh
 
