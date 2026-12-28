@@ -160,6 +160,11 @@ name = "inspect_mps_inputs"
 path = "inspect_hdf5_mps_inputs.rs"
 required-features = ["hdf5"]
 
+[[example]]
+name = "benchmark_packed_treetns"
+path = "benchmark_packed_treetns.rs"
+required-features = ["hdf5"]
+
 # The tree-rsi harnesses keep their sources and Python drivers under
 # benchmarks/tree-rsi; only the Cargo targets live in this package.
 # `test = true` keeps their unit tests in `cargo test --tests` (hosted CI).

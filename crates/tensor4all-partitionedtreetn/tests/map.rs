@@ -195,6 +195,48 @@ fn valid_map_and_invalid_map_keeps_input() {
 }
 
 #[test]
+fn try_map_patches_refuses_equal_output_projectors() {
+    let site_a = DynIndex::new_dyn(2);
+    let site_b = DynIndex::new_dyn(2);
+    let original = make_two_site_complex_partition(&site_a, &site_b);
+    let before_dense = original.to_treetn().unwrap().to_dense().unwrap();
+    let shared = Projector::from_pairs([(site_a.clone(), 0)]).unwrap();
+
+    let err = original
+        .try_map_patches(|patch| SubDomainTreeTN::new(patch.data().clone(), shared.clone()))
+        .unwrap_err();
+    assert!(
+        matches!(err, PartitionedTreeTNError::OverlappingProjectors),
+        "expected OverlappingProjectors, got {err:?}"
+    );
+
+    // A structural mismatch between the outputs is still reported first, as
+    // for outputs whose projectors overlap without being equal.
+    let other_b = DynIndex::new_dyn(2);
+    let err = original
+        .try_map_patches(|patch| {
+            let data = if patch.projector() == &shared {
+                patch.data().clone()
+            } else {
+                patch
+                    .data()
+                    .replaceind(&site_b, &other_b)
+                    .map_err(PartitionedTreeTNError::from)?
+            };
+            SubDomainTreeTN::new(data, shared.clone())
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, PartitionedTreeTNError::SiteIndexMismatch),
+        "expected SiteIndexMismatch, got {err:?}"
+    );
+
+    let after_dense = original.to_treetn().unwrap().to_dense().unwrap();
+    let difference = after_dense.sub(&before_dense).unwrap().maxabs().unwrap();
+    assert_eq!(difference, 0.0);
+}
+
+#[test]
 fn try_map_patches_visits_in_deterministic_order() {
     let site_a = DynIndex::new_dyn(3);
     let make = |order: &[usize]| -> PartitionedTreeTN<usize> {

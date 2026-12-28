@@ -150,3 +150,6 @@ pub fn checked_link_right_site(i: usize, len: usize) -> Result<usize> {
         }),
     }
 }
+
+#[cfg(test)]
+mod tests;

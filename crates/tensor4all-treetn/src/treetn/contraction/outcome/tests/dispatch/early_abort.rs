@@ -88,6 +88,7 @@ fn run<C: ZipupControl<IdxTensor, usize>>(
         crate::CanonicalForm::Unitary,
         options.svd_policy,
         options.max_bond_dim,
+        options.max_block_entries,
         ContractionTopology::PruneScalarSubtrees,
         &IdentityNodes::new(),
         leaves,

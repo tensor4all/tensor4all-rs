@@ -16,6 +16,7 @@ use std::fmt::Debug;
 use std::hash::Hash;
 
 use anyhow::{Context, Result};
+use num_complex::Complex64;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use tensor4all_core::{AnyScalar, IdxTensor, IndexLike, TensorLike, TensorVectorSpace};
@@ -24,6 +25,7 @@ use tensor4all_tensorbackend::explicit::Session;
 use crate::linsolve::common::{GlobalProjectedOps, SessionProjectedOps};
 use crate::operator::LinearOperator;
 use crate::operator::{apply_linear_operator, apply_linear_operator_on_session, ApplyOptions};
+use crate::treetn::contraction::{DenseValues, GlobalLeaves, LeafOps, SessionViewLeaves};
 use crate::treetn::TreeTN;
 
 /// One random probe sample.
@@ -47,15 +49,24 @@ pub(crate) struct ProbeSpec {
     pub(crate) seed: u64,
 }
 
-/// Backend used for the two non-scalar stages of a probe.
+/// Backend used for the tensor work of a probe.
 ///
-/// The same executor performs the adjoint application and the inner products,
-/// so a session-backed probe never enters the process-global backend.
+/// The same executor builds the probe state, applies the adjoint and contracts
+/// the inner products, so a session-backed probe never enters the
+/// process-global backend.
 trait ProbeBackend<T, V>
 where
     T: TensorLike,
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    /// Draw a probe state for `solution` (see [`random_probe_state`]).
+    fn draw(
+        &mut self,
+        solution: &TreeTN<T, V>,
+        rank: usize,
+        rng: &mut ChaCha8Rng,
+    ) -> Result<TreeTN<T, V>>;
+
     fn apply(
         &mut self,
         operator: &LinearOperator<T, V>,
@@ -74,6 +85,15 @@ where
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    fn draw(
+        &mut self,
+        solution: &TreeTN<T, V>,
+        rank: usize,
+        rng: &mut ChaCha8Rng,
+    ) -> Result<TreeTN<T, V>> {
+        random_probe_state(solution, rank, rng, &GlobalLeaves)
+    }
+
     fn apply(
         &mut self,
         operator: &LinearOperator<T, V>,
@@ -95,6 +115,15 @@ impl<V> ProbeBackend<IdxTensor, V> for SessionProbe<'_, '_>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    fn draw(
+        &mut self,
+        solution: &TreeTN<IdxTensor, V>,
+        rank: usize,
+        rng: &mut ChaCha8Rng,
+    ) -> Result<TreeTN<IdxTensor, V>> {
+        random_probe_state(solution, rank, rng, &SessionViewLeaves::new(self.session))
+    }
+
     fn apply(
         &mut self,
         operator: &LinearOperator<IdxTensor, V>,
@@ -171,10 +200,12 @@ where
 /// ordered by the `Debug` text of their node names, and each node's site
 /// indices by their position in the solution's node tensor, so equal seeds
 /// reproduce the same state for the same network, whatever its index ids.
-fn random_probe_state<T, V>(
+/// `leaves` builds the tensors, on the route that contracts the state later.
+pub(crate) fn random_probe_state<T, V>(
     solution: &TreeTN<T, V>,
     rank: usize,
     rng: &mut impl Rng,
+    leaves: &dyn LeafOps<T>,
 ) -> Result<TreeTN<T, V>>
 where
     T: TensorLike,
@@ -236,13 +267,18 @@ where
         node_bonds.sort_by_key(|((left, right), _)| (format!("{left:?}"), format!("{right:?}")));
         indices.extend(node_bonds.into_iter().map(|(_, bond)| bond));
 
-        tensors.push(random_tensor(&indices, complex, rng)?);
+        tensors.push(random_tensor(indices, complex, rng, leaves)?);
     }
 
     TreeTN::from_tensors(tensors, node_names).map_err(anyhow::Error::from)
 }
 
-fn random_tensor<T>(indices: &[T::Index], complex: bool, rng: &mut impl Rng) -> Result<T>
+fn random_tensor<T>(
+    indices: Vec<T::Index>,
+    complex: bool,
+    rng: &mut impl Rng,
+    leaves: &dyn LeafOps<T>,
+) -> Result<T>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq + Debug,
@@ -251,16 +287,13 @@ where
         size.checked_mul(index.dim())
             .context("random probe: dense probe tensor size overflows usize")
     })?;
-    let data = (0..size)
-        .map(|_| {
-            if complex {
-                AnyScalar::new_complex(rng.random_range(-1.0..1.0), rng.random_range(-1.0..1.0))
-            } else {
-                AnyScalar::new_real(rng.random_range(-1.0..1.0))
-            }
-        })
-        .collect();
-    T::from_dense_any(indices.to_vec(), data).map_err(anyhow::Error::from)
+    let mut draw = || rng.random_range(-1.0..1.0);
+    let values = if complex {
+        DenseValues::Complex((0..size).map(|_| Complex64::new(draw(), draw())).collect())
+    } else {
+        DenseValues::Real((0..size).map(|_| draw()).collect())
+    };
+    leaves.dense_from_values(indices, values)
 }
 
 /// Inner product `⟨lhs, rhs⟩` evaluated through projected tensor operations.
@@ -319,7 +352,7 @@ where
     let scalar = environments
         .remove(root)
         .context("random probe: inner product root environment is missing")?;
-    scalar.to_scalar().map_err(anyhow::Error::from)
+    ops.read_scalar(&scalar)
 }
 
 fn probe_sample<T, V, B>(
@@ -340,28 +373,17 @@ where
 {
     let adjoint_z = backend.apply(adjoint, z)?;
 
-    let xz = backend.inner(solution, z)?;
-    let x_adjoint_z = backend.inner(solution, &adjoint_z)?;
+    // Plain complex numbers from here on: an `AnyScalar` result would be adopted
+    // into the process-global runtime.
+    let a0 = Complex64::from(a0.clone());
+    let a1 = Complex64::from(a1.clone());
+    let xz = Complex64::from(backend.inner(solution, z)?);
+    let x_adjoint_z = Complex64::from(backend.inner(solution, &adjoint_z)?);
     // ⟨(a₀ + a₁ A)x, z⟩ = conj(a₀)⟨x, z⟩ + conj(a₁)⟨x, A† z⟩: the inner
     // product is conjugate-linear in its first argument.
-    let p = a0.conj() * &xz + a1.conj() * &x_adjoint_z;
-    let q = backend.inner(rhs, z)?;
-    let q_abs = q.abs();
-    let difference = (p - q).abs();
-
-    let value = if q_abs == 0.0 {
-        if difference == 0.0 {
-            0.0
-        } else {
-            f64::INFINITY
-        }
-    } else {
-        difference / q_abs
-    };
-    // A non-finite overlap (for example `inf / inf`) means the sample is not
-    // usable. Report it as `+inf` rather than `NaN` so the value fails closed:
-    // `max_probe_ratio` can no longer drop it and `residual < tol` is `false`.
-    let value = if value.is_nan() { f64::INFINITY } else { value };
+    let p = a0.conj() * xz + a1.conj() * x_adjoint_z;
+    let q = Complex64::from(backend.inner(rhs, z)?);
+    let value = probe_ratio(p, q);
 
     let peak_bond = adjoint_z
         .site_index_network()
@@ -374,6 +396,33 @@ where
         .max(1);
 
     Ok(ProbeSample { value, peak_bond })
+}
+
+/// The relative probe residual `|p - q| / |q|` of one sample, where `p` is the
+/// overlap of the probe with the computed network and `q` its overlap with the
+/// target.
+///
+/// `q = 0` gives `0` when `p = q` and `+inf` otherwise. A non-finite overlap
+/// (for example `inf / inf`) means the sample is not usable: it is reported as
+/// `+inf` rather than `NaN`, so the value fails closed, [`max_probe_ratio`]
+/// cannot drop it and `value < tol` is `false`.
+pub(crate) fn probe_ratio(p: Complex64, q: Complex64) -> f64 {
+    let q_abs = q.norm();
+    let difference = (p - q).norm();
+    let value = if q_abs == 0.0 {
+        if difference == 0.0 {
+            0.0
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        difference / q_abs
+    };
+    if value.is_nan() {
+        f64::INFINITY
+    } else {
+        value
+    }
 }
 
 fn probe_values<T, V, B>(
@@ -398,7 +447,7 @@ where
     let mut rng = ChaCha8Rng::seed_from_u64(spec.seed);
     let mut samples = Vec::with_capacity(spec.samples);
     for _ in 0..spec.samples {
-        let z = random_probe_state(solution, spec.rank, &mut rng)?;
+        let z = backend.draw(solution, spec.rank, &mut rng)?;
         let sample = probe_sample(backend, adjoint, solution, rhs, a0, a1, &z)?;
         debug_assert!(
             !has_bond || sample.peak_bond >= spec.rank,
@@ -457,15 +506,15 @@ where
 /// `residual = 0.0` and `converged = true`. A `NaN` sample is therefore mapped
 /// to `+inf`, which fails closed.
 pub(crate) fn max_probe_ratio(samples: &[ProbeSample]) -> f64 {
-    samples
-        .iter()
-        .map(|sample| {
-            if sample.value.is_nan() {
-                f64::INFINITY
-            } else {
-                sample.value
-            }
-        })
+    max_ratio(samples.iter().map(|sample| sample.value))
+}
+
+/// The maximum of probe ratios, with a `NaN` ratio counted as `+inf` as in
+/// [`max_probe_ratio`]. An empty set gives `0`.
+pub(crate) fn max_ratio(values: impl IntoIterator<Item = f64>) -> f64 {
+    values
+        .into_iter()
+        .map(|value| if value.is_nan() { f64::INFINITY } else { value })
         .fold(0.0_f64, f64::max)
 }
 

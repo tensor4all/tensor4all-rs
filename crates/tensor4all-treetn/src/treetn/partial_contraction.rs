@@ -25,6 +25,34 @@ use tensor4all_core::{
     IndexLike, TensorConstructionLike, TensorContractionLike, TensorIndex, TensorLike,
 };
 
+fn selected_partial_contract_error(error: TreeTNOperationError) -> SelectedIndexContractionError {
+    match error {
+        TreeTNOperationError::ZipupBlockEntriesLimitExceeded {
+            node,
+            entries,
+            max_block_entries,
+            context,
+        } => SelectedIndexContractionError::ZipupBlockEntriesLimitExceeded {
+            node,
+            entries,
+            max_block_entries,
+            context,
+        },
+        TreeTNOperationError::ZipupBlockEntriesOverflow {
+            node,
+            max_block_entries,
+            context,
+        } => SelectedIndexContractionError::ZipupBlockEntriesOverflow {
+            node,
+            max_block_entries,
+            context,
+        },
+        other => SelectedIndexContractionError::PartialContractFailed {
+            message: format_anyhow_error(anyhow::Error::new(other)),
+        },
+    }
+}
+
 type DiagonalPairApplication<V> = (
     TreeTN<IdxTensor, V>,
     TreeTN<IdxTensor, V>,
@@ -1052,10 +1080,12 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`SelectedIndexContractionError::PartialContractFailed`] when the
-/// underlying [`partial_contract`] fails, for example when a pair's left index
-/// is not external to `left`, a pair's right index is not external to `right`,
-/// or a paired dimension differs.
+/// Returns [`SelectedIndexContractionError::ZipupBlockEntriesLimitExceeded`]
+/// or [`SelectedIndexContractionError::ZipupBlockEntriesOverflow`] when an
+/// exact zip-up block exceeds the configured limit, or
+/// [`SelectedIndexContractionError::PartialContractFailed`] for other failures
+/// of [`partial_contract`], such as an index pair that is not external or has
+/// mismatched dimensions.
 ///
 /// # Examples
 /// ```
@@ -1094,11 +1124,7 @@ where
         diagonal_pairs: index_pairs.to_vec(),
         output_order: None,
     };
-    partial_contract(left, right, &spec, center, options).map_err(|error| {
-        SelectedIndexContractionError::PartialContractFailed {
-            message: format_anyhow_error(anyhow::Error::new(error)),
-        }
-    })
+    partial_contract(left, right, &spec, center, options).map_err(selected_partial_contract_error)
 }
 
 /// Sum over selected external index pairs with a weight TreeTN.
@@ -1118,9 +1144,12 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`SelectedIndexContractionError::PartialContractFailed`] when the
-/// underlying [`partial_contract`] fails, for example when a state index is not
-/// external to `state` or a paired dimension differs.
+/// Returns [`SelectedIndexContractionError::ZipupBlockEntriesLimitExceeded`]
+/// or [`SelectedIndexContractionError::ZipupBlockEntriesOverflow`] when an
+/// exact zip-up block exceeds the configured limit, or
+/// [`SelectedIndexContractionError::PartialContractFailed`] for other failures
+/// of [`partial_contract`], such as a selected index that is not external or a
+/// paired dimension mismatch.
 ///
 /// # Examples
 /// ```
@@ -1170,11 +1199,8 @@ where
         diagonal_pairs: Vec::new(),
         output_order: None,
     };
-    partial_contract(state, weights, &spec, center, options).map_err(|error| {
-        SelectedIndexContractionError::PartialContractFailed {
-            message: format_anyhow_error(anyhow::Error::new(error)),
-        }
-    })
+    partial_contract(state, weights, &spec, center, options)
+        .map_err(selected_partial_contract_error)
 }
 
 /// Sum a TreeTN over selected external indices using factorized unit weights.

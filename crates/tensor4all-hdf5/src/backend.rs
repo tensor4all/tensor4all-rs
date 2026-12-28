@@ -13,10 +13,10 @@ use std::ffi::CString;
 // When both features are active (due to Cargo feature unification),
 // runtime-loading takes priority.
 #[cfg(all(feature = "link", not(feature = "runtime-loading")))]
-pub use hdf5_metno::{types, Attribute, Dataset, File, Group, LinkType, Result};
+pub use hdf5_metno::{types, Attribute, Dataset, File, Group, H5Type, LinkType, Result};
 
 #[cfg(feature = "runtime-loading")]
-pub use hdf5_rt::{types, Attribute, Dataset, File, Group, LinkType, Result};
+pub use hdf5_rt::{types, Attribute, Dataset, File, Group, H5Type, LinkType, Result};
 
 // H5Aexists checks one known name without enumerating or allocating all attributes.
 #[cfg(all(feature = "link", not(feature = "runtime-loading")))]

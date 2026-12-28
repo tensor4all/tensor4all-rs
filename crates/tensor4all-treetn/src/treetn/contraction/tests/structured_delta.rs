@@ -35,6 +35,7 @@ fn apply_delta(
         delta,
         &classes,
         orphan_legs,
+        None,
         &leaves,
     )
     .unwrap()

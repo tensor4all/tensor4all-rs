@@ -164,7 +164,7 @@ Generic `TreeTN` over arbitrary tree topology (TT/MPS is the path-graph special 
 - `.node_count()`, `.edge_count()`, `ttn[v]` access, `.norm()`, `.to_dense()` (test/small only), `.add(&b)` (same topology + matching site indices; bonds grow as direct sum), `TreeTN::exact_sum(&[&a, &b, &c], SumEngine)` (exact sum of many networks; default `Binary` add chain, opt-in `Nary` / `NaryWithin { limit_bytes }` one-pass direct sum, result reports `used_nary`), `TreeTN::estimate_exact_sum_bytes(&terms)` (the size of that sum, before building it), `TreeTN::add_many(&[&a, &b, &c])` (the N-ary pass itself), `.replaceind(&old, &new)`.
 - `.canonicalize([root], CanonicalizationOptions)`, `.truncate([root], TruncationOptions::default().with_max_bond_dim(n).with_rtol(t))`.
 - `TreeTN::density_matrix_sum(&refs, &center, cutoff, max_bond_dim)` builds a compressed sum without summed input bonds. Returns `DensityMatrixSumResult { network, discarded_weight }`: the weight bounds squared Frobenius error in exact arithmetic, including cap losses. Without a binding cap the relative bound is `sqrt((R - 1) * cutoff)`. Pair-overlap environments cost quadratic memory/work in the term count; density matrices square the singular spectrum, so roundoff and cancellation limit accuracy. Use `network` directly or as a `fit_sum_with_report` seed.
-- `TreeTN::fit_sum_with_pairwise_seed(&terms, PairwiseSumOrder::{Sequential, Balanced}, PerAddCutoff { center, cutoff, max_bond_dim }, FitOptions)` (and `fit_sum_with_pairwise_seed_on_session`) builds a truncated pairwise seed and fits all original terms. Fit truncation/caps are independent; provide a larger fit cap or SVD policy to grow the seed. Returns `FitSumResult { network, truncations }`, with each fit region's absolute discarded norm, not an exact-sum error certificate. `fit_sum_with_report(&terms, &seed, &center, options)` (and `fit_sum_with_report_on_session`) accepts any caller-built seed; `fit_sum` keeps its network-only result. Zero sweeps preserve the seed.
+- `TreeTN::fit_sum_with_pairwise_seed(&terms, PairwiseSumOrder::{Sequential, Balanced}, PerAddCutoff { center, cutoff, max_bond_dim }, FitOptions)` (and `fit_sum_with_pairwise_seed_on_session`) builds a truncated pairwise seed and fits all original terms. Fit truncation/caps are independent; provide a larger fit cap or SVD policy to grow the seed. Returns `FitSumResult { network, truncations, residual_check }`, with each fit region's absolute discarded norm, not an exact-sum error certificate, and the optional random-probe check (`FitOptions::with_residual_check(ResidualCheck::random_probe(rank, samples, seed, tol))`): its estimate, tolerance and verdict, reported without failing. `fit_sum_with_report(&terms, &seed, &center, options)` (and `fit_sum_with_report_on_session`) accepts any caller-built seed; `fit_sum` keeps its network-only result. Zero sweeps preserve the seed.
 - `apply_linear_operator(&op, &state, ApplyOptions)`:
   - `ApplyOptions::naive()` — local exact, no truncation; bond dims grow as products. Small/debug only.
   - `ApplyOptions::zipup().with_max_bond_dim(n).with_svd_policy(policy)` — default; single sweep, controllable.
@@ -234,6 +234,10 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   (also `_on_session`, `_on_lanes`) needs `ContractionMethod::Fit` and starts
   the Fit of each wanted output formed by one pair from `initial`'s patch under
   that key (an earlier result) instead of the zip-up start.
+  `ContractionOptions::with_residual_check(ResidualCheck::random_probe(..))`
+  checks each pair's Fit without forming the product; a failed check returns
+  `PartitionedTreeTNError::FitResidualCheckFailed` naming the output patch
+  (exact pairs and multi-pair sums are not checked).
   `contract`/`contract_selected` take `impl Into<PartitionedContractionOptions>`
   (a plain treetn `ContractionOptions` uses the partitioned defaults);
   `PartitionedContractionOptions::sum_engine` chooses how contributions to one
@@ -243,6 +247,10 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   sum; every group is checked before any sum is built, and one above the cap
   returns `GroupSumLimit`. `to_treetn_with(engine) -> ExactSum` reports
   `used_nary` and `estimated_nary_bytes`; `to_treetn()` is `Binary`.
+  `PartitionedTreeTN::sum(&[&a, &b, &c], &center, &PartitionedSumOptions)`
+  (also `sum_on_lanes`) adds any number of partitions: `group_sum: GroupSum`
+  chooses how the patches of one key are summed, `truncation` truncates every
+  key held by two or more terms, and a key of one term is copied unchanged.
   `evaluate_batched(&indices, values)` evaluates points with the
   `TreeTN::evaluate` layout; each point goes to the patch that covers it, and
   uncovered points are zero.
@@ -447,7 +455,10 @@ has the entry-point mapping (`PartitionedTT` -> `PartitionedTreeTN`,
 ## tensor4all-hdf5 — ITensors.jl-compatible I/O
 
 - `save_itensor()` / `load_itensor()` — `IdxTensor` as ITensors.jl `ITensor`.
-- `save_mps()` / `load_mps()` — `SimpleTensorTrain` as ITensorMPS.jl `MPS`.
+- `save_mps()` / `load_mps()` — `tensor4all_itensorlike::TensorTrain` as ITensorMPS.jl `MPS`.
+- `save_treetn()` / `load_treetn()` — one `TreeTN`, tensor4all-rs schema.
+- `append_packed_treetns()` / `load_packed_treetns()` — many `TreeTN`s in one
+  group; load all or a named subset. Use it for tens of trees or more.
 - Features: `link` (default, compile-time HDF5), `runtime-loading` (dlopen for FFI).
 
 ## tensor4all-capi — C FFI

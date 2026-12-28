@@ -12,8 +12,8 @@ use crate::partitioned_tree_tn::{ApproximateGroupSum, GroupSum, GroupSumMethod};
 use crate::projector::Projector;
 use tensor4all_core::{
     default_svd_truncation_policy, validate_svd_truncation_options, AnyScalar, DynIndex, IdxTensor,
-    IndexLike, SingularValueMeasure, SvdTruncationOptionsError, TagSetLike, TensorElement,
-    TensorIndex, ThresholdScale,
+    IndexLike, SingularValueMeasure, SvdTruncationOptionsError, SvdTruncationPolicy, TagSetLike,
+    TensorElement, TensorIndex, ThresholdScale,
 };
 use tensor4all_treetn::{
     contraction::{self, ContractionMethod, ContractionOptions, ContractionTopology},
@@ -972,11 +972,11 @@ where
 
     /// Return [`PartitionedTreeTNError::GroupSumLimit`] when the estimated
     /// size of the group sum (or pairwise seed) of `terms` exceeds
-    /// `limit_bytes`.
+    /// `limit_bytes`. `operation` names the caller in the error.
     pub(crate) fn ensure_group_sum_within(
         terms: &[&Self],
         group_sum: GroupSum,
-        contraction: &ContractionOptions,
+        truncation: TruncationOptions,
         limit_bytes: usize,
         operation: &'static str,
     ) -> Result<()> {
@@ -984,7 +984,7 @@ where
             return Ok(());
         }
         Self::validate_sum_terms(terms)?;
-        match (group_sum.method_for(terms.len()), contraction.max_bond_dim) {
+        match (group_sum.method_for(terms.len()), truncation.max_bond_dim()) {
             (GroupSumMethod::Exact(_), _) | (_, None) => {
                 Self::check_sum_size(terms, limit_bytes, operation)
             }
@@ -1048,14 +1048,14 @@ where
     }
 
     /// Sum validated `terms` using `group_sum`, resolved for their number, and
-    /// `contraction`'s truncation settings (serial path).
+    /// `truncation` (serial path). `operation` names the caller in the errors.
     pub(crate) fn sum_group_checked(
         terms: &[&Self],
         center: &V,
         group_sum: GroupSum,
-        contraction: &ContractionOptions,
+        truncation: TruncationOptions,
+        operation: &'static str,
     ) -> Result<Self> {
-        let truncation = Self::group_sum_truncation(contraction);
         match group_sum.method_for(terms.len()) {
             GroupSumMethod::Exact(engine) => {
                 let mut combined = Self::exact_sum_checked(terms, engine)?;
@@ -1070,7 +1070,7 @@ where
                     return Ok(combined);
                 }
                 let data: Vec<_> = terms.iter().map(|term| &term.data).collect();
-                let per_add = Self::group_sum_per_add(center, contraction)?;
+                let per_add = Self::group_sum_per_add(center, truncation, operation)?;
                 let network = TreeTN::pairwise_sum(&data, order, Some(per_add))
                     .map_err(PartitionedTreeTNError::from)?;
                 ensure_same_tree_structure(&first.data, &network)?;
@@ -1088,8 +1088,8 @@ where
                     return Ok(combined);
                 }
                 let owned_data: Vec<_> = terms.iter().map(|term| term.data.clone()).collect();
-                let per_add = Self::group_sum_per_add(center, contraction)?;
-                let fit_opts = Self::group_sum_fit_options(contraction, sweeps);
+                let per_add = Self::group_sum_per_add(center, truncation, operation)?;
+                let fit_opts = Self::group_sum_fit_options(truncation, sweeps);
                 let network =
                     TreeTN::fit_sum_with_pairwise_seed(&owned_data, order, per_add, fit_opts)
                         .map_err(PartitionedTreeTNError::from)?
@@ -1108,10 +1108,10 @@ where
         terms: &[&Self],
         center: &V,
         group_sum: GroupSum,
-        contraction: &ContractionOptions,
+        truncation: TruncationOptions,
+        operation: &'static str,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     ) -> Result<Self> {
-        let truncation = Self::group_sum_truncation(contraction);
         match group_sum.method_for(terms.len()) {
             GroupSumMethod::Exact(engine) => {
                 let mut combined = Self::exact_sum_checked_on_session(terms, engine, session)?;
@@ -1127,7 +1127,7 @@ where
                     return Ok(combined);
                 }
                 let data: Vec<_> = terms.iter().map(|term| &term.data).collect();
-                let per_add = Self::group_sum_per_add(center, contraction)?;
+                let per_add = Self::group_sum_per_add(center, truncation, operation)?;
                 let network = TreeTN::pairwise_sum_on_session(&data, order, Some(per_add), session)
                     .map_err(PartitionedTreeTNError::from)?;
                 ensure_same_tree_structure(&first.data, &network)?;
@@ -1146,8 +1146,8 @@ where
                     return Ok(combined);
                 }
                 let owned_data: Vec<_> = terms.iter().map(|term| term.data.clone()).collect();
-                let per_add = Self::group_sum_per_add(center, contraction)?;
-                let fit_opts = Self::group_sum_fit_options(contraction, sweeps);
+                let per_add = Self::group_sum_per_add(center, truncation, operation)?;
+                let fit_opts = Self::group_sum_fit_options(truncation, sweeps);
                 let network = TreeTN::fit_sum_with_pairwise_seed_on_session(
                     &owned_data,
                     order,
@@ -1249,30 +1249,12 @@ where
         Self::from_masked_data(network, first.projector.clone(), first.budget_squared)
     }
 
-    fn group_sum_truncation(options: &ContractionOptions) -> TruncationOptions {
-        let mut truncation = TruncationOptions::default();
-        if let Some(max_bond_dim) = options.max_bond_dim {
-            truncation = truncation.with_max_bond_dim(max_bond_dim);
-        }
-        if let Some(policy) = options.svd_policy {
-            truncation = truncation.with_svd_policy(policy);
-        }
-        truncation
-    }
-
     fn group_sum_per_add<'a>(
         center: &'a V,
-        options: &ContractionOptions,
+        truncation: TruncationOptions,
+        operation: &'static str,
     ) -> Result<PerAddCutoff<'a, V>> {
-        let policy = options
-            .svd_policy
-            .unwrap_or_else(default_svd_truncation_policy);
-        if policy.scale == ThresholdScale::Absolute {
-            return Err(PartitionedTreeTNError::InvalidOptions {
-                operation: "contract",
-                reason: "approximate GroupSum (Pairwise / FitWithPairwiseSeed / ExactUpTo) requires a relative SvdTruncationPolicy; absolute threshold scaling is not supported",
-            });
-        }
+        let policy = relative_group_sum_policy(truncation, operation)?;
         let cutoff = match policy.measure {
             SingularValueMeasure::SquaredValue => policy.threshold,
             SingularValueMeasure::Value => policy.threshold * policy.threshold,
@@ -1280,17 +1262,17 @@ where
         Ok(PerAddCutoff {
             center,
             cutoff,
-            max_bond_dim: options.max_bond_dim,
+            max_bond_dim: truncation.max_bond_dim(),
         })
     }
 
-    fn group_sum_fit_options(options: &ContractionOptions, sweeps: usize) -> FitOptions {
+    fn group_sum_fit_options(truncation: TruncationOptions, sweeps: usize) -> FitOptions {
         let mut fit = FitOptions::new(sweeps).with_svd_policy(
-            options
-                .svd_policy
+            truncation
+                .svd_policy()
                 .unwrap_or_else(default_svd_truncation_policy),
         );
-        if let Some(max_bond_dim) = options.max_bond_dim {
+        if let Some(max_bond_dim) = truncation.max_bond_dim() {
             fit = fit.with_max_bond_dim(max_bond_dim);
         }
         fit
@@ -1485,7 +1467,9 @@ where
     /// [`PartitionedTreeTNError::InvalidOptions`] for forbidden dense/reference
     /// options, or [`PartitionedTreeTNError::TreeTN`] for contraction failures.
     /// The latter wraps `TreeTNOperationError::InvalidConfiguration` for invalid
-    /// initialization, RSVD, or SRC options, preserving the typed source.
+    /// initialization, RSVD, SRC, or residual-check options, and
+    /// `TreeTNOperationError::FitResidualCheckFailed` for a Fit that fails its
+    /// residual check, preserving the typed source.
     /// Returns `Ok(None)` when the projector regions conflict.
     ///
     /// # Examples
@@ -2378,22 +2362,34 @@ pub(crate) fn validate_truncation_options(options: &TruncationOptions) -> Result
     })
 }
 
+/// Check that `truncation` suits `group_sum`. `operation` names the caller in
+/// the error.
 pub(crate) fn validate_group_sum_options(
     group_sum: GroupSum,
-    options: &ContractionOptions,
+    truncation: TruncationOptions,
+    operation: &'static str,
 ) -> Result<()> {
     if !matches!(group_sum, GroupSum::Exact(_)) {
-        let policy = options
-            .svd_policy
-            .unwrap_or_else(default_svd_truncation_policy);
-        if policy.scale == ThresholdScale::Absolute {
-            return Err(PartitionedTreeTNError::InvalidOptions {
-                operation: "contract",
-                reason: "approximate GroupSum (Pairwise / FitWithPairwiseSeed / ExactUpTo) requires a relative SvdTruncationPolicy; absolute threshold scaling is not supported",
-            });
-        }
+        relative_group_sum_policy(truncation, operation)?;
     }
     Ok(())
+}
+
+/// The SVD policy of an approximate group sum, which must be relative.
+fn relative_group_sum_policy(
+    truncation: TruncationOptions,
+    operation: &'static str,
+) -> Result<SvdTruncationPolicy> {
+    let policy = truncation
+        .svd_policy()
+        .unwrap_or_else(default_svd_truncation_policy);
+    if policy.scale == ThresholdScale::Absolute {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation,
+            reason: "approximate GroupSum (Pairwise / FitWithPairwiseSeed / ExactUpTo) requires a relative SvdTruncationPolicy; absolute threshold scaling is not supported",
+        });
+    }
+    Ok(policy)
 }
 
 pub(crate) fn validate_contraction_options(options: &ContractionOptions) -> Result<()> {

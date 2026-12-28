@@ -141,7 +141,7 @@ pub(crate) fn validate_expected_child_groups(
 }
 
 /// Convert a [`TagSet`] to a comma-separated string (ITensors.jl format).
-fn tagset_to_string(tags: &TagSet) -> String {
+pub(crate) fn tagset_to_string(tags: &TagSet) -> String {
     let tag_strs: Vec<String> = TagSetLike::iter(tags).map(|s| s.to_string()).collect();
     tag_strs.join(",")
 }

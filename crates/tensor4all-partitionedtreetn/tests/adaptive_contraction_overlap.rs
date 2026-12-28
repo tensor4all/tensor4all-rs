@@ -257,14 +257,15 @@ fn complex_overlap_and_selection_match_analytical_values_on_branched_and_edgeles
 
 #[test]
 fn oversized_overlap_grid_returns_typed_error_but_single_selected_key_needs_no_refinement() {
-    let fixture = Fixture::new(false, 65, |value| value);
-    assert!(fixture.x.dim * fixture.y.dim > AUTOMATIC_REFINEMENT_LIMIT);
+    let fixture = Fixture::new(false, 2049, |value| value);
+    let expected_atoms = 2 * fixture.x.dim - 1;
+    assert!(expected_atoms > AUTOMATIC_REFINEMENT_LIMIT);
     let method = ContractionOptions::zipup();
     let options = options(&fixture, None, SumEngine::Binary);
     assert!(matches!(
         contract_adaptive(&fixture.left, &fixture.right, &0, &method, &options),
         Err(PartitionedTreeTNError::RefinementTooLarge { atoms, limit })
-            if atoms == fixture.x.dim * fixture.y.dim && limit == AUTOMATIC_REFINEMENT_LIMIT
+            if atoms == expected_atoms && limit == AUTOMATIC_REFINEMENT_LIMIT
     ));
     // y has the same dimension as x. Selecting x=0 leaves y free and must
     // exclude the original y=0 group's contribution at x=y=0.
@@ -281,4 +282,306 @@ fn oversized_overlap_grid_returns_typed_error_but_single_selected_key_needs_no_r
     let key = fixture.key(true);
     let patch = selected.get(&key).unwrap();
     assert!((patch.norm_squared().unwrap() - 45.0 * fixture.y.dim as f64).abs() < 1e-7);
+}
+
+fn bit_chain(k: &DynIndex, k_values: [f64; 2], bits: &[DynIndex]) -> TreeTN<IdxTensor, usize> {
+    let bonds: Vec<DynIndex> = (0..bits.len())
+        .map(|_| DynIndex::new_bond(1).unwrap())
+        .collect();
+    let mut tensors = Vec::with_capacity(bits.len() + 1);
+    tensors
+        .push(IdxTensor::from_dense(vec![k.clone(), bonds[0].clone()], k_values.to_vec()).unwrap());
+    for (i, bit) in bits.iter().enumerate() {
+        let mut inds = vec![bonds[i].clone(), bit.clone()];
+        if i + 1 < bits.len() {
+            inds.push(bonds[i + 1].clone());
+        }
+        let values = if bit.dim == 1 {
+            vec![1.0_f64]
+        } else {
+            vec![1.0_f64, 2.0]
+        };
+        tensors.push(IdxTensor::from_dense(inds, values).unwrap());
+    }
+    TreeTN::from_tensors(tensors, (0..=bits.len()).collect()).unwrap()
+}
+
+#[test]
+fn adaptive_contract_refines_unequal_depth_ten_bit_partitions() {
+    // Outputs are {y0=0, ..., y9=0} and {x0=0, ..., x9=0}. Their common
+    // refinement has 21 cells (1 + 10 + 10), while the Cartesian grid over all
+    // 20 fixed bits has 2^20 = 1_048_576 > AUTOMATIC_REFINEMENT_LIMIT (4096).
+    let n_bits = 10;
+    let k = DynIndex::new_dyn(2);
+    let x: Vec<DynIndex> = (0..n_bits).map(|_| DynIndex::new_dyn(2)).collect();
+    let y: Vec<DynIndex> = (0..n_bits).map(|_| DynIndex::new_dyn(2)).collect();
+    let left_tree = bit_chain(&k, [1.0, 2.0], &x);
+    let right_tree = bit_chain(&k, [3.0, 5.0], &y);
+
+    let mut l1 = vec![(k.clone(), 1)];
+    l1.extend(x.iter().map(|bit| (bit.clone(), 0)));
+    let left = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(
+            left_tree.clone(),
+            Projector::from_pairs([(k.clone(), 0)]).unwrap(),
+        )
+        .unwrap(),
+        SubDomainTreeTN::new(left_tree, Projector::from_pairs(l1).unwrap()).unwrap(),
+    ])
+    .unwrap();
+
+    let mut r0 = vec![(k.clone(), 0)];
+    r0.extend(y.iter().map(|bit| (bit.clone(), 0)));
+    let right = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(right_tree.clone(), Projector::from_pairs(r0).unwrap()).unwrap(),
+        SubDomainTreeTN::new(right_tree, Projector::from_pairs([(k.clone(), 1)]).unwrap()).unwrap(),
+    ])
+    .unwrap();
+
+    let options = PatchingOptions {
+        cutoff: 0.0,
+        max_bond_dim: None,
+        ..PatchingOptions::default()
+    };
+    let result =
+        contract_adaptive(&left, &right, &1, &ContractionOptions::zipup(), &options).unwrap();
+    assert_eq!(result.len(), 2 * n_bits + 1);
+
+    let all_zero = Projector::from_pairs(x.iter().chain(&y).map(|bit| (bit.clone(), 0))).unwrap();
+    let intersection_norm_sq = result.get(&all_zero).unwrap().norm_squared().unwrap();
+    assert!(
+        (intersection_norm_sq - 169.0).abs() < 1e-10,
+        "expected intersection norm^2 169.0, got {intersection_norm_sq}"
+    );
+    for (key, patch) in &result {
+        if key == &all_zero {
+            continue;
+        }
+        let x_ones = x.iter().filter(|bit| key.get(bit) == Some(1)).count();
+        let y_ones = y.iter().filter(|bit| key.get(bit) == Some(1)).count();
+        let free_bits = 2 * n_bits - key.len();
+        let expected_norm_sq = match (x_ones, y_ones) {
+            (1, 0) => 36.0 * 5.0_f64.powi(free_bits as i32),
+            (0, 1) => 400.0 * 5.0_f64.powi(free_bits as i32),
+            other => panic!("unexpected fixed-one counts {other:?} for key {key:?}"),
+        };
+        let actual_norm_sq = patch.norm_squared().unwrap();
+        assert!(
+            (actual_norm_sq - expected_norm_sq).abs() < 1e-10 * expected_norm_sq,
+            "expected complement norm^2 {expected_norm_sq}, got {actual_norm_sq}"
+        );
+    }
+}
+
+#[test]
+fn adaptive_contract_equal_depth_full_domain_is_bit_identical_to_value_grid() {
+    let k = DynIndex::new_dyn(2);
+    let x0 = DynIndex::new_dyn(2);
+    let x1 = DynIndex::new_dyn(2);
+    let left_tree = bit_chain(&k, [1.5, -2.25], &[x0.clone(), x1.clone()]);
+    let d0 = DynIndex::new_dyn(1);
+    let d1 = DynIndex::new_dyn(1);
+    let right_tree = bit_chain(&k, [3.0, 5.0], &[d0, d1]);
+    let patch = |tree: &TreeTN<IdxTensor, usize>, pairs: Vec<(DynIndex, usize)>| {
+        SubDomainTreeTN::new(tree.clone(), Projector::from_pairs(pairs).unwrap()).unwrap()
+    };
+    let left = PartitionedTreeTN::from_subdomains(vec![
+        patch(&left_tree, vec![(k.clone(), 0), (x0.clone(), 0)]),
+        patch(&left_tree, vec![(k.clone(), 0), (x0.clone(), 1)]),
+        patch(&left_tree, vec![(k.clone(), 1), (x1.clone(), 0)]),
+        patch(&left_tree, vec![(k.clone(), 1), (x1.clone(), 1)]),
+    ])
+    .unwrap();
+    let right = PartitionedTreeTN::from_subdomains(vec![
+        patch(&right_tree, vec![(k.clone(), 0)]),
+        patch(&right_tree, vec![(k.clone(), 1)]),
+    ])
+    .unwrap();
+    let options = PatchingOptions {
+        cutoff: 0.0,
+        max_bond_dim: None,
+        ..PatchingOptions::default()
+    };
+
+    let actual =
+        contract_adaptive(&left, &right, &1, &ContractionOptions::zipup(), &options).unwrap();
+    let grid = vec![
+        Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 1)]).unwrap(),
+        Projector::from_pairs([(x0.clone(), 1), (x1.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(x0.clone(), 1), (x1.clone(), 1)]).unwrap(),
+    ];
+    let expected = contract_adaptive(
+        &left.refine_to(&grid).unwrap(),
+        &right,
+        &1,
+        &ContractionOptions::zipup(),
+        &options,
+    )
+    .unwrap();
+
+    assert_eq!(actual.len(), expected.len());
+    for (key, expected_patch) in &expected {
+        let actual_patch = actual.get(key).expect("missing equal-depth output key");
+        let actual_vals = actual_patch
+            .data()
+            .to_dense()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        let expected_vals = expected_patch
+            .data()
+            .to_dense()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        assert_eq!(
+            actual_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected_vals
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "bit mismatch on key {key:?}"
+        );
+    }
+}
+
+#[test]
+fn adaptive_contract_unequal_depth_within_limit_matches_value_grid_within_rounding() {
+    // Same unequal-depth case where patch keys differ (3 common-refinement
+    // cells vs 4 Cartesian-grid cells): dense values must match within rounding.
+    let k = DynIndex::new_dyn(2);
+    let x0 = DynIndex::new_dyn(2);
+    let x1 = DynIndex::new_dyn(2);
+    let d0 = DynIndex::new_dyn(1);
+    let d1 = DynIndex::new_dyn(1);
+    let left_tree = bit_chain(&k, [1.5, -2.25], &[x0.clone(), x1.clone()]);
+    let right_tree = bit_chain(&k, [3.0, 5.0], &[d0, d1]);
+    let patch = |tree: &TreeTN<IdxTensor, usize>, pairs: Vec<(DynIndex, usize)>| {
+        SubDomainTreeTN::new(tree.clone(), Projector::from_pairs(pairs).unwrap()).unwrap()
+    };
+    let left = PartitionedTreeTN::from_subdomains(vec![
+        patch(&left_tree, vec![(k.clone(), 0)]),
+        patch(
+            &left_tree,
+            vec![(k.clone(), 1), (x0.clone(), 0), (x1.clone(), 0)],
+        ),
+    ])
+    .unwrap();
+    let right = PartitionedTreeTN::from_subdomains(vec![
+        patch(&right_tree, vec![(k.clone(), 0)]),
+        patch(&right_tree, vec![(k.clone(), 1)]),
+    ])
+    .unwrap();
+    let options = PatchingOptions {
+        cutoff: 0.0,
+        max_bond_dim: None,
+        ..PatchingOptions::default()
+    };
+
+    let actual =
+        contract_adaptive(&left, &right, &1, &ContractionOptions::zipup(), &options).unwrap();
+    let grid = vec![
+        Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(x0.clone(), 0), (x1.clone(), 1)]).unwrap(),
+        Projector::from_pairs([(x0.clone(), 1), (x1.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(x0.clone(), 1), (x1.clone(), 1)]).unwrap(),
+    ];
+    let old = contract_adaptive(
+        &left.refine_to(&grid).unwrap(),
+        &right,
+        &1,
+        &ContractionOptions::zipup(),
+        &options,
+    )
+    .unwrap();
+
+    assert_eq!(actual.len(), 3);
+    assert_eq!(old.len(), 4);
+    let actual_dense = actual.to_treetn().unwrap().to_dense().unwrap();
+    let old_dense = old.to_treetn().unwrap().to_dense().unwrap();
+    let scale = old_dense.maxabs().unwrap().max(1.0);
+    let diff = actual_dense.sub(&old_dense).unwrap().maxabs().unwrap();
+    assert!(diff <= 1e-12 * scale, "diff {diff:e} (scale {scale:e})");
+}
+
+#[test]
+fn adaptive_contract_common_refinement_is_independent_of_index_id_order() {
+    let mut idx_a = DynIndex::new_dyn(2);
+    let mut idx_b = DynIndex::new_dyn(2);
+    assert_ne!(idx_a.id, idx_b.id);
+    if idx_a.id > idx_b.id {
+        std::mem::swap(&mut idx_a, &mut idx_b);
+    }
+
+    let k = DynIndex::new_dyn(2);
+    let d0 = DynIndex::new_dyn(1);
+    let d1 = DynIndex::new_dyn(1);
+    let right_tree = bit_chain(&k, [3.0, 5.0], &[d0, d1]);
+    let patch = |tree: &TreeTN<IdxTensor, usize>, pairs: Vec<(DynIndex, usize)>| {
+        SubDomainTreeTN::new(tree.clone(), Projector::from_pairs(pairs).unwrap()).unwrap()
+    };
+    let right = PartitionedTreeTN::from_subdomains(vec![
+        patch(&right_tree, vec![(k.clone(), 0)]),
+        patch(&right_tree, vec![(k.clone(), 1)]),
+    ])
+    .unwrap();
+    let options = PatchingOptions {
+        cutoff: 0.0,
+        max_bond_dim: None,
+        ..PatchingOptions::default()
+    };
+
+    let mut results = Vec::new();
+    for (x0, x1) in [(idx_a.clone(), idx_b.clone()), (idx_b, idx_a)] {
+        let left_tree = bit_chain(&k, [1.5, -2.25], &[x0.clone(), x1.clone()]);
+        let left = PartitionedTreeTN::from_subdomains(vec![
+            patch(&left_tree, vec![(k.clone(), 0)]),
+            patch(
+                &left_tree,
+                vec![(k.clone(), 1), (x0.clone(), 0), (x1.clone(), 0)],
+            ),
+        ])
+        .unwrap();
+        let result =
+            contract_adaptive(&left, &right, &1, &ContractionOptions::zipup(), &options).unwrap();
+        assert_eq!(result.len(), 3);
+        assert!(result.contains(&Projector::from_pairs([(x0.clone(), 1)]).unwrap()));
+        results.push((x0, x1, result));
+    }
+
+    let (ref fx0, ref fx1, ref first) = results[0];
+    let (ref rx0, ref rx1, ref second) = results[1];
+    for (f_pairs, r_pairs) in [
+        (
+            vec![(fx0.clone(), 0), (fx1.clone(), 0)],
+            vec![(rx0.clone(), 0), (rx1.clone(), 0)],
+        ),
+        (
+            vec![(fx0.clone(), 0), (fx1.clone(), 1)],
+            vec![(rx0.clone(), 0), (rx1.clone(), 1)],
+        ),
+        (vec![(fx0.clone(), 1)], vec![(rx0.clone(), 1)]),
+    ] {
+        let fv = first
+            .get(&Projector::from_pairs(f_pairs).unwrap())
+            .unwrap()
+            .data()
+            .to_dense()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        let rv = second
+            .get(&Projector::from_pairs(r_pairs).unwrap())
+            .unwrap()
+            .data()
+            .to_dense()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        assert_eq!(
+            fv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            rv.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
 }

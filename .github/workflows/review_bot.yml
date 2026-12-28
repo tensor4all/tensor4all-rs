@@ -90,6 +90,7 @@ jobs:
           python3 scripts/repository-rules-review.py \
             --base "${{ steps.refs.outputs.base }}" \
             --head "${{ steps.refs.outputs.head }}" \
+            --output-json review-report.json \
             --no-dotenv \
             --dry-run \
             --file-growth \
@@ -152,6 +153,7 @@ jobs:
           python3 scripts/repository-rules-review.py \
             --base "${{ steps.refs.outputs.base }}" \
             --head "${{ steps.refs.outputs.head }}" \
+            --output-json review-report.json \
             --no-dotenv \
             --waived \
             --dry-run \

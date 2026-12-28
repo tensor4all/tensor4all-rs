@@ -59,6 +59,7 @@ where
                 operator,
                 &classes,
                 &[],
+                None,
                 self,
             );
         }
@@ -201,6 +202,7 @@ where
                     operator,
                     &classes,
                     &[],
+                    None,
                     self,
                 );
             }

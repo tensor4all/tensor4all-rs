@@ -280,9 +280,18 @@ impl Projector {
     /// Returns `None` when the two projectors conflict, so the caller keeps
     /// `self` unsplit.
     pub(crate) fn split_by(&self, other: &Self) -> Option<Vec<Self>> {
+        self.split_by_with_order(other, &canonical_index_cmp)
+    }
+
+    /// Split `self` into disjoint cells cut by `other`, ordering newly fixed
+    /// indices with `index_cmp`.
+    pub(crate) fn split_by_with_order<F>(&self, other: &Self, index_cmp: &F) -> Option<Vec<Self>>
+    where
+        F: Fn(&DynIndex, &DynIndex) -> Ordering,
+    {
         let inside = self.intersection(other)?;
         let free: Vec<(&DynIndex, usize)> = other
-            .canonical_entries()
+            .entries_sorted_by(index_cmp)
             .into_iter()
             .filter(|(index, _)| !self.data.contains_key(*index))
             .collect();
@@ -309,41 +318,50 @@ impl Projector {
         Some(cells)
     }
 
-    /// Return entries in canonical full-identity and coordinate order.
-    pub(crate) fn canonical_entries(&self) -> Vec<(&DynIndex, usize)> {
+    /// Return entries ordered by `index_cmp` and coordinate.
+    pub(crate) fn entries_sorted_by<F>(&self, index_cmp: &F) -> Vec<(&DynIndex, usize)>
+    where
+        F: Fn(&DynIndex, &DynIndex) -> Ordering,
+    {
         let mut entries: Vec<_> = self
             .data
             .iter()
             .map(|(index, &value)| (index, value))
             .collect();
-        entries.sort_by(canonical_entry_cmp);
+        entries.sort_by(|(li, lv), (ri, rv)| index_cmp(li, ri).then_with(|| lv.cmp(rv)));
         entries
     }
 
-    /// Compare projectors by a deterministic total order compatible with `Eq`.
-    pub(crate) fn canonical_cmp(&self, other: &Self) -> Ordering {
-        let left = self.canonical_entries();
-        let right = other.canonical_entries();
+    /// Return entries in canonical full-identity and coordinate order.
+    pub(crate) fn canonical_entries(&self) -> Vec<(&DynIndex, usize)> {
+        self.entries_sorted_by(&canonical_index_cmp)
+    }
+
+    /// Compare projectors by a total order determined by `index_cmp`.
+    pub(crate) fn cmp_by<F>(&self, other: &Self, index_cmp: &F) -> Ordering
+    where
+        F: Fn(&DynIndex, &DynIndex) -> Ordering,
+    {
+        let left = self.entries_sorted_by(index_cmp);
+        let right = other.entries_sorted_by(index_cmp);
         match left.len().cmp(&right.len()) {
             Ordering::Equal => {}
             order => return order,
         }
 
-        for (left_entry, right_entry) in left.iter().zip(&right) {
-            match canonical_entry_cmp(left_entry, right_entry) {
+        for ((li, lv), (ri, rv)) in left.iter().zip(&right) {
+            match index_cmp(li, ri).then_with(|| lv.cmp(rv)) {
                 Ordering::Equal => {}
                 order => return order,
             }
         }
         Ordering::Equal
     }
-}
 
-fn canonical_entry_cmp(
-    (left_index, left_value): &(&DynIndex, usize),
-    (right_index, right_value): &(&DynIndex, usize),
-) -> Ordering {
-    canonical_index_cmp(left_index, right_index).then_with(|| left_value.cmp(right_value))
+    /// Compare projectors by a deterministic total order compatible with `Eq`.
+    pub(crate) fn canonical_cmp(&self, other: &Self) -> Ordering {
+        self.cmp_by(other, &canonical_index_cmp)
+    }
 }
 
 pub(crate) fn canonical_index_cmp(left: &DynIndex, right: &DynIndex) -> Ordering {

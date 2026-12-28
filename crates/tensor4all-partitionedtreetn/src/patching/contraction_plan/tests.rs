@@ -97,3 +97,61 @@ fn nested_output_regions_are_summed_on_disjoint_cells() {
     let actual = full.to_treetn().unwrap().to_dense().unwrap();
     assert!(actual.sub(&expected).unwrap().maxabs().unwrap() < 1e-12);
 }
+
+fn bit_chain(k: &DynIndex, bits: &[DynIndex]) -> TreeTN<IdxTensor, usize> {
+    let bonds: Vec<DynIndex> = (0..bits.len())
+        .map(|_| DynIndex::new_bond(1).unwrap())
+        .collect();
+    let mut tensors = Vec::with_capacity(bits.len() + 1);
+    tensors.push(
+        IdxTensor::from_dense(vec![k.clone(), bonds[0].clone()], vec![1.0_f64, 2.0]).unwrap(),
+    );
+    for (i, bit) in bits.iter().enumerate() {
+        let mut inds = vec![bonds[i].clone(), bit.clone()];
+        if i + 1 < bits.len() {
+            inds.push(bonds[i + 1].clone());
+        }
+        tensors.push(IdxTensor::from_dense(inds, vec![1.0_f64, 2.0]).unwrap());
+    }
+    TreeTN::from_tensors(tensors, (0..=bits.len()).collect()).unwrap()
+}
+
+#[test]
+fn unequal_depth_outputs_use_common_refinement_cells_within_limit() {
+    let n_bits = 10;
+    let k = DynIndex::new_dyn(2);
+    let x: Vec<DynIndex> = (0..n_bits).map(|_| DynIndex::new_dyn(2)).collect();
+    let y: Vec<DynIndex> = (0..n_bits).map(|_| DynIndex::new_dyn(2)).collect();
+    let left_tree = bit_chain(&k, &x);
+    let right_tree = bit_chain(&k, &y);
+
+    let mut l1 = vec![(k.clone(), 1)];
+    l1.extend(x.iter().map(|bit| (bit.clone(), 0)));
+    let left = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(
+            left_tree.clone(),
+            Projector::from_pairs([(k.clone(), 0)]).unwrap(),
+        )
+        .unwrap(),
+        SubDomainTreeTN::new(left_tree, Projector::from_pairs(l1).unwrap()).unwrap(),
+    ])
+    .unwrap();
+
+    let mut r0 = vec![(k.clone(), 0)];
+    r0.extend(y.iter().map(|bit| (bit.clone(), 0)));
+    let right = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(right_tree.clone(), Projector::from_pairs(r0).unwrap()).unwrap(),
+        SubDomainTreeTN::new(right_tree, Projector::from_pairs([(k.clone(), 1)]).unwrap()).unwrap(),
+    ])
+    .unwrap();
+
+    let groups = plan_groups(&left, &right, &0, None, 21).unwrap();
+    assert_eq!(groups.len(), 21);
+    assert!(matches!(
+        plan_groups(&left, &right, &0, None, 20),
+        Err(PartitionedTreeTNError::RefinementTooLarge {
+            atoms: 21,
+            limit: 20
+        })
+    ));
+}

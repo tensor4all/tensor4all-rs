@@ -2,11 +2,14 @@
 //!
 //! This independently derived projector algebra extends the compatible-pair
 //! sum of Grosso et al., Sec. 4.2 (<https://arxiv.org/abs/2602.22372>) to the
-//! repository's selected-output semantics. The grid and its limit are software
-//! policy, not a theorem or an accuracy guarantee from that paper.
+//! repository's selected-output semantics. The common refinement and its limit
+//! are software policy, not a theorem or an accuracy guarantee from that paper.
 
 use super::*;
-use crate::partitioned_tree_tn::{bounded_value_grid, fixed_projector_indices};
+use crate::partitioned_tree_tn::{
+    common_refinement_of_projectors_ordered, compare_by_positions, fixed_projector_indices,
+    output_site_positions,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tensor4all_core::DynIndex;
 
@@ -42,9 +45,14 @@ where
     let grid = if Projector::are_disjoint(&outputs) {
         None
     } else {
-        Some(bounded_value_grid(
-            &fixed_projector_indices(&outputs),
-            limit,
+        let fixed = fixed_projector_indices(&outputs);
+        let site_positions = output_site_positions(left, right, &fixed);
+        let index_cmp =
+            |lhs: &DynIndex, rhs: &DynIndex| compare_by_positions(&site_positions, lhs, rhs);
+        Some(common_refinement_of_projectors_ordered(
+            &outputs,
+            Some(limit),
+            &index_cmp,
         )?)
     };
     let sites = if grid.is_some() {

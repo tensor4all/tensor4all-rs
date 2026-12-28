@@ -1,11 +1,16 @@
 # Agent Guidelines for tensor4all-rs
 
-Before acting, read the shared tensor4all agent rules, starting from
-`https://github.com/tensor4all/tensor4all-agent-rules/blob/main/rules/index.md`
-(offline fallback: `../tensor4all-agent-rules/rules/index.md`). Load only the
+Before acting, read the shared tensor4all agent rules, starting from:
+
+```bash
+gh api repos/tensor4all/tensor4all-agent-rules/contents/rules/index.md -H 'Accept: application/vnd.github.raw'
+```
+
+If the command fails, stop and say so. Use the sibling checkout
+`../tensor4all-agent-rules/rules/index.md` only for offline work. Load only the
 common, Rust, performance, numerical, docs, or benchmark rule files relevant to
-the task. If neither is available, continue from the rules in this file and
-state so when creating a PR.
+the task. A review verdict carries `Rules: tensor4all-agent-rules@<sha>` (the
+commit the rules were read at).
 
 Then read `README.md` and `REPOSITORY_RULES.md`. Read `PERFORMANCE_TIPS.md`
 (performance audit catalog) during performance-sensitive implementation (TT

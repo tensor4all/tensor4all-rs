@@ -16,13 +16,14 @@ use anyhow::Result;
 
 use tensor4all_core::{
     conj_on_session, contract_pair_on_session, contract_with_options_on_session,
-    permute_indices_on_session, ContractionOptions as CoreContractionOptions, IdxTensor, IndexLike,
-    PairwiseContractionOptions, TensorLike,
+    permute_indices_on_session, AnyScalar, ContractionOptions as CoreContractionOptions, IdxTensor,
+    IndexLike, PairwiseContractionOptions, TensorLike,
 };
 use tensor4all_tensorbackend::explicit::Session;
 
 use super::environment::{EnvironmentCache, NetworkTopology};
 use crate::operator::IndexMapping;
+use crate::treetn::contraction::read_scalar_on_session;
 use crate::treetn::TreeTN;
 
 /// Execution strategy for projected environment and local operator tensor ops.
@@ -32,6 +33,8 @@ pub(crate) trait ProjectedTensorOps<T: TensorLike> {
     fn contract_or_outer_product(&mut self, lhs: &T, rhs: &T) -> Result<T>;
     fn conj(&mut self, tensor: &T) -> Result<T>;
     fn permuteinds(&mut self, tensor: &T, new_indices: &[T::Index]) -> Result<T>;
+    /// The value of a rank-zero `tensor`.
+    fn read_scalar(&mut self, tensor: &T) -> Result<AnyScalar>;
 }
 
 pub(crate) struct GlobalProjectedOps;
@@ -55,6 +58,10 @@ impl<T: TensorLike> ProjectedTensorOps<T> for GlobalProjectedOps {
 
     fn permuteinds(&mut self, tensor: &T, new_indices: &[T::Index]) -> Result<T> {
         tensor.permuteinds(new_indices).map_err(anyhow::Error::new)
+    }
+
+    fn read_scalar(&mut self, tensor: &T) -> Result<AnyScalar> {
+        tensor.to_scalar().map_err(anyhow::Error::new)
     }
 }
 
@@ -105,6 +112,10 @@ impl ProjectedTensorOps<IdxTensor> for SessionProjectedOps<'_, '_> {
         new_indices: &[tensor4all_core::DynIndex],
     ) -> Result<IdxTensor> {
         permute_indices_on_session(self.session, tensor, new_indices).map_err(anyhow::Error::from)
+    }
+
+    fn read_scalar(&mut self, tensor: &IdxTensor) -> Result<AnyScalar> {
+        read_scalar_on_session(self.session, tensor)
     }
 }
 

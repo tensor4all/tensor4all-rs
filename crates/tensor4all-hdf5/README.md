@@ -22,6 +22,9 @@ crate lock.
   `usize` node names) using the tensor4all-rs `TreeTN` v1 schema: one `node_i/`
   ITensor subgroup per node with a `node_name` attribute; topology is recovered
   on load from shared index identity via `TreeTN::from_tensors`
+- `append_packed_treetns()` / `load_packed_treetns()` — read/write many
+  `TreeTN`s as one group of 16 flat datasets (`PackedTreeTNs` v1 schema),
+  whatever the number of trees and nodes; load all trees or a chosen subset
 
 ## TreeTN schema (v1)
 
@@ -37,6 +40,10 @@ crate lock.
 
 Edges are not stored explicitly: bond connections are recovered on load from
 shared `Index` identity, exactly as the tree was assembled originally.
+
+For many trees, use the packed layout: `TreeTN` v1 creates several HDF5 objects
+per tensor index, the packed layout a fixed number per batch. Its schema is in
+the [HDF5 guide](https://tensor4all.org/tensor4all-rs/guides/hdf5-serialization.html).
 
 ## Feature Flags
 

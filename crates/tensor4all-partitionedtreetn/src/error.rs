@@ -292,11 +292,11 @@ pub enum PartitionedTreeTNError {
          refine the operands explicitly with refine_to or use fewer projected indices"
     )]
     RefinementTooLarge {
-        /// Number of layout projectors the refinement needs, saturating at
-        /// `usize::MAX`. For `contract` this is the larger of the two
-        /// operands' grids; for adaptive contraction it is the full candidate
-        /// output grid after selecting original pair keys, including uncovered
-        /// cells.
+        /// Number of layout projectors the refinement needs (or a lower bound
+        /// already above `limit` when splitting stops early to avoid unbounded
+        /// allocation), saturating at `usize::MAX`. For `contract` this is the
+        /// per-operand common refinement; for adaptive contraction it is the
+        /// common refinement of the selected overlapping output projectors.
         atoms: usize,
         /// The limit that `atoms` exceeds.
         limit: usize,
@@ -419,6 +419,24 @@ pub enum PartitionedTreeTNError {
         dtype: String,
     },
 
+    /// The residual check of the Fit that forms one output patch failed.
+    ///
+    /// Raised when [`ContractionOptions::residual_check`](tensor4all_treetn::contraction::ContractionOptions::residual_check)
+    /// asks for a check and a pair's Fit estimates a residual at or above its
+    /// tolerance. `source` is the
+    /// [`TreeTNOperationError::FitResidualCheckFailed`] with the estimate and
+    /// the tolerance. Only pairs that run a Fit are checked: pairs contracted
+    /// exactly and the sums of several pairs into one patch are not.
+    #[error("Fit residual check failed for output patch {output:?}: {source}")]
+    FitResidualCheckFailed {
+        /// The projector of the output patch whose Fit failed the check, boxed
+        /// to keep the error type small.
+        output: Box<Projector>,
+        /// The failed check, with its estimate and tolerance.
+        #[source]
+        source: TreeTNOperationError,
+    },
+
     /// An operation on the underlying TreeTN failed.
     #[error("TreeTN operation failed: {source}")]
     TreeTN {
@@ -462,6 +480,19 @@ impl From<IdxTensorError> for PartitionedTreeTNError {
 }
 
 impl PartitionedTreeTNError {
+    /// Name `output` in a failed Fit residual check; any other error is returned unchanged.
+    pub(crate) fn naming_output(self, output: &Projector) -> Self {
+        match self {
+            Self::TreeTN {
+                source: source @ TreeTNOperationError::FitResidualCheckFailed { .. },
+            } => Self::FitResidualCheckFailed {
+                output: Box::new(output.clone()),
+                source,
+            },
+            error => error,
+        }
+    }
+
     pub(crate) fn tree(message: impl Into<String>) -> Self {
         Self::TreeTN {
             source: anyhow::anyhow!(message.into()).into(),

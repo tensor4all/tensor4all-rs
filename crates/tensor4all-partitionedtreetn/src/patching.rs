@@ -550,8 +550,8 @@ where
 /// Contraction uses the already eager-masked patches and the supplied TreeTN
 /// contraction options. Compatible pairs are grouped by predicted output
 /// projector before numerical work, in logical left-then-right patch order.
-/// Unequal overlapping output keys are refined onto a disjoint value grid of
-/// their fixed output indices before any masking or contraction, subject to
+/// Unequal overlapping output keys are refined onto the disjoint cells of
+/// their common refinement before any masking or contraction, subject to
 /// [`crate::AUTOMATIC_REFINEMENT_LIMIT`]. Operand restrictions are masked
 /// exactly and cached per original patch; contributions retain pair order.
 /// With a cap and [`PatchSplitStrategy::Sequential`], a group stops at its
@@ -610,13 +610,16 @@ where
 /// [`PartitionedTreeTNError::InvalidCenter`] when `center` is absent,
 /// [`PartitionedTreeTNError::OverlappingProjectors`] for invalid operand layouts,
 /// [`PartitionedTreeTNError::RefinementTooLarge`] when the overlapping outputs'
-/// candidate grid exceeds [`crate::AUTOMATIC_REFINEMENT_LIMIT`],
+/// common refinement exceeds [`crate::AUTOMATIC_REFINEMENT_LIMIT`],
 /// [`PartitionedTreeTNError::GroupSumLimit`] when one group's exact sum would
 /// exceed `patching_options.group_sum_limit_bytes`, and
 /// [`PartitionedTreeTNError::TreeTN`],
 /// [`PartitionedTreeTNError::VolumeOverflow`], or
 /// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] from contraction or
-/// output truncation. Errors in skipped numerical work are not evaluated.
+/// output truncation. A Fit that fails its residual check is a
+/// [`PartitionedTreeTNError::TreeTN`] with a
+/// `TreeTNOperationError::FitResidualCheckFailed` source. Errors in skipped
+/// numerical work are not evaluated.
 /// Neither input is mutated.
 ///
 /// # Examples
@@ -767,7 +770,7 @@ where
 /// ([`Projector::is_subset_of`] a wanted key).
 /// Selection compares the original pair output keys before refinement. An
 /// unselected group's contributions stay excluded even where its region
-/// overlaps a selected key. Only selected keys enter the refinement-grid limit;
+/// overlaps a selected key. Only selected keys enter the refinement limit;
 /// selecting all original keys gives the ordinary adaptive operation.
 ///
 /// # Budget rule
@@ -814,7 +817,7 @@ where
 /// [`PartitionedTreeTNError::InvalidCenter`] when `center` is absent,
 /// [`PartitionedTreeTNError::OverlappingProjectors`] for invalid operand layouts,
 /// [`PartitionedTreeTNError::RefinementTooLarge`] when the selected overlapping
-/// outputs' candidate grid exceeds [`crate::AUTOMATIC_REFINEMENT_LIMIT`], and
+/// outputs' common refinement exceeds [`crate::AUTOMATIC_REFINEMENT_LIMIT`], and
 /// [`PartitionedTreeTNError::TreeTN`],
 /// [`PartitionedTreeTNError::VolumeOverflow`], or
 /// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] from contraction or

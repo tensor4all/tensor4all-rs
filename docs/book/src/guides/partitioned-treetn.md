@@ -135,8 +135,10 @@ For a cheap seed followed by variational refinement, use
 `TreeTN::fit_sum_with_pairwise_seed(&terms, order, per_add, FitOptions::new(1))`.
 The pairwise cutoff and cap control only the seed; fit options independently
 control the sweeps over **all original summands**. Give the fit a larger bond
-cap or an SVD policy to grow beyond the seed. The result contains `network`
-and `truncations`, with the absolute discarded norm for each two-node update.
+cap or an SVD policy to grow beyond the seed. The result contains `network`,
+`truncations`, with the absolute discarded norm for each two-node update, and
+`residual_check`, the estimate, tolerance and verdict of the random-probe
+check `FitOptions::with_residual_check` asks for (`None` when it is off).
 These local losses are relative to the untruncated local projection, not an
 accuracy certificate against the exact sum. Zero sweeps return the seed.
 `fit_sum_with_report(&terms, &seed, &center, options)` accepts a seed built
@@ -225,6 +227,18 @@ contracted pair get the patch `contract_selected` returns. A patch of the
 earlier result is checked only where a Fit starts from it; under an output
 summed from several pairs or contracted exactly it is neither used nor checked.
 
+`ContractionOptions::with_residual_check(ResidualCheck::random_probe(rank,
+samples, seed, tol))` checks each pair's Fit after its sweeps without forming
+the product: it estimates `max |<z, C> - <z, A B>| / |<z, A B>|` over random
+tensor trains `z` of bond dimension `rank`. An estimate at or above `tol` stops
+the contraction with `PartitionedTreeTNError::FitResidualCheckFailed`, which
+names the output patch. Choose `tol` above the error the truncation allows,
+since a Fit cut by its bond cap has a nonzero residual by construction. The
+estimate is not a bound: a probe with a small overlap `|<z, A B>|` inflates it,
+so a failed check is a reason to look, not a proof. Exactly contracted pairs
+and outputs summed from several pairs are not checked; `fit_sum_with_report`
+returns the same check for a sum fit in its report.
+
 ### Different patch layouts
 
 `add` and `contract` accept operands whose patch layouts differ.
@@ -234,24 +248,29 @@ partition onto a layout, keeping every value that layout covers, and dropping a
 region that no layout projector covers. `add` refines both operands onto
 the common refinement, so each operand keeps the part of its region that the
 other does not cover. `contract` refines both operands only when two predicted
-output projectors would overlap without being equal, and then on the
-uncontracted indices that the input patches fix, so any two outputs are equal or
-disjoint. Equal or disjoint layouts take the old path and are unchanged.
-`add_truncated` refines like `add`. This automatic refinement is limited to
+output projectors would overlap without being equal, and then onto the common
+refinement of each operand's own filtered output projectors ordered by logical
+`(node, side, axis)` position, so any two outputs are equal or disjoint and
+the layout depends neither on `DynIndex` allocation IDs nor on `item_sites`
+(in `contract_on_lanes`, output groups that leave an item site unprojected are
+scheduled under the unprojected key). Equal or disjoint layouts take the old
+path and are unchanged.
+`add_truncated` refines like `add`, and `sum`, which adds any number of
+partitions in one call, refines all of them at once. This automatic refinement is limited to
 `AUTOMATIC_REFINEMENT_LIMIT` atoms; a larger one returns
 `PartitionedTreeTNError::RefinementTooLarge` before anything is refined, and
-callers who need it call `common_refinement` and `refine_to` explicitly, which
-are not limited. `contract_selected` and `add_with_patching` do not refine.
+callers who need it refine explicitly with `common_refinement` and `refine_to`,
+which are not limited. `contract_selected` and `add_with_patching` do not
+refine.
 
 `contract_adaptive` and `contract_adaptive_selected` group compatible pairs by
 their predicted output projector before contracting anything. When two
 predicted output projectors overlap without being equal, the pairs are refined
-onto a disjoint grid of the fixed output indices, under the same
-`AUTOMATIC_REFINEMENT_LIMIT`; here the limit applies to the whole candidate
-output grid, which is more conservative than `contract`'s per-operand count.
+onto the common refinement of the overlapping output projectors, under the same
+`AUTOMATIC_REFINEMENT_LIMIT`, excluding uncovered cells.
 Before this refinement, overlapping output projectors made `contract_adaptive`
 return `PartitionedTreeTNError::OverlappingProjectors`; such inputs are now
-accepted, and a candidate grid above the limit returns `RefinementTooLarge`.
+accepted, and a common refinement above the limit returns `RefinementTooLarge`.
 `contract_adaptive_selected` selects by the original pair output keys first, so
 a returned key can be a refinement of a wanted key, and a pair whose key
 overlaps a wanted key without being equal to it is not formed. With a
