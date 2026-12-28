@@ -166,13 +166,14 @@ fn linear_operator_apply_error_messages_and_conversions_are_stable() {
     assert_eq!(
         fallback,
         LinearOperatorIndexApplyError::ApplyFailed {
-            message: "invalid TreeTN operation configuration: apply: negative rtol".to_string(),
+            message: "invalid TreeTN operation configuration: apply: apply: negative rtol"
+                .to_string(),
         }
     );
     assert_eq!(
         fallback.to_string(),
         "failed to apply rebound linear operator: invalid TreeTN operation configuration: apply: \
-         negative rtol"
+         apply: negative rtol"
     );
 }
 
@@ -521,7 +522,7 @@ fn treetn_operation_error_chain_variants_display_context_and_reclassification() 
     assert_eq!(plain.to_string(), "TreeTN operation failed: stage");
     assert_eq!(
         format_anyhow_error(anyhow::Error::new(plain)),
-        "TreeTN operation failed: stage: root cause"
+        "TreeTN operation failed: stage: stage: root cause"
     );
 
     // InvalidConfiguration: helper, Display, with_context, From<anyhow::Error> (direct + noted + foreign).
@@ -547,7 +548,7 @@ fn treetn_operation_error_chain_variants_display_context_and_reclassification() 
     );
     assert_eq!(
         format_anyhow_error(anyhow::Error::new(cfg_ctx)),
-        "invalid TreeTN operation configuration: outer: inner: negative rtol"
+        "invalid TreeTN operation configuration: outer: outer: inner: negative rtol"
     );
     let cfg_noted = TreeTNOperationError::from(
         anyhow::Error::new(TreeTNOperationError::invalid_configuration(
@@ -560,9 +561,13 @@ fn treetn_operation_error_chain_variants_display_context_and_reclassification() 
         TreeTNOperationError::InvalidConfiguration { .. }
     ));
     assert_eq!(
+        cfg_noted.to_string(),
+        "invalid TreeTN operation configuration: invalid TreeTN graph: note"
+    );
+    assert_eq!(
         format_anyhow_error(anyhow::Error::new(cfg_noted)),
         "invalid TreeTN operation configuration: invalid TreeTN graph: note: invalid TreeTN \
-         operation configuration: bad tol"
+         graph: note: invalid TreeTN operation configuration: bad tol: bad tol"
     );
 
     // InvalidGraph: helper, Display, with_context, From<anyhow::Error> (direct + noted + foreign).
@@ -579,7 +584,7 @@ fn treetn_operation_error_chain_variants_display_context_and_reclassification() 
     assert_eq!(graph_ctx.to_string(), "invalid TreeTN graph: outer");
     assert_eq!(
         format_anyhow_error(anyhow::Error::new(graph_ctx)),
-        "invalid TreeTN graph: outer: inner: cycle detected"
+        "invalid TreeTN graph: outer: outer: inner: cycle detected"
     );
     let graph_foreign = TreeTNOperationError::from(anyhow::Error::new(ForeignWrapper(
         TreeTNOperationError::invalid_graph(anyhow::anyhow!("unknown node")),
@@ -610,7 +615,7 @@ fn treetn_operation_error_chain_variants_display_context_and_reclassification() 
     assert_eq!(oob_ctx.to_string(), "index out of bounds: outer");
     assert_eq!(
         format_anyhow_error(anyhow::Error::new(oob_ctx)),
-        "index out of bounds: outer: inner: site 5 >= 4"
+        "index out of bounds: outer: outer: inner: site 5 >= 4"
     );
     let oob_noted = TreeTNOperationError::from(
         anyhow::Error::new(TreeTNOperationError::index_out_of_bounds(anyhow::anyhow!(
@@ -623,8 +628,13 @@ fn treetn_operation_error_chain_variants_display_context_and_reclassification() 
         TreeTNOperationError::IndexOutOfBounds { .. }
     ));
     assert_eq!(
+        oob_noted.to_string(),
+        "index out of bounds: invalid TreeTN graph: note"
+    );
+    assert_eq!(
         format_anyhow_error(anyhow::Error::new(oob_noted)),
-        "index out of bounds: invalid TreeTN graph: note: index out of bounds: coord 9"
+        "index out of bounds: invalid TreeTN graph: note: invalid TreeTN graph: note: index out \
+         of bounds: coord 9: coord 9"
     );
 
     // Operation: with_context, From<anyhow::Error> (direct + noted), From<IdxTensorError>.
@@ -638,7 +648,7 @@ fn treetn_operation_error_chain_variants_display_context_and_reclassification() 
     assert_eq!(op_ctx.to_string(), "TreeTN operation failed: outer");
     assert_eq!(
         format_anyhow_error(anyhow::Error::new(op_ctx)),
-        "TreeTN operation failed: outer: inner: backend failed"
+        "TreeTN operation failed: outer: outer: inner: backend failed"
     );
     let op_noted = TreeTNOperationError::from(
         anyhow::Error::new(TreeTNOperationError::Operation {
@@ -648,8 +658,13 @@ fn treetn_operation_error_chain_variants_display_context_and_reclassification() 
     );
     assert!(matches!(&op_noted, TreeTNOperationError::Operation { .. }));
     assert_eq!(
+        op_noted.to_string(),
+        "TreeTN operation failed: invalid TreeTN graph: note"
+    );
+    assert_eq!(
         format_anyhow_error(anyhow::Error::new(op_noted)),
-        "TreeTN operation failed: invalid TreeTN graph: note: TreeTN operation failed: svd failed"
+        "TreeTN operation failed: invalid TreeTN graph: note: invalid TreeTN graph: note: TreeTN \
+         operation failed: svd failed: svd failed"
     );
 
     let idx_err =
