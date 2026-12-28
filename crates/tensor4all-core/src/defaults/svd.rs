@@ -27,8 +27,8 @@ use thiserror::Error;
 
 mod householder_truncated_svd;
 use householder_truncated_svd::{
-    householder_truncated_svd, householder_truncated_svd_applies, keep_leading_directions,
-    HostTruncatedSvd, KeptDirections,
+    householder_truncated_svd, householder_truncated_svd_applies, into_col_major_vec,
+    keep_leading_directions, HostTruncatedSvd, KeptDirections,
 };
 
 /// Error type for SVD operations in tensor4all-linalg.
@@ -373,18 +373,16 @@ fn svd_truncated_inner_scoped(
         options,
         EngineRoute::context_or_legacy(context),
     )? {
-        let (u_inner, s_inner, vt_inner) = with_eager_session(
-            matrix_inner.runtime(),
-            EngineRoute::context_or_legacy(context),
-            |session| {
-                Ok::<_, tenferro_ad::Error>((
-                    session.constant_from(u)?,
-                    session.constant_from(s)?,
-                    session.constant_from(vh)?,
-                ))
-            },
-        )
-        .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("{e}")))?;
+        let runtime = matrix_inner.runtime();
+        let u_inner = runtime
+            .constant_from(u)
+            .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("{e}")))?;
+        let s_inner = runtime
+            .constant_from(s)
+            .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("{e}")))?;
+        let vt_inner = runtime
+            .constant_from(vh)
+            .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("{e}")))?;
         let bond_index = DynIndex::new_bond(singular_values.len())
             .map_err(|e| anyhow::anyhow!("Failed to create Link index: {:?}", e))
             .map_err(SvdError::ComputationError)?;
@@ -859,7 +857,6 @@ where
         .map_err(SvdError::ComputationError)?;
     let matrix = tenferro::Tensor::from_vec_col_major(vec![m, n], data)
         .map_err(|error| SvdError::ComputationError(anyhow::Error::new(error)))?;
-    let host_error = |error: tenferro_tensor::Error| SvdError::ComputationError(error.into());
     if householder_truncated_svd_applies(m, n, matrix.dtype()) {
         // The explicit session runs on a CPU engine and the operand is host data, so the
         // Householder route's CPU-only reflector application is available.
@@ -873,8 +870,8 @@ where
             session.engine(),
             rank_of,
         )?;
-        let u_data = u.as_slice::<T>().map_err(host_error)?.to_vec();
-        let vt_data = vh.as_slice::<T>().map_err(host_error)?.to_vec();
+        let u_data = into_col_major_vec::<T>(u)?;
+        let vt_data = into_col_major_vec::<T>(vh)?;
         return publish_session_svd_factors(
             left_indices,
             right_indices,
@@ -893,7 +890,7 @@ where
         vh: vt_data,
         singular_values,
         ..
-    } = keep_leading_directions::<T>(&u_value, &s_value, &vt_value, rank_of)?;
+    } = keep_leading_directions::<T>(u_value, s_value, vt_value, rank_of)?;
     publish_session_svd_factors(
         left_indices,
         right_indices,

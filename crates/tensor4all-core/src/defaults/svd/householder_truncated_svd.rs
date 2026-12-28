@@ -96,11 +96,10 @@ where
         s,
         vh: vh_r_kept,
         singular_values,
-    } = keep_leading_directions::<T>(&u_r, &s_r, &vh_r, rank_of)?;
+    } = keep_leading_directions::<T>(u_r, s_r, vh_r, rank_of)?;
     let rank = singular_values.len();
 
-    let u_r_kept =
-        Tensor::from_vec_col_major(vec![k, rank], u_r_kept).map_err(computation_error)?;
+    let u_r_kept = Tensor::from_vec_col_major([k, rank], u_r_kept).map_err(computation_error)?;
     #[cfg(test)]
     REFLECTOR_WORK.with(|work| work.set([operand_shape[0], operand_shape[1], u_r_kept.shape()[1]]));
     let q_u_r_kept = qr
@@ -109,18 +108,18 @@ where
 
     let (u, vh) = if tall {
         // `A = (Q U_R) S V_R^H`.
-        let vh = Tensor::from_vec_col_major(vec![rank, n], vh_r_kept).map_err(computation_error)?;
+        let vh = Tensor::from_vec_col_major([rank, n], vh_r_kept).map_err(computation_error)?;
         (q_u_r_kept, vh)
     } else {
         // `A = R^H Q^H = V_R S (Q U_R)^H`: `U = V_R` and `V^H = (Q U_R)^H`.
-        let u = Tensor::from_vec_col_major(vec![m, rank], adjoint_col_major(&vh_r_kept, rank, m))
+        let u = Tensor::from_vec_col_major([m, rank], adjoint_col_major(&vh_r_kept, rank, m))
             .map_err(computation_error)?;
         let q_u_r = q_u_r_kept.as_slice::<T>().map_err(computation_error)?;
-        let vh = Tensor::from_vec_col_major(vec![rank, n], adjoint_col_major(q_u_r, n, rank))
+        let vh = Tensor::from_vec_col_major([rank, n], adjoint_col_major(q_u_r, n, rank))
             .map_err(computation_error)?;
         (u, vh)
     };
-    let s = Tensor::from_vec_col_major(vec![rank], s).map_err(computation_error)?;
+    let s = Tensor::from_vec_col_major([rank], s).map_err(computation_error)?;
 
     Ok(HostTruncatedSvd {
         u,
@@ -153,36 +152,87 @@ pub(super) struct KeptDirections<T: TensorScalar> {
 /// Returns the error of `rank_of`, and [`SvdError::ComputationError`] for a rank outside `1..=k` or
 /// when a factor is not a host tensor of the matching dtype and shape.
 pub(super) fn keep_leading_directions<T>(
-    u: &Tensor,
-    s: &Tensor,
-    vh: &Tensor,
+    u: Tensor,
+    s: Tensor,
+    vh: Tensor,
     rank_of: impl FnOnce(&[f64], usize) -> Result<usize, SvdError>,
 ) -> Result<KeptDirections<T>, SvdError>
 where
     T: TensorScalar,
     <T as TensorScalar>::Real: Into<f64>,
 {
-    let backend_s = s
-        .as_slice::<<T as TensorScalar>::Real>()
-        .map_err(computation_error)?;
-    let k = backend_s.len();
+    let &[u_rows, u_cols] = u.shape() else {
+        return Err(SvdError::ComputationError(anyhow::anyhow!(
+            "SVD factor U must be a matrix, got shape {:?}",
+            u.shape()
+        )));
+    };
+    let &[k] = s.shape() else {
+        return Err(SvdError::ComputationError(anyhow::anyhow!(
+            "SVD singular values S must be a vector, got shape {:?}",
+            s.shape()
+        )));
+    };
+    let &[vh_rows, vh_cols] = vh.shape() else {
+        return Err(SvdError::ComputationError(anyhow::anyhow!(
+            "SVD factor V^H must be a matrix, got shape {:?}",
+            vh.shape()
+        )));
+    };
+    if u_cols != k || vh_rows != k {
+        return Err(SvdError::ComputationError(anyhow::anyhow!(
+            "SVD factor shapes U [{u_rows}, {u_cols}], S [{k}], V^H [{vh_rows}, {vh_cols}] do not share width {k}"
+        )));
+    }
+    let mut backend_s = into_col_major_vec::<<T as TensorScalar>::Real>(s)?;
     let backend_values: Vec<f64> = backend_s.iter().map(|&value| value.into()).collect();
-    // Backend position of each bond position.
-    let sorted = descending_order(&backend_values).unwrap_or_else(|| (0..k).collect());
+    let Some(sorted) = descending_order(&backend_values) else {
+        // Ordered fast path: move U and S in place, and move V^H as well when keeping all `k`
+        // directions so `r = k` copies neither factor.
+        let mut singular_values = backend_values;
+        let rank = checked_retained_rank(rank_of(&singular_values, k)?, k)?;
+        singular_values.truncate(rank);
+        backend_s.truncate(rank);
+        let mut u_kept = into_col_major_vec::<T>(u)?;
+        u_kept.truncate(u_rows.checked_mul(rank).ok_or_else(|| {
+            SvdError::ComputationError(anyhow::anyhow!("SVD U prefix length overflows usize"))
+        })?);
+        let vh_kept = if rank == k {
+            into_col_major_vec::<T>(vh)?
+        } else {
+            let vh_values = vh.as_slice::<T>().map_err(computation_error)?;
+            let mut gathered = Vec::with_capacity(rank.saturating_mul(vh_cols));
+            for column in vh_values.chunks_exact(k.max(1)).take(vh_cols) {
+                gathered.extend_from_slice(&column[..rank]);
+            }
+            gathered
+        };
+        return Ok(KeptDirections {
+            u: u_kept,
+            s: backend_s,
+            vh: vh_kept,
+            singular_values,
+        });
+    };
+    // Unsorted fallback (#1028): permute each kept value with its own column of U and row of V^H.
     let mut singular_values: Vec<f64> = sorted.iter().map(|&i| backend_values[i]).collect();
     let rank = checked_retained_rank(rank_of(&singular_values, k)?, k)?;
     singular_values.truncate(rank);
     let kept = &sorted[..rank];
     Ok(KeptDirections {
-        u: gather_columns(
-            u.as_slice::<T>().map_err(computation_error)?,
-            u.shape()[0],
-            kept,
-        )?,
+        u: gather_columns(u.as_slice::<T>().map_err(computation_error)?, u_rows, kept)?,
         s: kept.iter().map(|&i| backend_s[i]).collect(),
         vh: gather_rows(vh.as_slice::<T>().map_err(computation_error)?, k, kept)?,
         singular_values,
     })
+}
+
+/// Move the owned column-major host buffer out of `tensor` without copying its elements.
+pub(super) fn into_col_major_vec<T: TensorScalar>(tensor: Tensor) -> Result<Vec<T>, SvdError> {
+    match tensor.into_vec_col_major::<T>() {
+        Ok((_, values)) => Ok(values),
+        Err(failure) => Err(computation_error(failure.into_parts().1)),
+    }
 }
 
 /// `rank` when it lies in `1..=k`, the range a truncated SVD of width `k > 0` can keep.

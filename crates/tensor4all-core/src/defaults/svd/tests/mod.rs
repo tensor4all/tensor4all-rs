@@ -676,6 +676,18 @@ fn assert_eager_householder_route<T: TensorElement>(make: impl Fn(f64, f64) -> T
             assert!(error <= 1e-12 * tensor.norm().unwrap(), "{case}: {error:e}");
         });
         assert_eq!(calls, 1, "svd_with, {case}");
+
+        let calls = householder_route_calls(|| {
+            let (u, s, v) =
+                svd_with_in::<T>(&scoped, left, &SvdOptions::full_rank(), &context).unwrap();
+            u.validate_context(&context).unwrap();
+            v.validate_context(&context).unwrap();
+            let vh = v.conj().permute(&[1, 0]).unwrap();
+            let back = crate::contract(&[&u, &s, &vh]).unwrap();
+            let error = back.sub(&scoped).unwrap().norm().unwrap();
+            assert!(error <= 1e-12 * scoped.norm().unwrap(), "{case}: {error:e}");
+        });
+        assert_eq!(calls, 1, "svd_with_in, {case}");
     }
 }
 
@@ -745,6 +757,56 @@ fn svd_keeps_the_thin_route_off_the_householder_domain() {
     });
     assert_eq!(calls, 0, "f32 keeps the thin SVD");
     assert_eq!(result.unwrap().rank, 3);
+
+    let narrow_complex =
+        rectangular_operand(&twelve, &six, |re, im| Complex32::new(re as f32, im as f32));
+    let mut result = None;
+    let calls = householder_route_calls(|| {
+        svd_for_factorize(&narrow_complex, std::slice::from_ref(&twelve), &options).unwrap();
+        result = Some(
+            context
+                .with_concrete_session(|session| {
+                    svd_for_factorize_on_session::<Complex32>(
+                        session,
+                        &narrow_complex,
+                        std::slice::from_ref(&twelve),
+                        &options,
+                    )
+                })
+                .unwrap()
+                .unwrap(),
+        );
+    });
+    assert_eq!(calls, 0, "Complex32 keeps the thin SVD");
+    assert_eq!(result.unwrap().rank, 3);
+
+    // Invalid truncation options surface their typed errors through the eager Householder route.
+    let zero_cap = SvdOptions::new().with_max_bond_dim(0);
+    let calls = householder_route_calls(|| {
+        let err = svd_for_factorize(&past, std::slice::from_ref(&twelve), &zero_cap)
+            .err()
+            .expect("max_bond_dim(0) must fail");
+        assert!(matches!(err, SvdError::InvalidMaxBondDim), "{err:?}");
+        let err = svd_with::<f64>(&past, std::slice::from_ref(&twelve), &zero_cap)
+            .expect_err("max_bond_dim(0) must fail");
+        assert!(matches!(err, SvdError::InvalidMaxBondDim), "{err:?}");
+    });
+    assert_eq!(
+        calls, 2,
+        "invalid options enter and propagate out of the Householder route"
+    );
+
+    let bad_threshold = SvdOptions::new().with_policy(SvdTruncationPolicy::new(-1.0));
+    let calls = householder_route_calls(|| {
+        let err = svd_for_factorize(&past, std::slice::from_ref(&twelve), &bad_threshold)
+            .err()
+            .expect("negative threshold must fail");
+        assert!(matches!(err, SvdError::InvalidThreshold(_)), "{err:?}");
+    });
+    assert_eq!(
+        calls, 1,
+        "negative threshold propagates out of the Householder route"
+    );
 
     let tracked = rectangular_operand(&twelve, &six, |re, _| re)
         .enable_grad()

@@ -305,13 +305,13 @@ fn keep_leading_directions_sorts_an_unsorted_svd() {
     let one = Complex64::new(1.0, 0.0);
     let zero = Complex64::new(0.0, 0.0);
     // Column-major: `U = [e_1, i e_0]`, `S = (2, 5)`, `V^H = [e_1; -i e_0]`.
-    let u = Tensor::from_vec_col_major(vec![3, 2], vec![zero, one, zero, i, zero, zero]).unwrap();
-    let s = Tensor::from_vec_col_major(vec![2], vec![2.0_f64, 5.0]).unwrap();
-    let vh = Tensor::from_vec_col_major(vec![2, 2], vec![zero, -i, one, zero]).unwrap();
+    let u = || Tensor::from_vec_col_major([3, 2], vec![zero, one, zero, i, zero, zero]).unwrap();
+    let s = || Tensor::from_vec_col_major([2], vec![2.0_f64, 5.0]).unwrap();
+    let vh = || Tensor::from_vec_col_major([2, 2], vec![zero, -i, one, zero]).unwrap();
 
     let seen = std::cell::RefCell::new(Vec::new());
     let keep = |rank| {
-        keep_leading_directions::<Complex64>(&u, &s, &vh, |values, width| {
+        keep_leading_directions::<Complex64>(u(), s(), vh(), |values, width| {
             seen.borrow_mut().push((values.to_vec(), width));
             Ok(rank)
         })
@@ -349,13 +349,40 @@ fn gathers_follow_a_permutation_and_refuse_out_of_bounds_indices() {
 }
 
 #[test]
+fn keep_leading_directions_refuses_non_matrix_or_mismatched_factor_shapes() {
+    let u_vec = Tensor::from_vec_col_major([6], vec![1.0_f64; 6]).unwrap();
+    let u_ok = || Tensor::from_vec_col_major([3, 2], vec![1.0_f64; 6]).unwrap();
+    let s_mat = Tensor::from_vec_col_major([2, 1], vec![2.0_f64, 1.0]).unwrap();
+    let s_ok = || Tensor::from_vec_col_major([2], vec![2.0_f64, 1.0]).unwrap();
+    let vh_vec = Tensor::from_vec_col_major([4], vec![1.0_f64; 4]).unwrap();
+    let vh_mismatch = Tensor::from_vec_col_major([3, 2], vec![1.0_f64; 6]).unwrap();
+    let vh_ok = || Tensor::from_vec_col_major([2, 2], vec![1.0_f64; 4]).unwrap();
+
+    for (u, s, vh) in [
+        (u_vec, s_ok(), vh_ok()),
+        (u_ok(), s_mat, vh_ok()),
+        (u_ok(), s_ok(), vh_vec),
+        (u_ok(), s_ok(), vh_mismatch),
+    ] {
+        let err = keep_leading_directions::<f64>(u, s, vh, |_, k| Ok(k))
+            .err()
+            .expect("invalid factor shapes must fail");
+        assert!(matches!(err, SvdError::ComputationError(_)), "{err:?}");
+    }
+}
+
+#[test]
 fn adjoint_col_major_conjugates_and_transposes() {
-    // Column-major [2, 3].
-    let values: Vec<Complex64> = (0..6).map(|i| Complex64::new(i as f64, 1.0)).collect();
-    let adjoint = adjoint_col_major(&values, 2, 3);
-    for row in 0..2 {
-        for col in 0..3 {
-            assert_eq!(adjoint[col + 3 * row], values[row + 2 * col].conj());
+    // Cover rectangular, row/column vector, and larger shapes.
+    for (rows, cols) in [(2, 3), (1, 5), (5, 1), (67, 71)] {
+        let values: Vec<Complex64> = (0..rows * cols)
+            .map(|i| Complex64::new(i as f64, -(i as f64) - 1.0))
+            .collect();
+        let adjoint = adjoint_col_major(&values, rows, cols);
+        for row in 0..rows {
+            for col in 0..cols {
+                assert_eq!(adjoint[col + cols * row], values[row + rows * col].conj());
+            }
         }
     }
 }
