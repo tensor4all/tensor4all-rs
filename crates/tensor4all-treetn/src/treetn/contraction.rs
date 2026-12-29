@@ -3506,6 +3506,9 @@ pub struct SrcOptions {
     /// the result without a warning. A larger [`Self::min_rank`] uses more probes
     /// from the start but does not remove this risk. [`Self::error_check`] turns
     /// such a failure into an error.
+    ///
+    /// The test applies to each cut separately and the errors of the cuts add up,
+    /// so the total relative error can also exceed `rtol` somewhat.
     pub rtol: Option<f64>,
     /// Absolute stopping tolerance in adaptive mode. The default is zero.
     /// Fixed-rank mode requires this to remain zero because it has no stopping
@@ -3523,6 +3526,11 @@ pub struct SrcOptions {
     /// projection. The default is `false`, matching the paper's core SRC
     /// algorithm; enable it explicitly when an oversampled final round is
     /// desired.
+    ///
+    /// Without it, an adaptive bond is larger than the smallest bond for the
+    /// same tolerance, by up to about a factor of two when the singular values
+    /// decay slowly. With it and an SVD policy in the contraction options, the
+    /// sketch uses `0.1 * rtol`, which makes the sampling more expensive.
     pub final_svd: bool,
     /// Seed for deterministic random probe generation. The default is zero.
     /// [`contract_src_with_rng`] ignores this field and consumes its supplied
