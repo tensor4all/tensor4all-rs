@@ -4,7 +4,8 @@ use super::{
 };
 use crate::{mat_mul, qr_backend, src_error_estimate, Matrix};
 use num_complex::Complex64;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 
 fn reconstruction_error(qr: &IncrementalQr<f64>, original: &Matrix<f64>) -> f64 {
     let reconstructed = mat_mul(&qr.q(), &qr.r()).unwrap();
@@ -459,7 +460,12 @@ fn incremental_qr_uses_the_hermitian_projection_for_complex_columns() {
     }
 }
 
-fn random<T>(rng: &mut StdRng, rows: usize, columns: usize, value: fn(f64, f64) -> T) -> Matrix<T> {
+fn random<T>(
+    rng: &mut ChaCha8Rng,
+    rows: usize,
+    columns: usize,
+    value: fn(f64, f64) -> T,
+) -> Matrix<T> {
     let entries = (0..rows * columns)
         .map(|_| value(rng.random_range(-1.0..1.0), rng.random_range(-1.0..1.0)))
         .collect();
@@ -489,7 +495,7 @@ fn orthogonality_error<T: IncrementalQrScalar>(q: &Matrix<T>) -> f64 {
 }
 
 fn block_appends_stay_orthogonal<T: IncrementalQrScalar>(value: fn(f64, f64) -> T) {
-    let mut rng = StdRng::seed_from_u64(1968);
+    let mut rng = ChaCha8Rng::seed_from_u64(1968);
     let mut kept = 0;
     let rows = 12;
     for noise in [1e-6, 1e-9, 1e-11, 1e-12, 1e-13] {
@@ -544,7 +550,7 @@ fn incremental_qr_stays_orthogonal_if_new_columns_are_nearly_dependent() {
 /// one of the complete sketch, which a Householder QR without drops gives.
 fn estimate_covers_dropped_columns<T: IncrementalQrScalar>(value: fn(f64, f64) -> T) {
     let (rows, width) = (40, 12);
-    let mut rng = StdRng::seed_from_u64(20250411);
+    let mut rng = ChaCha8Rng::seed_from_u64(20250411);
     for range in [5, 9, 11] {
         for scale in [1e-12, 1.0, 1e12] {
             let basis = random(&mut rng, rows, range, value);

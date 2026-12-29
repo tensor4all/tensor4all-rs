@@ -3507,8 +3507,8 @@ pub struct SrcOptions {
     /// from the start but does not remove this risk. [`Self::error_check`] turns
     /// such a failure into an error.
     ///
-    /// The test applies to each cut separately and the errors of the cuts add up,
-    /// so the total relative error can also exceed `rtol` somewhat.
+    /// The test applies to each cut separately and the errors of the cuts
+    /// accumulate, so the total relative error can also exceed `rtol` somewhat.
     pub rtol: Option<f64>,
     /// Absolute stopping tolerance in adaptive mode. The default is zero.
     /// Fixed-rank mode requires this to remain zero because it has no stopping
@@ -3527,10 +3527,13 @@ pub struct SrcOptions {
     /// algorithm; enable it explicitly when an oversampled final round is
     /// desired.
     ///
-    /// Without it, an adaptive bond is larger than the smallest bond for the
-    /// same tolerance, by up to about a factor of two when the singular values
-    /// decay slowly. With it and an SVD policy in the contraction options, the
-    /// sketch uses `0.1 * rtol`, which makes the sampling more expensive.
+    /// Without it, an adaptive bond is about one to two times the smallest bond
+    /// for the same tolerance, depending on how fast the singular values decay.
+    /// The adaptive results in Fig. 4 of
+    /// [arXiv:2504.06475](https://arxiv.org/abs/2504.06475) include a final
+    /// truncation, so compare bonds with that figure only when this is `true`.
+    /// With it and an SVD policy in the contraction options, the sketch uses
+    /// `0.1 * rtol`, which makes the sampling more expensive.
     pub final_svd: bool,
     /// Seed for deterministic random probe generation. The default is zero.
     /// [`contract_src_with_rng`] ignores this field and consumes its supplied

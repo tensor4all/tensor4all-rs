@@ -1,6 +1,7 @@
 //! When one edge of adaptive SRC stops (#1968).
 
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
 use tensor4all_tensorbackend::{
     default_cpu_execution_context, explicit::Session, CpuBackend, CpuEngine, CpuExecutionContext,
@@ -55,12 +56,12 @@ fn grow(
 
 /// Column `k` of a random matrix with `rows` rows and the given rank.
 fn low_rank(rows: usize, rank: usize) -> impl Fn(usize) -> Vec<f64> {
-    let mut rng = StdRng::seed_from_u64(7);
+    let mut rng = ChaCha8Rng::seed_from_u64(7);
     let basis: Vec<f64> = (0..rows * rank)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();
     move |column| {
-        let mut rng = StdRng::seed_from_u64(column as u64);
+        let mut rng = ChaCha8Rng::seed_from_u64(column as u64);
         let mut values = vec![0.0; rows];
         for basis in basis.chunks_exact(rows) {
             let weight = rng.random_range(-1.0..1.0);
