@@ -630,53 +630,42 @@ fn norm_on_session_impl<const SQUARED: bool>(
     let operand = tensor.session_dense_operand(op)?;
     let input = contiguous_input(op, session, &operand)?;
     let value = input.as_read();
-    let reduced =
-        match value.dtype() {
-            // The compatibility route accumulates every accepted floating dtype in `f64`, so promoting here is
-            // its behaviour rather than a widening of this route's own.
-            tenferro::DType::F32 => {
-                let values = value
-                    .as_slice::<f32>()
-                    .map_err(|error| IdxTensorError::operation(op, anyhow::Error::new(error)))?;
-                crate::defaults::idx_tensor::lassq_norm::<SQUARED>(
-                    values
-                        .iter()
-                        .map(|value| num_complex::Complex64::new(f64::from(*value), 0.0)),
-                )
-            }
-            tenferro::DType::C32 => {
-                let values = value
-                    .as_slice::<num_complex::Complex32>()
-                    .map_err(|error| IdxTensorError::operation(op, anyhow::Error::new(error)))?;
-                crate::defaults::idx_tensor::lassq_norm::<SQUARED>(values.iter().map(|value| {
-                    num_complex::Complex64::new(f64::from(value.re), f64::from(value.im))
-                }))
-            }
-            tenferro::DType::F64 => {
-                let values = value
-                    .as_slice::<f64>()
-                    .map_err(|error| IdxTensorError::operation(op, anyhow::Error::new(error)))?;
-                crate::defaults::idx_tensor::lassq_norm::<SQUARED>(
-                    values
-                        .iter()
-                        .map(|value| num_complex::Complex64::new(*value, 0.0)),
-                )
-            }
-            tenferro::DType::C64 => {
-                let values = value
-                    .as_slice::<num_complex::Complex64>()
-                    .map_err(|error| IdxTensorError::operation(op, anyhow::Error::new(error)))?;
-                crate::defaults::idx_tensor::lassq_norm::<SQUARED>(values.iter().copied())
-            }
-            other => {
-                return Err(IdxTensorError::operation(
-                    op,
-                    anyhow::anyhow!(
+    let reduced = match value.dtype() {
+        // The compatibility route accumulates every accepted floating dtype in `f64`, so promoting here is
+        // its behaviour rather than a widening of this route's own.
+        tenferro::DType::F32 => {
+            let values = value
+                .as_slice::<f32>()
+                .map_err(|error| IdxTensorError::operation(op, anyhow::Error::new(error)))?;
+            crate::defaults::idx_tensor::dense_norm::<SQUARED>(values)
+        }
+        tenferro::DType::C32 => {
+            let values = value
+                .as_slice::<num_complex::Complex32>()
+                .map_err(|error| IdxTensorError::operation(op, anyhow::Error::new(error)))?;
+            crate::defaults::idx_tensor::dense_norm::<SQUARED>(values)
+        }
+        tenferro::DType::F64 => {
+            let values = value
+                .as_slice::<f64>()
+                .map_err(|error| IdxTensorError::operation(op, anyhow::Error::new(error)))?;
+            crate::defaults::idx_tensor::dense_norm::<SQUARED>(values)
+        }
+        tenferro::DType::C64 => {
+            let values = value
+                .as_slice::<num_complex::Complex64>()
+                .map_err(|error| IdxTensorError::operation(op, anyhow::Error::new(error)))?;
+            crate::defaults::idx_tensor::dense_norm::<SQUARED>(values)
+        }
+        other => {
+            return Err(IdxTensorError::operation(
+                op,
+                anyhow::anyhow!(
                     "the explicit-session route serves the dtypes this seam serves, not {other:?}"
                 ),
-                ));
-            }
-        };
+            ));
+        }
+    };
     reduced.ok_or(IdxTensorError::NaNInput { operation: op })
 }
 
