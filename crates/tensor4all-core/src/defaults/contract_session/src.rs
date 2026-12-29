@@ -490,8 +490,9 @@ where
             Tensor::from_vec_col_major(vec![0, width], Vec::<T>::new())?,
         ));
     }
-    let options = RankRevealingQrOptions::default().rtol(rank_tolerance(rows, width)?);
-    let (q, rank) = pivoted_basis(session, block, options)?;
+    let options = RankRevealingQrOptions::default().atol(rank_tolerance(rows, width)?);
+    let unit = per_column_norm::<T>(block, block)?;
+    let (q, rank) = pivoted_basis(session, &unit, options)?;
     // Q^H A is the right factor in the original column order.
     let coefficients = adjoint_product(session, &q, block)?;
     if old_width == 0 {
@@ -513,9 +514,10 @@ where
 /// block nearly inside the range of `q` leaves in its small remainder. For `m`
 /// rows, `p` old and `b` new columns this costs `O(m b (p + b))`.
 ///
-/// The rank threshold is the one of a pivoted QR of the whole sketch, whose
-/// leading pivot is the largest column norm of the sketch. `q` has at least one
-/// column.
+/// A column is dependent if its remainder is rounding of that column. Its norm,
+/// not the largest one, sets the scale: sketch columns can differ by many orders
+/// of magnitude, and a small one can hold the only trace of a direction (#1968).
+/// `q` has at least one column.
 fn append_src_block<T>(
     session: &mut Session<'_>,
     q: Tensor,
@@ -528,12 +530,9 @@ where
     let (rows, old_rank, old_width) = (q.shape()[0], q.shape()[1], r.shape()[1]);
     let width = checked_width(old_width, block)?;
     let tolerance = rank_tolerance(rows, width)?;
-    // Q is an isometry, so the columns of R have the norms of the old columns.
-    let threshold = scaled_column_norm(r.as_slice::<T>()?, old_rank, tolerance)
-        .max(scaled_column_norm(block.as_slice::<T>()?, rows, tolerance));
-
     let (coefficients, remainder) = project_out::<T>(session, &q, block)?;
-    let options = RankRevealingQrOptions::default().atol(threshold);
+    let options = RankRevealingQrOptions::default().atol(tolerance);
+    let remainder = per_column_norm::<T>(&remainder, block)?;
     let (found, found_rank) = pivoted_basis(session, &remainder, options)?;
     // At most `rows - old_rank` directions are left; more can only be rounding.
     let new_rank = found_rank.min(rows - old_rank);
@@ -667,28 +666,42 @@ where
     Ok((coefficients, outside))
 }
 
-/// `factor` times the largest Euclidean norm of the columns of length `rows` in
-/// `values`, which are finite. The norm itself may exceed the range of `f64`.
-fn scaled_column_norm<T>(values: &[T], rows: usize, factor: f64) -> f64
+/// Divide each column of `matrix` by the norm of the same column of `reference`.
+/// The entries are finite; the norm itself may exceed the range of `f64`. A
+/// column with a zero reference stays as it is.
+fn per_column_norm<T>(matrix: &Tensor, reference: &Tensor) -> Result<Tensor>
 where
-    T: ComplexFloat<Real = f64>,
+    T: tenferro::TensorScalar + ComplexFloat<Real = f64>,
 {
-    // The larger component, because `abs` of a huge complex entry overflows.
-    let size = |value: &T| value.re().abs().max(value.im().abs());
-    let scale = values.iter().map(size).fold(0.0, f64::max);
-    if scale == 0.0 {
-        return 0.0;
+    let rows = reference.shape()[0];
+    let mut values = matrix.as_slice::<T>()?.to_vec();
+    let columns = reference.as_slice::<T>()?.chunks_exact(rows);
+    for (values, reference) in values.chunks_exact_mut(rows).zip(columns) {
+        // The larger component, because `abs` of a huge complex entry overflows.
+        let size = |value: &T| value.re().abs().max(value.im().abs());
+        let scale = reference.iter().map(size).fold(0.0, f64::max);
+        if scale == 0.0 {
+            continue;
+        }
+        let part = |value: f64| (value / scale).powi(2);
+        let norm = reference
+            .iter()
+            .map(|value| part(value.re()) + part(value.im()))
+            .sum::<f64>()
+            .sqrt();
+        let real = |value: f64| {
+            <T as num_traits::NumCast>::from(value)
+                .ok_or_else(|| anyhow!("SRC column norm is not representable"))
+        };
+        // The root keeps the reciprocal finite, and complex division would
+        // square the scale.
+        let root = real(scale.sqrt().recip())?;
+        let norm = real(norm.recip())?;
+        for value in values {
+            *value = *value * root * root * norm;
+        }
     }
-    let largest = values
-        .chunks_exact(rows)
-        .map(|column| {
-            column
-                .iter()
-                .map(|value| (value.re() / scale).powi(2) + (value.im() / scale).powi(2))
-                .sum::<f64>()
-        })
-        .fold(0.0, f64::max);
-    factor * scale * largest.sqrt()
+    Ok(Tensor::from_vec_col_major(matrix.shape().to_vec(), values)?)
 }
 
 pub(crate) fn src_rank_tolerance(rows: usize, width: usize) -> f64 {
@@ -703,11 +716,12 @@ pub(crate) fn src_rank_tolerance(rows: usize, width: usize) -> f64 {
 /// lost accuracy is computed again.
 ///
 /// # Errors
-/// Returns [`FactorizeError::ComputationError`] for a right factor that is not
-/// square, because the rank is smaller than the number of probe columns, that is
+/// Returns [`FactorizeError::ComputationError`] for a right factor that is zero,
 /// singular or that cannot be read as a dense host tensor, and for a failed
-/// solve. Returns [`FactorizeError::UnsupportedStorage`] for a scalar type other
-/// than `f64` or `Complex64`.
+/// solve. A rank below the number of probe columns is allowed: the estimate then
+/// includes a bound for the dropped columns and is computed from scratch.
+/// Returns [`FactorizeError::UnsupportedStorage`] for a scalar type other than
+/// `f64` or `Complex64`.
 ///
 /// # Examples
 /// ```
@@ -735,8 +749,9 @@ pub fn src_batch_error_estimate_on_session(
     fn estimate<T>(
         session: &mut Session<'_>,
         factor: &IdxTensor,
+        sketch_rows: Option<usize>,
         inverse_adjoint: Option<Matrix<T>>,
-    ) -> Result<(SrcErrorEstimate, Matrix<T>)>
+    ) -> Result<(SrcErrorEstimate, Option<Matrix<T>>)>
     where
         T: tensor4all_tensorbackend::MatrixSolveScalar
             + tensor4all_tensorbackend::BlasMul
@@ -750,34 +765,45 @@ pub fn src_batch_error_estimate_on_session(
             ));
         };
         let values = dense_values_on_session::<T>(session, factor, factor.indices())?;
-        Ok(tensor4all_tensorbackend::src_error_estimate_updated_in(
+        let matrix = Matrix::from_col_major_vec(rows.dim(), cols.dim(), values);
+        if let Some(sketch_rows) = sketch_rows.filter(|_| rows.dim() < cols.dim()) {
+            let estimate = tensor4all_tensorbackend::src_error_estimate_rank_deficient_in(
+                session.engine(),
+                &matrix,
+                sketch_rows,
+            )?;
+            return Ok((estimate, None));
+        }
+        let (estimate, inverse) = tensor4all_tensorbackend::src_error_estimate_updated_in(
             session.engine(),
-            &Matrix::from_col_major_vec(rows.dim(), cols.dim(), values),
+            &matrix,
             inverse_adjoint.as_ref(),
-        )?)
+        )?;
+        Ok((estimate, Some(inverse)))
     }
+    let sketch_rows = growth.sketch_rows();
     let kept = growth.take_inverse_adjoint();
     let result = if growth.right.is_f64() {
         let kept = match kept {
             Some(InverseAdjoint::F64(kept)) => Some(kept),
             _ => None,
         };
-        estimate(session, &growth.right, kept)
-            .map(|(estimate, inverse)| (estimate, InverseAdjoint::F64(inverse)))
+        estimate(session, &growth.right, sketch_rows, kept)
+            .map(|(estimate, inverse)| (estimate, inverse.map(InverseAdjoint::F64)))
     } else if growth.right.is_c64() {
         let kept = match kept {
             Some(InverseAdjoint::C64(kept)) => Some(kept),
             _ => None,
         };
-        estimate(session, &growth.right, kept)
-            .map(|(estimate, inverse)| (estimate, InverseAdjoint::C64(inverse)))
+        estimate(session, &growth.right, sketch_rows, kept)
+            .map(|(estimate, inverse)| (estimate, inverse.map(InverseAdjoint::C64)))
     } else {
         return Err(FactorizeError::UnsupportedStorage(
             "SRC adaptive estimation currently supports f64 and Complex64 QR factors",
         ));
     };
     let (estimate, inverse) = result.map_err(FactorizeError::ComputationError)?;
-    growth.set_inverse_adjoint(Some(inverse));
+    growth.set_inverse_adjoint(inverse);
     Ok(estimate)
 }
 

@@ -14,9 +14,15 @@ use crate::context::CpuExecutionContext;
 use crate::matrix::Matrix;
 
 mod src_inverse;
+mod src_rank_deficient;
 #[cfg(feature = "global-defaults")]
 pub(crate) use src_inverse::inverse_adjoint_is_accurate;
 pub use src_inverse::src_error_estimate_updated_in;
+#[cfg(feature = "global-defaults")]
+pub use src_rank_deficient::src_error_estimate_rank_deficient;
+pub use src_rank_deficient::src_error_estimate_rank_deficient_in;
+#[cfg(feature = "global-defaults")]
+pub(crate) use src_rank_deficient::src_rank_tolerance;
 
 /// Result of SVD decomposition `A = U * diag(S) * Vt`.
 /// The singular values are stored in a real-valued typed tensor, even when the

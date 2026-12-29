@@ -1,6 +1,10 @@
-use super::IncrementalQr;
+use super::{
+    column_norm, factorize_backend, matrix_adjoint, matrix_subtract, src_rank_tolerance,
+    IncrementalQr, IncrementalQrScalar,
+};
 use crate::{mat_mul, qr_backend, src_error_estimate, Matrix};
 use num_complex::Complex64;
+use rand::{rngs::StdRng, Rng, SeedableRng};
 
 fn reconstruction_error(qr: &IncrementalQr<f64>, original: &Matrix<f64>) -> f64 {
     let reconstructed = mat_mul(&qr.q(), &qr.r()).unwrap();
@@ -292,15 +296,20 @@ fn incremental_qr_append_is_scale_invariant() {
 }
 
 #[test]
-fn incremental_qr_append_uses_old_column_scale() {
+fn incremental_qr_append_judges_each_column_by_its_own_norm() {
     let mut qr =
         IncrementalQr::new(Matrix::from_col_major_vec(3, 1, vec![1e8_f64, 0.0, 0.0])).unwrap();
-    // The first column is in the span and the second differs only by a
-    // residual below the full-sketch threshold (but above a block-only one).
+    // The first column is in the span. The second is tiny next to the old one,
+    // but its residual is far above its own rounding error (#1968).
     let block = Matrix::from_col_major_vec(3, 2, vec![1e-5, 0.0, 0.0, 1e-5, 1e-8, 0.0]);
     qr.append(&block).unwrap();
-    assert_eq!(qr.rank(), 1);
+    assert_eq!(qr.rank(), 2);
     assert_eq!(qr.r().ncols(), 3);
+    // The residual of this one is rounding of its own norm.
+    let block = Matrix::from_col_major_vec(3, 1, vec![1e-5, 0.0, 1e-20]);
+    qr.append(&block).unwrap();
+    assert_eq!(qr.rank(), 2);
+    assert_eq!(qr.r().ncols(), 4);
 }
 
 #[test]
@@ -448,4 +457,155 @@ fn incremental_qr_uses_the_hermitian_projection_for_complex_columns() {
             );
         }
     }
+}
+
+fn random<T>(rng: &mut StdRng, rows: usize, columns: usize, value: fn(f64, f64) -> T) -> Matrix<T> {
+    let entries = (0..rows * columns)
+        .map(|_| value(rng.random_range(-1.0..1.0), rng.random_range(-1.0..1.0)))
+        .collect();
+    Matrix::from_col_major_vec(rows, columns, entries)
+}
+
+fn columns<T: Copy>(matrix: &Matrix<T>, range: std::ops::Range<usize>) -> Matrix<T> {
+    let rows = matrix.nrows();
+    let entries = matrix.as_col_major_slice()[range.start * rows..range.end * rows].to_vec();
+    Matrix::from_col_major_vec(rows, range.len(), entries)
+}
+
+fn size<T: IncrementalQrScalar>(value: T) -> f64 {
+    value.matrix_abs_sq().sqrt()
+}
+
+/// Largest entry of `Q^H Q - 1`.
+fn orthogonality_error<T: IncrementalQrScalar>(q: &Matrix<T>) -> f64 {
+    let gram = mat_mul(&matrix_adjoint(q).unwrap(), q).unwrap();
+    let one = T::from_real(1.0);
+    (0..q.ncols())
+        .flat_map(|column| (0..q.ncols()).map(move |row| (row, column)))
+        .map(|(row, column)| {
+            size(gram[[row, column]] - if row == column { one } else { T::zero() })
+        })
+        .fold(0.0, f64::max)
+}
+
+fn block_appends_stay_orthogonal<T: IncrementalQrScalar>(value: fn(f64, f64) -> T) {
+    let mut rng = StdRng::seed_from_u64(1968);
+    let mut kept = 0;
+    let rows = 12;
+    for noise in [1e-6, 1e-9, 1e-11, 1e-12, 1e-13] {
+        for scale in [1e-12, 1.0, 1e12] {
+            // Equal columns, and columns whose norms differ by up to 1e8.
+            for spread in [0, 2] {
+                for _ in 0..20 {
+                    let basis = random(&mut rng, 12, 4, value);
+                    let weights = random(&mut rng, 4, 5, value);
+                    let extra = random(&mut rng, 12, 5, value);
+                    let mut sketch = mat_mul(&basis, &weights).unwrap();
+                    for column in 0..5 {
+                        let factor = T::from_real(scale * 10f64.powi(-spread * column));
+                        for row in 0..12 {
+                            let entry = sketch[[row, column as usize]]
+                                + T::from_real(noise) * extra[[row, column as usize]];
+                            sketch[[row, column as usize]] = factor * entry;
+                        }
+                    }
+                    let mut qr = IncrementalQr::new(columns(&sketch, 0..2)).unwrap();
+                    qr.append(&columns(&sketch, 2..5)).unwrap();
+                    kept += usize::from(qr.rank() == 5);
+
+                    let error = orthogonality_error(&qr.q());
+                    assert!(error < 1e-13, "noise {noise:e}, scale {scale:e}: {error:e}");
+                    let product = mat_mul(&qr.q(), &qr.r()).unwrap();
+                    let residual = matrix_subtract(&sketch, &product).unwrap();
+                    for (residual, column) in residual
+                        .as_col_major_slice()
+                        .chunks_exact(rows)
+                        .zip(sketch.as_col_major_slice().chunks_exact(rows))
+                    {
+                        // Dropped remainders are below the rank threshold.
+                        let bound = src_rank_tolerance(12, 5) * column_norm(column).unwrap();
+                        assert!(column_norm(residual).unwrap() <= 1.1 * bound);
+                    }
+                }
+            }
+        }
+    }
+    // The hard case is a small remainder that is kept.
+    assert!(kept > 400, "{kept}");
+}
+
+#[test]
+fn incremental_qr_stays_orthogonal_if_new_columns_are_nearly_dependent() {
+    block_appends_stay_orthogonal(|re, _| re);
+    block_appends_stay_orthogonal(Complex64::new);
+}
+
+/// Sketches with known dropped remainders: the estimate must not be below the
+/// one of the complete sketch, which a Householder QR without drops gives.
+fn estimate_covers_dropped_columns<T: IncrementalQrScalar>(value: fn(f64, f64) -> T) {
+    let (rows, width) = (40, 12);
+    let mut rng = StdRng::seed_from_u64(20250411);
+    for range in [5, 9, 11] {
+        for scale in [1e-12, 1.0, 1e12] {
+            let basis = random(&mut rng, rows, range, value);
+            let weights = random(&mut rng, range, width, value);
+            let extra = random(&mut rng, rows, width, value);
+            let mut sketch = mat_mul(&basis, &weights).unwrap();
+            for column in 0..width {
+                // Column norms from 1 to 1e-6. The columns after `range` get a
+                // remainder of up to 0.6 times the threshold.
+                let factor = scale * 10f64.powi(-2 * (column % 4) as i32);
+                let start = column * rows;
+                let norm = column_norm(&sketch.as_col_major_slice()[start..start + rows]).unwrap();
+                let size = column_norm(&extra.as_col_major_slice()[start..start + rows]).unwrap();
+                let remainder = if column < range { 0.0 } else { 0.6 };
+                let remainder = remainder * src_rank_tolerance(rows, column + 1) * norm / size;
+                for row in 0..rows {
+                    let entry =
+                        sketch[[row, column]] + T::from_real(remainder) * extra[[row, column]];
+                    sketch[[row, column]] = T::from_real(factor) * entry;
+                }
+            }
+            let mut qr = IncrementalQr::new(columns(&sketch, 0..3)).unwrap();
+            for start in (3..width).step_by(3) {
+                qr.append(&columns(&sketch, start..start + 3)).unwrap();
+            }
+            assert_eq!(qr.rank(), range);
+            let estimate = qr.error_estimate().unwrap();
+            let (_, complete) = factorize_backend(sketch.clone()).unwrap();
+            let complete = src_error_estimate(&complete).unwrap();
+            assert!((estimate.norm / complete.norm - 1.0).abs() < 1e-10);
+            assert!(
+                estimate.error >= complete.error,
+                "range {range}: {:e} is below {:e}",
+                estimate.error,
+                complete.error
+            );
+            // It is still small enough to stop an exhausted range.
+            assert!(estimate.error < 1e-10 * estimate.norm);
+        }
+    }
+}
+
+#[test]
+fn incremental_qr_estimate_covers_dropped_columns() {
+    estimate_covers_dropped_columns(|re, _| re);
+    estimate_covers_dropped_columns(Complex64::new);
+}
+
+#[test]
+fn incremental_qr_estimate_sees_a_missing_direction_after_a_drop() {
+    // Column 2 repeats column 0, but column 1 shows that a direction of size
+    // 0.1 is seen by one probe only: the range is not exhausted.
+    let sketch = [
+        1.0_f64, 0.0, 0.0, 0.0, 1.0, 0.1, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0,
+    ];
+    let mut qr =
+        IncrementalQr::new(Matrix::from_col_major_vec(4, 2, sketch[..8].to_vec())).unwrap();
+    qr.append(&Matrix::from_col_major_vec(4, 1, sketch[8..].to_vec()))
+        .unwrap();
+    assert_eq!(qr.rank(), 2);
+    let error = qr.error_estimate().unwrap().error;
+    // Only column 1 has a distance from the span of the others.
+    assert!((error - 0.1 / 3f64.sqrt()).abs() < 1e-10, "{error}");
 }

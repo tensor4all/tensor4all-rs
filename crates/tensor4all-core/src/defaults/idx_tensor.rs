@@ -7597,19 +7597,36 @@ impl TensorFactorizationLike for IdxTensor {
         &self,
         context: &ExecutionContext,
     ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
+        // Without the row count of the sketch, dropped columns are not covered.
+        match self.indices() {
+            [rank, width] if rank.dim() >= width.dim() => {
+                self.src_error_estimate_with_rows_in(rank.dim(), context)
+            }
+            _ => Err(FactorizeError::ComputationError(anyhow::anyhow!(
+                "SRC estimator requires a square R, got dimensions {:?}",
+                self.dims()
+            ))),
+        }
+    }
+
+    fn src_error_estimate_with_rows_in(
+        &self,
+        rows: usize,
+        context: &ExecutionContext,
+    ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
         self.validate_context(context)
             .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
         #[cfg(feature = "tenferro-cuda")]
         if matches!(context, ExecutionContext::Cuda(_)) {
-            return self.resident_src_error_estimate(context);
+            return self.resident_src_error_estimate(rows, context);
         }
         if context.is_global_default_cpu() {
-            return TensorFactorizationLike::src_error_estimate(self);
+            return self.src_error_estimate_on_host(rows);
         }
         match context {
-            ExecutionContext::Cpu(cpu) => self.host_src_error_estimate_general(Some(cpu)),
+            ExecutionContext::Cpu(cpu) => self.host_src_error_estimate_general(rows, Some(cpu)),
             #[cfg(feature = "tenferro-cuda")]
-            ExecutionContext::Cuda(_) => self.resident_src_error_estimate(context),
+            ExecutionContext::Cuda(_) => self.resident_src_error_estimate(rows, context),
             // INVARIANT: reachable only in the mixed configuration of
             // tensor4all-rs#869 (tensorbackend built with CUDA, core without).
             #[cfg(not(feature = "tenferro-cuda"))]
@@ -7622,6 +7639,19 @@ impl TensorFactorizationLike for IdxTensor {
 }
 
 impl IdxTensor {
+    /// SRC estimate on the process-global CPU context.
+    fn src_error_estimate_on_host(
+        &self,
+        rows: usize,
+    ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
+        match self.indices() {
+            [rank, width] if rank.dim() < width.dim() => {
+                self.host_src_error_estimate_general(rows, None)
+            }
+            _ => TensorFactorizationLike::src_error_estimate(self),
+        }
+    }
+
     /// Evaluate the SRC estimator for a restored host factor.
     ///
     /// `context` is the caller's CPU context, whose engine runs the estimator's
@@ -7629,22 +7659,35 @@ impl IdxTensor {
     /// caller CPU engine and takes the implicit route.
     fn host_src_error_estimate_general(
         &self,
+        rows: usize,
         context: Option<&CpuExecutionContext>,
     ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
         fn estimate<T>(
+            rows: usize,
             context: Option<&CpuExecutionContext>,
             matrix: &Matrix<T>,
         ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError>
         where
             T: tensor4all_tensorbackend::MatrixSolveScalar + num_complex::ComplexFloat,
         {
-            let result = match context {
-                Some(context) => context
-                    .with_session(|engine| {
-                        tensor4all_tensorbackend::src_error_estimate_general_in(engine, matrix)
+            let rows = (matrix.nrows() < matrix.ncols()).then_some(rows);
+            let result = match (context, rows) {
+                (Some(context), rows) => context
+                    .with_session(|engine| match rows {
+                        Some(rows) => {
+                            tensor4all_tensorbackend::src_error_estimate_rank_deficient_in(
+                                engine, matrix, rows,
+                            )
+                        }
+                        None => {
+                            tensor4all_tensorbackend::src_error_estimate_general_in(engine, matrix)
+                        }
                     })
                     .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?,
-                None => crate::implicit_route::src_error_estimate_general(matrix),
+                (None, Some(rows)) => {
+                    crate::implicit_route::src_error_estimate_rank_deficient(matrix, rows)
+                }
+                (None, None) => crate::implicit_route::src_error_estimate_general(matrix),
             };
             result.map_err(|error| FactorizeError::ComputationError(anyhow::anyhow!(error)))
         }
@@ -7664,7 +7707,7 @@ impl IdxTensor {
                 self.to_vec::<f64>()
                     .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?,
             );
-            estimate(context, &matrix)?
+            estimate(rows, context, &matrix)?
         } else if self.is_c64() {
             let matrix = Matrix::from_col_major_vec(
                 nrows,
@@ -7672,7 +7715,7 @@ impl IdxTensor {
                 self.to_vec::<Complex64>()
                     .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?,
             );
-            estimate(context, &matrix)?
+            estimate(rows, context, &matrix)?
         } else {
             return Err(FactorizeError::UnsupportedStorage(
                 "SRC adaptive estimation currently supports f64 and Complex64 QR factors",
@@ -7774,9 +7817,11 @@ impl IdxTensor {
             full_inner.runtime(),
             EngineRoute::Context(context),
             |session| {
+                // Every column is judged by its own norm, as on the CPU (#1968).
+                let unit = probe_growth::unit_columns(session, &full_inner, m, total_width)?;
                 session.rank_revealing_qr_with(
-                    &full_inner,
-                    &RankRevealingQrOptions::default().rtol(rank_tolerance),
+                    &unit,
+                    &RankRevealingQrOptions::default().atol(rank_tolerance),
                 )
             },
         )
@@ -7873,6 +7918,7 @@ impl IdxTensor {
     #[cfg(feature = "tenferro-cuda")]
     fn resident_src_error_estimate(
         &self,
+        rows: usize,
         context: &ExecutionContext,
     ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
         let indices = self.indices();
@@ -7884,7 +7930,7 @@ impl IdxTensor {
         }
         let nrows = indices[0].dim();
         let ncols = indices[1].dim();
-        if nrows != ncols {
+        if nrows > ncols {
             return Err(FactorizeError::ComputationError(anyhow::anyhow!(
                 "SRC estimator requires a square R, got {nrows}x{ncols}"
             )));
@@ -7918,7 +7964,7 @@ impl IdxTensor {
             .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
         let restored = Self::from_native(self.indices().to_vec(), host_native)
             .map_err(FactorizeError::ComputationError)?;
-        restored.host_src_error_estimate_general(None)
+        restored.host_src_error_estimate_general(rows, None)
     }
 
     /// Read the scalar integer rank returned by RRQR through its owning context.

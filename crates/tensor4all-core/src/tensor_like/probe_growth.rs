@@ -4,6 +4,7 @@
 use super::IncrementalQrState;
 use super::{FactorizeError, FactorizeResult};
 use crate::defaults::DynIndex;
+use crate::index_like::IndexLike;
 use crate::tensor_index::TensorIndex;
 use num_complex::Complex64;
 use tensor4all_tensorbackend::Matrix;
@@ -146,6 +147,30 @@ impl<T: TensorIndex> ProbeBatchGrowth<T> {
     /// ```
     pub fn left(&self) -> Option<&T> {
         self.left.as_ref()
+    }
+
+    /// Number of rows of the sketch, or `None` if the left factor lives in a
+    /// private update state that knows it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor, ProbeBatchGrowth, TensorFactorizationLike};
+    ///
+    /// let (row, batch) = (DynIndex::new_dyn(3), DynIndex::new_dyn(1));
+    /// let sketch = IdxTensor::from_dense(vec![row.clone(), batch.clone()], vec![1.0, 2.0, 2.0])?;
+    /// let growth = IdxTensor::grow_probe_batch(None, &sketch, &batch, &[row.clone()])?;
+    /// let factors = IdxTensor::finish_probe_batch(growth, &[row])?;
+    /// assert_eq!(ProbeBatchGrowth::from_factorization(factors).sketch_rows(), Some(3));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn sketch_rows(&self) -> Option<usize> {
+        if let Some(basis) = &self.session_basis {
+            return Some(basis.left.iter().map(IndexLike::dim).product());
+        }
+        let indices = self.left.as_ref()?.external_indices();
+        let rows = indices.iter().filter(|&index| *index != self.bond_index);
+        Some(rows.map(IndexLike::dim).product())
     }
 
     /// Convert a growth value whose left factor is materialized back into a

@@ -8,16 +8,28 @@ use crate::defaults::DynIndex;
 use crate::index_like::IndexLike;
 use crate::tensor_like::{
     Canonical, FactorizeAlg, FactorizeError, FactorizeResult, ProbeBatchGrowth,
-    TensorFactorizationLike,
+    TensorContractionLike, TensorFactorizationLike,
 };
 use crate::TensorElement;
 
-trait Sample: TensorElement + Copy {
+trait Sample:
+    TensorElement + Copy + std::ops::Mul<Output = Self> + std::ops::Sub<Output = Self>
+{
     fn sample(seed: usize) -> Self;
+    fn real(value: f64) -> Self;
+    fn size(self) -> f64;
     fn bits(values: Vec<Self>) -> Vec<(u64, u64)>;
 }
 
 impl Sample for f64 {
+    fn real(value: f64) -> Self {
+        value
+    }
+
+    fn size(self) -> f64 {
+        self.abs()
+    }
+
     fn sample(seed: usize) -> Self {
         ((seed * 7919 + 13) % 101) as f64 / 50.0 - 1.0
     }
@@ -28,6 +40,14 @@ impl Sample for f64 {
 }
 
 impl Sample for Complex64 {
+    fn real(value: f64) -> Self {
+        Self::new(value, 0.0)
+    }
+
+    fn size(self) -> f64 {
+        self.norm()
+    }
+
     fn sample(seed: usize) -> Self {
         Complex64::new(f64::sample(seed), f64::sample(seed + 31))
     }
@@ -228,4 +248,59 @@ fn deferred_growth_without_its_state_cannot_be_materialized() {
     assert!(state.is_some());
     let error = IdxTensor::finish_probe_batch(growth, &[row]).unwrap_err();
     assert!(matches!(error, FactorizeError::UnsupportedStorage(_)));
+}
+
+/// The CUDA route needs only operations that the CPU has too. It must keep the
+/// same columns as the session route: each is judged by its own norm (#1968).
+fn resident_route_keeps_small_independent_columns<T>()
+where
+    T: Sample + tensor4all_tensorbackend::StorageScalar,
+{
+    use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext, ExecutionContext};
+    let context = ExecutionContext::Cpu(std::sync::Arc::new(CpuExecutionContext::from_backend(
+        CpuBackend::new(),
+    )));
+    let (rows, width) = (6, 5);
+    let row = DynIndex::new_dyn(rows);
+    let batch = DynIndex::new_dyn(width);
+    let mut values: Vec<T> = (0..rows * width).map(T::sample).collect();
+    for i in 0..rows {
+        // Column 1 is far below the rounding error of the others, column 2 is
+        // zero, and column 3 repeats column 0.
+        values[rows + i] = values[rows + i] * T::real(1e-20);
+        values[2 * rows + i] = T::real(0.0);
+        values[3 * rows + i] = values[i] * T::real(3.0);
+    }
+    let indices = vec![row.clone(), batch.clone()];
+    let sketch = IdxTensor::from_dense_in(&context, indices, values).unwrap();
+    let left = std::slice::from_ref(&row);
+    let resident =
+        IdxTensor::resident_probe_batch_qr(None, &sketch, &batch, left, &context).unwrap();
+    let session =
+        IdxTensor::factorize_probe_batch_incremental_in(None, &sketch, &batch, left, &context)
+            .unwrap();
+    assert_eq!((resident.rank, session.rank), (3, 3));
+    let product = resident.left.contract_pair(&resident.right).unwrap();
+    let actual = product.to_vec::<T>().unwrap();
+    let expected = sketch.to_vec::<T>().unwrap();
+    for (actual, expected) in actual.chunks(rows).zip(expected.chunks(rows)) {
+        let norm = |values: &[T]| values.iter().map(|v| v.size().powi(2)).sum::<f64>().sqrt();
+        let difference: Vec<T> = actual.iter().zip(expected).map(|(&a, &b)| a - b).collect();
+        assert!(norm(&difference) <= 1e-12 * norm(expected));
+    }
+
+    // With the number of rows, every route estimates from the wide factor.
+    assert!(session.right.src_error_estimate_in(&context).is_err());
+    for right in [&resident.right, &session.right] {
+        let estimate = right
+            .src_error_estimate_with_rows_in(rows, &context)
+            .unwrap();
+        assert!(estimate.error.is_finite() && estimate.error > 0.0);
+    }
+}
+
+#[test]
+fn resident_route_keeps_small_independent_columns_for_both_scalars() {
+    resident_route_keeps_small_independent_columns::<f64>();
+    resident_route_keeps_small_independent_columns::<Complex64>();
 }
