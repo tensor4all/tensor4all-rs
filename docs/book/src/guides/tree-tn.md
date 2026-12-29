@@ -142,6 +142,9 @@ two-child kernel has no such admission and is charged at every size. The
 raw-centre sizes apply only where the core-based estimate holds a single point; a
 larger core-based estimate is kept as it is. This estimate is a sizing heuristic, not an
 RSS limit.
+`evaluate_candidates_typed` contracts no centre: where the raw kernels apply, its
+batches are sized by the same 32 MiB estimate of the message buffers alone,
+without the 256-point cap.
 Set `Some(n)` for a fixed positive point limit. You can submit a larger batch directly: temporary contraction
 buffers are released between internal batches. The input and result vectors
 still grow with the point count, and temporary memory depends on bond ranks.

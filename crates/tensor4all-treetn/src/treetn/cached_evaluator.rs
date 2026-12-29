@@ -855,6 +855,16 @@ impl ScalarKind {
             Self::C64 => "c64",
         }
     }
+
+    /// The bytes of one scalar in a kernel's typed buffers.
+    fn size_in_bytes(self) -> usize {
+        match self {
+            Self::F32 => std::mem::size_of::<f32>(),
+            Self::F64 => std::mem::size_of::<f64>(),
+            Self::C32 => std::mem::size_of::<Complex32>(),
+            Self::C64 => std::mem::size_of::<Complex64>(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -982,10 +992,14 @@ pub struct CachedEvaluatorOptions<V> {
     /// rows where the raw centre kernels read the core in place. The raw-centre
     /// sizes apply **only where the core-based estimate holds a single point**;
     /// every larger core-based estimate is kept as it is. This is a sizing
-    /// heuristic, not a bound on the total resident memory. `Some(n)` must be positive
-    /// and fixes the limit to `n`; `Some(usize::MAX)` processes the whole input
-    /// together and can require very large buffers. Input and returned scalars
-    /// still occupy O(number of points) memory.
+    /// heuristic, not a bound on the total resident memory.
+    /// [`TreeTNCachedEvaluator::evaluate_candidates_typed`] contracts no centre
+    /// core: where the raw message kernels apply, its batches are sized by the
+    /// 32 MiB estimate of the message buffers alone, without the 256-point cap.
+    /// `Some(n)` must be positive and fixes the limit to `n` on both paths;
+    /// `Some(usize::MAX)` processes the whole input together and can require very
+    /// large buffers. Input and returned scalars still occupy O(number of points)
+    /// memory.
     pub max_batch_points: Option<usize>,
     /// Maximum logical payload bytes the evaluator retains in its message
     /// caches, **as one total shared by all of its directed edges**.
@@ -5059,10 +5073,14 @@ where
         Self::note_message_cache_use(&mut self.message_cache_order, &directed_edge, cache, epoch);
         let retained_before = cache.logical_payload_bytes();
         let missing_slots = cache.get_or_compute_batch(&missing_keys, |request_keys| {
+            // The cache asks for a subsequence of `missing_keys` in their order,
+            // so one forward pass finds every key: a search per key is quadratic
+            // in the batch.
+            let mut remaining = missing_keys.iter().enumerate();
             request_keys
                 .iter()
                 .map(|request_key| {
-                    let index = missing_keys.iter().position(|key| key == request_key).ok_or_else(|| {
+                    let (index, _) = remaining.find(|(_, key)| *key == request_key).ok_or_else(|| {
                         anyhow::anyhow!(
                             "TreeTNCachedEvaluator::evaluate_batched: missing key not found in this call's batch"
                         )
@@ -7729,11 +7747,12 @@ where
 }
 
 /// The most bytes one internal batch may allocate for the per-point buffers of
-/// the centre route it takes. The batch size is derived from it, so a wide or
-/// asymmetric tree gets fewer points rather than more memory.
+/// the route it takes: the centre's on the flat path, the messages' on the
+/// candidate path. The batch size is derived from it, so a wide or asymmetric
+/// tree gets fewer points rather than more memory.
 const BATCH_POINT_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
-/// The most points one automatic batch may hold.
+/// The most points one automatic batch of the flat path may hold.
 const BATCH_POINT_MAX: usize = 256;
 
 /// The points one internal batch may hold so that `points x per_point_bytes`
@@ -7848,44 +7867,41 @@ where
                 .map(|(other, neighbour)| (dims[other], neighbour))
                 .collect();
             children.sort_by(|left, right| left.1.cmp(right.1));
-            let parent_dim = dims[parent];
             let child_dims: Vec<usize> = children.iter().map(|(dim, _)| *dim).collect();
-            let per_point = match child_dims.split_first() {
-                None => 0,
-                // One child: the message is that child's column.
-                Some((_, [])) => 0,
-                // Two children and three or more take different kernels, and only the
-                // arbitrary-degree one has a prepared-element admission.
-                Some((shared, rest)) => {
-                    let rows = rest
-                        .iter()
-                        .try_fold(parent_dim, |rows, dim| rows.checked_mul(*dim))
-                        .ok_or_else(|| anyhow::anyhow!("grouped message rows overflow usize"))?;
-                    let charged = rows.saturating_add(*shared);
-                    // The specialized three-bond kernel (`compute_branch_message_raw`
-                    // -> `grouped_branch_message_from_gemm`) gates on the arithmetic
-                    // threshold alone and always allocates its `parent x child_2` rows,
-                    // so the charge stays at every size.
-                    //
-                    // `multi_branch_message_contraction` (three or more children) does
-                    // reject the grouped route above `MULTI_BRANCH_MAX_PREPARED_ELEMENTS`
-                    // (`parent x product(children)`) and runs the flat kernel, which
-                    // allocates nothing beyond its output - already charged by the
-                    // message-column term. Above the cap that orientation therefore
-                    // contributes nothing.
-                    if rest.len() >= 2
-                        && rows.saturating_mul(*shared) > MULTI_BRANCH_MAX_PREPARED_ELEMENTS
-                    {
-                        0
-                    } else {
-                        charged
-                    }
-                }
-            };
-            worst = worst.max(per_point);
+            worst = worst.max(grouped_message_scalars(dims[parent], &child_dims)?);
         }
     }
     Ok(worst)
+}
+
+/// The scalars one point adds to the grouped GEMM of a message with bond
+/// `parent_dim` from a node whose children, in the rooted plan's order, have
+/// bonds `child_dims`: the rows of its intermediate plus the shared child column.
+fn grouped_message_scalars(parent_dim: usize, child_dims: &[usize]) -> Result<usize> {
+    let (shared, rest) = match child_dims.split_first() {
+        // No child, or one child: the message is that child's column.
+        None | Some((_, [])) => return Ok(0),
+        Some(split) => split,
+    };
+    let rows = rest
+        .iter()
+        .try_fold(parent_dim, |rows, dim| rows.checked_mul(*dim))
+        .ok_or_else(|| anyhow::anyhow!("grouped message rows overflow usize"))?;
+    // The specialized three-bond kernel (`compute_branch_message_raw_typed` ->
+    // `grouped_branch_message_from_gemm`) gates on the arithmetic threshold
+    // alone and always allocates its `parent x child_2` rows, so the charge
+    // stays at every size.
+    //
+    // `multi_branch_message_contraction` (three or more children) does reject
+    // the grouped route above `MULTI_BRANCH_MAX_PREPARED_ELEMENTS`
+    // (`parent x product(children)`) and runs the flat kernel, which allocates
+    // nothing beyond its output - already charged by the message-column term.
+    // Above the cap that orientation therefore contributes nothing.
+    if rest.len() >= 2 && rows.saturating_mul(*shared) > MULTI_BRANCH_MAX_PREPARED_ELEMENTS {
+        Ok(0)
+    } else {
+        Ok(rows.saturating_add(*shared))
+    }
 }
 
 /// The dimension of the bond between two adjacent nodes.

@@ -304,8 +304,9 @@ where
     /// its own. Candidate messages are admitted like any other, so a large
     /// candidate request **can evict pivot messages** that later calls would
     /// have reused; keep requests chunked when that reuse matters. Messages
-    /// are computed in internal batches of at most the evaluator's batch
-    /// point limit ([`CachedEvaluatorOptions::max_batch_points`]).
+    /// are computed in internal batches that hold as many candidates as a
+    /// 32 MiB estimate of the batch's message buffers allows, or at most
+    /// [`CachedEvaluatorOptions::max_batch_points`] when that is set.
     ///
     /// # Errors
     ///
@@ -731,6 +732,57 @@ where
         Ok(bond.dim())
     }
 
+    /// The most of `requested` candidates whose messages from `from` toward its
+    /// parent in `plan` one internal batch computes together.
+    ///
+    /// The flat limit charges a point what the centre contraction allocates; no
+    /// candidate message reaches a centre. One candidate holds a column on every
+    /// directed edge behind `from`, and at one node at a time the rows of a
+    /// grouped branch GEMM, so the batch is sized to keep those within
+    /// [`BATCH_POINT_BUDGET_BYTES`]. The flat limit stays when it already holds
+    /// the request, when the caller set `max_batch_points`, when the messages
+    /// take the generic path (which stacks a core slice per point), and as a
+    /// lower bound.
+    ///
+    /// Reads `self.raw_messages`, which the caller sets for this direction first.
+    pub(super) fn candidate_batch_limit(
+        &self,
+        plan: &RootedMessagePlan<V>,
+        from: &V,
+        requested: usize,
+    ) -> Result<usize> {
+        let flat_limit = self.batch_point_limit.max(1);
+        if requested <= flat_limit || self.options.max_batch_points.is_some() || !self.raw_messages
+        {
+            return Ok(flat_limit);
+        }
+        let (mut columns, mut grouped) = (0usize, 0usize);
+        let mut pending = vec![from];
+        while let Some(node) = pending.pop() {
+            let parent = plan
+                .parent
+                .get(node)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("TreeTNCachedEvaluator: candidate node {node:?} has no parent")
+                })?;
+            let parent_dim = self.candidate_bond_dim(node, parent)?;
+            let children = plan.children.get(node).map_or(&[][..], Vec::as_slice);
+            let child_dims = children
+                .iter()
+                .map(|child| self.candidate_bond_dim(child, node))
+                .collect::<Result<Vec<_>>>()?;
+            columns = columns.saturating_add(parent_dim);
+            grouped = grouped.max(grouped_message_scalars(parent_dim, &child_dims)?);
+            pending.extend(children);
+        }
+        let candidate_bytes = columns
+            .saturating_mul(std::mem::size_of::<CachedScalar>())
+            .saturating_add(grouped.saturating_mul(self.tree_scalar_kind()?.size_in_bytes()))
+            .max(1);
+        Ok((BATCH_POINT_BUDGET_BYTES / candidate_bytes).max(flat_limit))
+    }
+
     /// The directed message `from -> to` of each selected candidate of `own`,
     /// bond-fastest, one column per entry of `selected`.
     ///
@@ -763,7 +815,7 @@ where
             template[site] = value;
         }
         let directed = (from.clone(), to.clone());
-        let chunk_len = self.batch_point_limit.max(1);
+        let chunk_len = self.candidate_batch_limit(&plan, from, selected.len())?;
         let mut columns = Vec::with_capacity(bond_dim.saturating_mul(selected.len()));
         let mut data = Vec::with_capacity(n_indices * chunk_len.min(selected.len()));
         for chunk in selected.chunks(chunk_len) {
