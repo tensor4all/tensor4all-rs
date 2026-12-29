@@ -370,12 +370,27 @@ where
     let final_svd = src_options.final_svd;
     let mut cancellation = Cancellation::new(terms.len());
     let fixed_options = SrcOptions::fixed().with_final_svd(final_svd);
+    // The projected rows bound the suffix side of each cut. A fixed
+    // sketch must also fit the physical space on its unprojected side.
+    let mut prefix_dimension = 1_usize;
+    let prefix_dimensions: Vec<_> = outputs
+        .iter()
+        .take(last)
+        .map(|site| {
+            for index in site {
+                prefix_dimension = prefix_dimension.saturating_mul(index.dim());
+            }
+            prefix_dimension
+        })
+        .collect();
     let last_maximum_width = maximum_site_width(
         max_bond_dim,
         product_dim(&outputs[last])?,
-        *cut_dimensions
+        cut_dimensions
             .last()
-            .ok_or_else(|| anyhow::anyhow!("contract_src: chain has no internal cut"))?,
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("contract_src: chain has no internal cut"))?
+            .min(prefix_dimensions[last - 1]),
         &fixed_options,
     );
     if last_maximum_width == 0 {
@@ -438,7 +453,7 @@ where
             .ok_or_else(|| {
                 anyhow::anyhow!("contract_src: site {site} sketch row dimension overflow")
             })?;
-        let cut_dimension = cut_dimensions[site - 1].max(cut_dimensions[site]);
+        let cut_dimension = cut_dimensions[site - 1].min(prefix_dimensions[site - 1]);
         let site_max_width =
             maximum_site_width(max_bond_dim, row_dim, cut_dimension, &fixed_options);
         if site_max_width == 0 {
