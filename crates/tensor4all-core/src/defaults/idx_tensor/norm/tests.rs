@@ -197,3 +197,33 @@ fn isapprox_counts_small_differences() {
         .isapprox(&zero, 1.0 + 2.0 * (distance - 1.0), 0.0)
         .unwrap());
 }
+
+/// The distance `sqrt(2) * tiniest` rounds to `tiniest` as an `f64`.
+#[test]
+fn isapprox_does_not_round_subnormal_distances() {
+    let tiniest = f64::from_bits(1);
+    let index = DynIndex::new_dyn(3);
+    let tensor = |data: [f64; 3]| IdxTensor::from_dense(vec![index.clone()], data.to_vec());
+    let approx = |lhs: [f64; 3], rhs: [f64; 3], atol: f64, rtol: f64| {
+        let (lhs, rhs) = (tensor(lhs).unwrap(), tensor(rhs).unwrap());
+        lhs.isapprox(&rhs, atol, rtol).unwrap()
+    };
+    let (small, zero) = ([tiniest, tiniest, 0.0], [0.0; 3]);
+    assert!(!approx(small, zero, tiniest, 0.0));
+    assert!(approx(small, zero, 2.0 * tiniest, 0.0));
+    assert!(approx([tiniest, 0.0, 0.0], zero, tiniest, 0.0));
+
+    // The same distance relative to a norm of 1.
+    let (lhs, rhs) = ([tiniest, tiniest, 1.0], [0.0, 0.0, 1.0]);
+    assert!(!approx(lhs, rhs, 0.0, tiniest));
+    assert!(approx(lhs, rhs, 0.0, 2.0 * tiniest));
+
+    // Tolerances and norms at opposite ends of the range.
+    let huge = 2.0_f64.powi(1023);
+    assert!(approx(small, zero, f64::MAX, 0.0));
+    assert!(!approx([huge, 0.0, 0.0], zero, tiniest, tiniest));
+    assert!(approx([huge, 0.0, 0.0], zero, huge, 0.0));
+    assert!(approx([huge, 0.0, 0.0], zero, 0.0, 1.0));
+    assert!(!approx([huge, 0.0, 0.0], zero, 0.0, 1.0 - f64::EPSILON));
+    assert!(approx([huge, tiniest, 0.0], [huge, 0.0, 0.0], 0.0, tiniest));
+}

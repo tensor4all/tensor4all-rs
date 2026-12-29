@@ -5998,9 +5998,12 @@ impl IdxTensor {
     ///
     /// For real tensors: sum of squares of all elements.
     /// For complex tensors: sum of `|z|²` over the compact payload.
-    /// The reduction promotes source values to `f64` before squaring. Its
-    /// relative error is a few units of roundoff for any number and order of the
-    /// entries. Values whose squares overflow or underflow are scaled first.
+    /// The reduction promotes source values to `f64` before squaring and
+    /// compensates the rounding errors of the sum, so that small entries of a
+    /// large tensor are not lost. Tests of up to 65537 entries, with large entries
+    /// first, last and scattered, bound the relative error by `8 * f64::EPSILON`.
+    /// Values whose squares overflow or underflow are scaled first. A subnormal
+    /// result is also rounded to the spacing of subnormal numbers.
     ///
     /// # Errors
     /// Returns [`IdxTensorError`] when storage/materialization or scalar
@@ -6527,7 +6530,7 @@ impl IdxTensor {
         } else if atol == 0.0 || diff.infinite {
             false
         } else {
-            diff.norm() <= atol
+            diff.is_at_most(atol)
         };
         let relative_ok = if rtol == 0.0 || diff.is_zero() {
             diff.is_zero()
@@ -6537,7 +6540,7 @@ impl IdxTensor {
             true
         } else {
             // Relative to the larger of the two norms.
-            diff.ratio_to(&lhs_norm).min(diff.ratio_to(&rhs_norm)) <= rtol
+            diff.is_at_most_times(rtol, &lhs_norm) || diff.is_at_most_times(rtol, &rhs_norm)
         };
         Ok(absolute_ok || relative_ok)
     }

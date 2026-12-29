@@ -1,8 +1,11 @@
 //! Sums of squares for the Frobenius norm and the approximate comparison.
 //!
 //! Adding the squares one by one loses the small entries of a large tensor
-//! (#1973). Here the relative error of a sum is a few units of roundoff for any
-//! number and order of the entries.
+//! (#1973). Here the sum carries its rounding errors along. The tests, with up to
+//! 100000 terms in different orders, bound the relative error by
+//! `8 * f64::EPSILON`. This is not a bound for every length: the compensation has
+//! an error of second order in the roundoff that grows with the number of terms,
+//! and a subnormal result is rounded once more.
 
 use num_complex::Complex64;
 use tensor4all_tensorbackend::StorageScalar;
@@ -12,8 +15,9 @@ use tensor4all_tensorbackend::StorageScalar;
 /// `docs/experiments/2026-12-29-1973-norm-summation.md`.
 const BLOCK_COMPONENTS: usize = 64;
 
-/// A sum that carries its rounding error along (Knuth's two-sum), so that its
-/// own relative error does not grow with the number of nonnegative terms.
+/// A sum that carries its rounding error along (Knuth's two-sum), so that for
+/// nonnegative terms only an error of second order in the roundoff grows with
+/// their number.
 #[derive(Clone, Copy, Debug, Default)]
 struct CompensatedSum {
     sum: f64,
@@ -252,10 +256,30 @@ impl Lassq {
         }
     }
 
-    /// This norm divided by `reference`, for two finite sums that are not both
-    /// zero. Unlike the norms themselves, neither factor overflows needlessly.
-    pub(super) fn ratio_to(&self, reference: &Self) -> f64 {
-        (self.scale / reference.scale) * (self.sumsq.value() / reference.sumsq.value()).sqrt()
+    /// Whether this finite, nonzero norm is at most `bound`, for `bound > 0`.
+    pub(super) fn is_at_most(&self, bound: f64) -> bool {
+        self.sumsq.value().sqrt() <= self.in_own_scale(bound, 1.0)
+    }
+
+    /// Whether this finite, nonzero norm is at most `factor` times the finite
+    /// norm `reference`, for `factor > 0`.
+    pub(super) fn is_at_most_times(&self, factor: f64, reference: &Self) -> bool {
+        (self.sumsq.value() / reference.sumsq.value()).sqrt()
+            <= self.in_own_scale(factor, reference.scale)
+    }
+
+    /// `factor * scale / self.scale`, for a `scale` that is a power of two or zero.
+    ///
+    /// Comparing in this scale avoids rounding a small norm to a subnormal number.
+    /// The result is exact unless it leaves the normal range, where it is far
+    /// above or below every value it is compared with.
+    fn in_own_scale(&self, factor: f64, scale: f64) -> f64 {
+        // The order keeps a subnormal `factor` exact when `scale >= self.scale`.
+        if scale >= 1.0 {
+            factor * scale / self.scale
+        } else {
+            factor * (scale / self.scale)
+        }
     }
 }
 

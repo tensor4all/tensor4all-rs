@@ -159,8 +159,8 @@ refusal is typed and names the served domain, and the tests assert it.
 
 `norm`/`norm_squared` were deferred here and landed in §4.5 with their own entry points and evidence. They
 were *algebraically* derivable from `inner_product_on_session` plus a square root, but that is not numerical
-parity: the compatibility route uses a scaled accumulator, and a derived value would not necessarily round
-the same way. §4.5 records what the accumulator does and does not make observable through this API.
+parity: the compatibility route uses its own accurate reduction, and a derived value would not necessarily round
+the same way. §4.5 records what that reduction does and does not make observable through this API.
 
 Evidence for slice 3 (`crates/tensor4all-core/tests/f1_session_sum.rs`, 5 tests): parity with
 `IdxTensor::sum` and with an input-data sum independent of it, for a `from_dense` operand, a fresh
@@ -240,14 +240,17 @@ diagnostic.
 
 ## 4.5 Slice 6: `norm_squared` and `norm` (delivered after slice 5)
 
-`norm_squared_on_session` and `norm_on_session` compute the compatibility route's values, using its own
-scaled accumulator (`Lassq`) over the values the session materialized, so the two routes agree exactly -
-including on fixtures whose direct squares underflow or overflow. The session's part is the materialization:
+`norm_squared_on_session` and `norm_on_session` compute the compatibility route's values, using the
+same reduction (`dense_norm`) over the values the session materialized. It adds the squares in blocks with
+compensation, and scales the values by a power of two first when their squares overflow or risk underflow.
+The two routes agree exactly on contiguous operands, including on fixtures whose direct squares underflow or
+overflow. A non-contiguous operand is materialized by the session but visited in place by the compatibility
+route (`visited_norm`), so there the last bits can differ. The session's part is the materialization:
 the operand is adapted and materialized on the caller's session instead of through the compatibility route.
 
-`norm_squared` squares the accumulator's norm, so it returns zero or infinity
-when the squared result is outside `f64`'s range. `norm` finishes the same
-accumulator directly, preserving representable norms such as `1e-200` and
+`norm_squared` squares the reduction's norm, so it returns zero or infinity
+when the squared result is outside `f64`'s range. `norm` returns the same
+reduction's norm directly, preserving representable norms such as `1e-200` and
 `1e200`. Both the compatibility and session routes follow this distinction;
 `norm` must not be implemented by squaring and then taking a square root.
 Errors from the session norm carry `norm_on_session` as their operation name.
@@ -259,8 +262,8 @@ slices.
 
 Evidence (`crates/tensor4all-core/tests/f1_session_norm.rs`): exact parity with `norm_squared` and
 `norm` for `f64` and `c64` dense operands, plus independently known results (`[3, 4]` and `[3 + 4i]` both 25);
-**a discriminating fixture**: for `[1.0, 1.0]` the accumulator squares `sqrt(2)`, which is not exactly the
-naive sum `2`, and the session route reproduces the accumulator's value while sixteen copies of `1e-162` -
+**a discriminating fixture**: for `[1.0, 1.0]` the reduction squares `sqrt(2)`, which is not exactly the
+naive sum `2`, and the session route reproduces the reduction's value while sixteen copies of `1e-162` -
 whose individual squares underflow - give a representable non-zero result, so this is not a comparison
 between two implementations that both sum squares; representation and nonfinite coverage: a fresh
 `from_storage` operand, rank-zero real and complex operands, an empty payload, a zero-length axis, a
