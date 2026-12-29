@@ -73,15 +73,17 @@ pub use any_scalar::{BackendScalar, ScalarTensorElement, ScalarValue};
 #[cfg(feature = "global-defaults")]
 pub use backend::{
     full_piv_lu_backend, full_piv_lu_matrix, full_piv_lu_matrix_owned, qr_backend, solve_backend,
-    solve_matrix, solve_matrix_owned, src_error_estimate, src_error_estimate_general, svd_backend,
-    triangular_solve_backend, triangular_solve_matrix, triangular_solve_matrix_owned,
+    solve_matrix, solve_matrix_owned, src_error_estimate, src_error_estimate_general,
+    src_error_estimate_rank_deficient, svd_backend, triangular_solve_backend,
+    triangular_solve_matrix, triangular_solve_matrix_owned,
 };
 #[cfg(feature = "explicit-context")]
 pub use backend::{
     full_piv_lu_matrix_in, qr_backend_in, solve_matrix_in, src_error_estimate_general_in,
-    src_error_estimate_updated_in, svd_backend_in, triangular_solve_matrix_in, BackendLinalgError,
-    BackendLinalgScalar, FullPivLuMatrixResult, FullPivLuResult, FullPivLuScalar,
-    MatrixSolveScalar, MatrixTriangularSolveScalar, SrcErrorEstimate, SvdResult,
+    src_error_estimate_rank_deficient_in, src_error_estimate_updated_in, svd_backend_in,
+    triangular_solve_matrix_in, BackendLinalgError, BackendLinalgScalar, FullPivLuMatrixResult,
+    FullPivLuResult, FullPivLuScalar, MatrixSolveScalar, MatrixTriangularSolveScalar,
+    SrcErrorEstimate, SvdResult,
 };
 #[cfg(feature = "explicit-context")]
 pub use capped_full_piv_lu::{capped_full_piv_lu, CappedFullPivLu, CappedFullPivLuScalar};
