@@ -503,7 +503,51 @@ struct BranchMessageBatch<'a, T> {
     raw: &'a [T],
     physical_values: &'a [usize],
     child1_columns: &'a [T],
+    /// The child-1 message of every point: equal ids name equal columns.
+    child1_assignments: &'a [usize],
     child2_columns: &'a [T],
+}
+
+/// The distinct first-child messages of one physical group.
+///
+/// The first fold of a branch message depends on a point only through its
+/// physical value and its first child's message, so the group's GEMM needs one
+/// column per distinct pair, however many points share it.
+struct SharedPrefixes {
+    /// One point per distinct message, in first-seen order: the GEMM's columns.
+    representatives: Vec<usize>,
+    /// The GEMM column of each of the group's points, in the group's order.
+    column_of_point: Vec<usize>,
+}
+
+impl SharedPrefixes {
+    /// Numbers the distinct `assignments` of the group's `points`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `assignments` holds no entry for one of `points`.
+    fn new(points: &[usize], assignments: &[usize]) -> Result<Self> {
+        let mut columns = FxHashMap::<usize, usize>::default();
+        let mut representatives = Vec::new();
+        let column_of_point = points
+            .iter()
+            .map(|&point| {
+                let assignment = *assignments.get(point).ok_or_else(|| {
+                    anyhow::anyhow!("branch point {point} has no first-child assignment")
+                })?;
+                Ok(*columns.entry(assignment).or_insert_with(|| {
+                    representatives.push(point);
+                    representatives.len() - 1
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        #[cfg(test)]
+        BRANCH_PREFIX_COLUMNS.set(BRANCH_PREFIX_COLUMNS.get() + representatives.len());
+        Ok(Self {
+            representatives,
+            column_of_point,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3767,11 +3811,13 @@ where
     }
 
     /// Runs the common grouped branch reduction when each physical group can
-    /// obtain its already-prepared left operand through `group_gemm`.
+    /// obtain its already-prepared left operand through `group_gemm`, which is
+    /// given one point per distinct child-1 message of the group.
     fn grouped_branch_message_from_gemm<T, F>(
         spec: BranchContractionSpec,
         physical_values: &[usize],
         child1_columns: &[T],
+        child1_assignments: &[usize],
         child2_columns: &[T],
         mut group_gemm: F,
     ) -> Result<Vec<T>>
@@ -3831,7 +3877,9 @@ where
         for (physical_value, points) in groups {
             #[cfg(feature = "diagnostics")]
             let matmul_start = std::time::Instant::now();
-            let intermediate = group_gemm(physical_value, &points)?;
+            let prefixes = SharedPrefixes::new(&points, child1_assignments)?;
+            let columns = prefixes.representatives.len();
+            let intermediate = group_gemm(physical_value, &prefixes.representatives)?;
             #[cfg(feature = "diagnostics")]
             {
                 contraction_diagnostics::add(
@@ -3846,12 +3894,12 @@ where
                 .checked_mul(spec.child_dim_2)
                 .ok_or_else(|| anyhow::anyhow!("branch GEMM row count overflows usize"))?;
             anyhow::ensure!(
-                intermediate.nrows() == expected_rows && intermediate.ncols() == points.len(),
+                intermediate.nrows() == expected_rows && intermediate.ncols() == columns,
                 "branch GEMM returned shape {}x{}, expected {}x{}",
                 intermediate.nrows(),
                 intermediate.ncols(),
                 expected_rows,
-                points.len()
+                columns
             );
             let intermediate = intermediate.as_col_major_slice();
 
@@ -3859,7 +3907,7 @@ where
             // prepared representation changes ownership and reuse only.
             #[cfg(feature = "diagnostics")]
             let accumulate_start = std::time::Instant::now();
-            for (column, &point) in points.iter().enumerate() {
+            for (&column, &point) in prefixes.column_of_point.iter().zip(&points) {
                 let column_base = column * spec.parent_dim * spec.child_dim_2;
                 let destination = point * spec.parent_dim;
                 for c2 in 0..spec.child_dim_2 {
@@ -3897,6 +3945,7 @@ where
             raw,
             physical_values,
             child1_columns,
+            child1_assignments,
             child2_columns,
         } = batch;
         let scalar_work = spec
@@ -3927,6 +3976,7 @@ where
             spec,
             physical_values,
             child1_columns,
+            child1_assignments,
             child2_columns,
             |physical_value, points| {
                 let key = (node.clone(), parent.clone(), physical_value, scalar_kind);
@@ -4395,6 +4445,7 @@ where
                 child_1_values.len() + child_2_values.len(),
             );
         }
+        let child_1_assignments = point_assignments(points, child_1_assignment_batch, context)?;
         let result = with_host_values::<T, _>(tensor, |raw| {
             Self::grouped_branch_message_contraction_cached(
                 route,
@@ -4407,6 +4458,7 @@ where
                     raw,
                     physical_values: &physical_values,
                     child1_columns: &child_1_values,
+                    child1_assignments: &child_1_assignments,
                     child2_columns: &child_2_values,
                 },
             )
@@ -4674,8 +4726,27 @@ where
             child_columns.push(columns);
         }
 
+        // `children` has at least three entries here.
+        let first_child_batch = assignment_batches.get(&children[0]).ok_or_else(|| {
+            anyhow::anyhow!(
+                "TreeTNCachedEvaluator::try_compute_multi_branch_message_raw: missing assignment batch for child {:?}",
+                children[0]
+            )
+        })?;
+        let first_assignments = point_assignments(
+            points,
+            first_child_batch,
+            "TreeTNCachedEvaluator::try_compute_multi_branch_message_raw child",
+        )?;
         let result = with_host_values::<T, _>(tensor, |raw| {
-            multi_branch_message_contraction(route, &spec, raw, &physical_values, &child_columns)
+            multi_branch_message_contraction(
+                route,
+                &spec,
+                raw,
+                &physical_values,
+                &child_columns,
+                &first_assignments,
+            )
         })?;
         Ok(Some(result))
     }
@@ -6189,6 +6260,9 @@ thread_local! {
     /// instead of a batch that assignment deduplication collapsed.
     static MULTI_BRANCH_GROUPED_COLUMNS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// GEMM columns the grouped branch kernels asked for in their first fold,
+    /// summed over physical groups and calls.
+    static BRANCH_PREFIX_COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -7134,9 +7208,9 @@ where
 /// folding the first child with a shared GEMM.
 ///
 /// Every point in a physical group multiplies the *same* slice of the node's
-/// tensor, so that slice is prepared once and all of the group's first-child
-/// columns are folded into it in a single matrix multiplication. The
-/// remaining children differ per point already after that step, so they are
+/// tensor, so that slice is prepared once and the group's distinct first-child
+/// columns ([`SharedPrefixes`], by the ids in `first_assignments`) are folded
+/// into it in a single matrix multiplication. The remaining children are
 /// folded per point by [`fold_multi_branch_children`] -- the same two-stage
 /// shape the two-child kernel uses, generalized by choosing a layout in which
 /// every later fold reduces the slowest remaining axis.
@@ -7151,6 +7225,7 @@ fn grouped_multi_branch_message_contraction<T>(
     raw: &[T],
     physical_values: &[usize],
     child_columns: &[Vec<T>],
+    first_assignments: &[usize],
 ) -> Result<Vec<T>>
 where
     T: BlasMul + Copy + Default + std::ops::AddAssign + std::ops::Mul<Output = T>,
@@ -7179,8 +7254,10 @@ where
         #[cfg(feature = "diagnostics")]
         let setup_started = std::time::Instant::now();
         let left = prepare_multi_branch_slice(spec, raw, physical_value)?;
-        let mut right = Vec::with_capacity(first_dim * points.len());
-        for &point in &points {
+        let prefixes = SharedPrefixes::new(&points, first_assignments)?;
+        let columns = prefixes.representatives.len();
+        let mut right = Vec::with_capacity(first_dim * columns);
+        for &point in &prefixes.representatives {
             let start = point
                 .checked_mul(first_dim)
                 .ok_or_else(|| anyhow::anyhow!("multi-branch child offset overflows usize"))?;
@@ -7202,7 +7279,7 @@ where
         let matmul_started = std::time::Instant::now();
         let intermediate = route.mat_mul_owned(
             Matrix::from_col_major_vec(rows, first_dim, left),
-            Matrix::from_col_major_vec(first_dim, points.len(), right),
+            Matrix::from_col_major_vec(first_dim, columns, right),
         )?;
         #[cfg(feature = "diagnostics")]
         diagnostics::record_kernel(diagnostics::KernelDiagnostics {
@@ -7213,7 +7290,7 @@ where
         #[cfg(feature = "diagnostics")]
         let accumulate_started = std::time::Instant::now();
         let intermediate = intermediate.as_col_major_slice();
-        for (column, &point) in points.iter().enumerate() {
+        for (&column, &point) in prefixes.column_of_point.iter().zip(&points) {
             let start = column * rows;
             let folded = fold_multi_branch_children(
                 spec,
@@ -7259,6 +7336,7 @@ fn multi_branch_message_contraction<T>(
     raw: &[T],
     physical_values: &[usize],
     child_columns: &[Vec<T>],
+    first_assignments: &[usize],
 ) -> Result<Vec<T>>
 where
     T: BlasMul + Copy + Default + std::ops::AddAssign + std::ops::Mul<Output = T>,
@@ -7279,7 +7357,14 @@ where
     }
     #[cfg(test)]
     record_multi_branch_route(true, physical_values.len());
-    grouped_multi_branch_message_contraction(route, spec, raw, physical_values, child_columns)
+    grouped_multi_branch_message_contraction(
+        route,
+        spec,
+        raw,
+        physical_values,
+        child_columns,
+        first_assignments,
+    )
 }
 
 /// The chain message of every point, one point at a time: `output[point][parent] = sum over child of
@@ -7970,6 +8055,26 @@ fn tensor_scalar_kind(tensor: &IdxTensor) -> Result<ScalarKind> {
             tensor.storage_kind()
         )
     }
+}
+
+/// The assignment of `assignment_batch` each of `points` reads.
+fn point_assignments(
+    points: &[usize],
+    assignment_batch: &AssignmentBatch,
+    context: &str,
+) -> Result<Vec<usize>> {
+    points
+        .iter()
+        .map(|&point| {
+            assignment_batch
+                .point_to_assignment
+                .get(point)
+                .copied()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{context}: missing child assignment for point {point}")
+                })
+        })
+        .collect()
 }
 
 /// Gather only the requested message columns while borrowing tensor-backed

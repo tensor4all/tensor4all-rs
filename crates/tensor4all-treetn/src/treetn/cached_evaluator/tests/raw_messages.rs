@@ -917,6 +917,7 @@ fn multi_branch_grouped_and_flat_routes_agree() {
         &raw,
         &physical_values,
         &child_columns,
+        &[0, 1, 2, 3],
     )
     .unwrap();
 
