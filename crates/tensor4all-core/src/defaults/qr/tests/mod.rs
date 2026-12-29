@@ -412,63 +412,52 @@ fn resident_row_norms_scales_per_row_and_rejects_non_finite_entries() {
             .constant_from(tenferro::Tensor::from_vec_col_major(vec![k, n], values).unwrap())
             .unwrap()
     };
+    let resident_select = |t: &EagerTensor, k: usize, rtol: f64| {
+        let parts = resident_row_norms(t, k, &context)?;
+        retained_rows_from_scaled_parts(&parts, rtol)
+    };
 
     // Overflowing unscaled squares: `diag(1e155, 1e150)`.
-    let norms = resident_row_norms(
-        &eager_f64(2, 2, vec![1.0e155, 0.0, 0.0, 1.0e150]),
-        2,
-        &context,
-    )
-    .unwrap();
     assert_eq!(
-        retained_rows_from_row_norms(&norms, 1.0e-15).unwrap(),
+        resident_select(
+            &eager_f64(2, 2, vec![1.0e155, 0.0, 0.0, 1.0e150]),
+            2,
+            1.0e-15
+        )
+        .unwrap(),
         vec![0, 1]
     );
 
     // Wide dynamic range: `diag(1e100, 1e-100)` at `rtol = 1e-201` vs `1e-199`.
-    let norms = resident_row_norms(
-        &eager_f64(2, 2, vec![1.0e100, 0.0, 0.0, 1.0e-100]),
-        2,
-        &context,
-    )
-    .unwrap();
-    assert_eq!(
-        retained_rows_from_row_norms(&norms, 1.0e-201).unwrap(),
-        vec![0, 1]
-    );
-    assert_eq!(
-        retained_rows_from_row_norms(&norms, 1.0e-199).unwrap(),
-        vec![0]
-    );
+    let wide = eager_f64(2, 2, vec![1.0e100, 0.0, 0.0, 1.0e-100]);
+    assert_eq!(resident_select(&wide, 2, 1.0e-201).unwrap(), vec![0, 1]);
+    assert_eq!(resident_select(&wide, 2, 1.0e-199).unwrap(), vec![0]);
 
     // Finite complex components whose `hypot` overflows `f64::MAX`.
     let huge = Complex64::new(1.3e308, 1.3e308);
     let zero = Complex64::new(0.0, 0.0);
-    let norms = resident_row_norms(
-        &eager_c64(2, 2, vec![huge, zero, zero, Complex64::new(1.3e300, 0.0)]),
-        2,
-        &context,
-    )
-    .unwrap();
     assert_eq!(
-        retained_rows_from_row_norms(&norms, 1.0e-15).unwrap(),
+        resident_select(
+            &eager_c64(2, 2, vec![huge, zero, zero, Complex64::new(1.3e300, 0.0)]),
+            2,
+            1.0e-15,
+        )
+        .unwrap(),
         vec![0, 1]
     );
-    let norms = resident_row_norms(
-        &eager_c64(2, 2, vec![huge, zero, zero, Complex64::new(1.3e290, 0.0)]),
-        2,
-        &context,
-    )
-    .unwrap();
     assert_eq!(
-        retained_rows_from_row_norms(&norms, 1.0e-15).unwrap(),
+        resident_select(
+            &eager_c64(2, 2, vec![huge, zero, zero, Complex64::new(1.3e290, 0.0)]),
+            2,
+            1.0e-15,
+        )
+        .unwrap(),
         vec![0]
     );
 
     // All-zero matrix keeps row 0.
-    let norms = resident_row_norms(&eager_f64(2, 2, vec![0.0; 4]), 2, &context).unwrap();
     assert_eq!(
-        retained_rows_from_row_norms(&norms, 1.0e-15).unwrap(),
+        resident_select(&eager_f64(2, 2, vec![0.0; 4]), 2, 1.0e-15).unwrap(),
         vec![0]
     );
 
@@ -497,7 +486,7 @@ fn resident_row_norms_scales_per_row_and_rejects_non_finite_entries() {
             ],
         ),
     ] {
-        let err = resident_row_norms(&bad, 2, &context).unwrap_err();
+        let err = resident_select(&bad, 2, 1.0e-15).unwrap_err();
         assert!(matches!(err, QrError::ComputationError(_)), "{err:?}");
     }
 }
@@ -654,5 +643,333 @@ fn truncated_qr_retains_wide_dynamic_range_and_overflowing_complex_magnitude_on_
             (recovered[3].re / 1.3e300 - 1.0).abs() < 1.0e-12,
             "{route}: {recovered:?}"
         );
+    }
+}
+
+#[test]
+fn retained_rows_range_table_matches_across_host_and_resident_paths() {
+    let cpu = std::sync::Arc::new(tensor4all_tensorbackend::CpuExecutionContext::from_backend(
+        tensor4all_tensorbackend::CpuBackend::new(),
+    ));
+    let context = ExecutionContext::Cpu(cpu.clone());
+    let runtime = cpu.eager_runtime().unwrap();
+
+    let min_sub = f64::from_bits(1);
+    let zero_c = Complex64::new(0.0, 0.0);
+
+    struct RealCase {
+        name: &'static str,
+        r_col_major: [f64; 4],
+        rtol: f64,
+        expected: &'static [usize],
+    }
+
+    let real_cases = [
+        RealCase {
+            name: "subnormal_1e_310_and_zero_at_default_rtol",
+            r_col_major: [1.0e-310, 0.0, 0.0, 0.0],
+            rtol: 1.0e-15,
+            expected: &[0],
+        },
+        RealCase {
+            name: "subnormal_1e_310_and_zero_at_zero_rtol",
+            r_col_major: [1.0e-310, 0.0, 0.0, 0.0],
+            rtol: 0.0,
+            expected: &[0, 1],
+        },
+        RealCase {
+            name: "min_subnormal_and_zero_at_default_rtol",
+            r_col_major: [min_sub, 0.0, 0.0, 0.0],
+            rtol: 1.0e-15,
+            expected: &[0],
+        },
+        RealCase {
+            name: "min_subnormal_below_subnormal_threshold_dropped",
+            r_col_major: [1.0e-309, 0.0, 0.0, min_sub],
+            rtol: 1.0e-14,
+            expected: &[0],
+        },
+        RealCase {
+            name: "min_subnormal_above_subnormal_threshold_kept",
+            r_col_major: [1.0e-309, 0.0, 0.0, min_sub],
+            rtol: 1.0e-15,
+            expected: &[0, 1],
+        },
+        RealCase {
+            name: "subnormal_second_row_kept_at_rtol_1e_201",
+            r_col_major: [1.0e-120, 0.0, 0.0, 1.0e-320],
+            rtol: 1.0e-201,
+            expected: &[0, 1],
+        },
+        RealCase {
+            name: "min_subnormal_kept_at_rtol_1e_201",
+            r_col_major: [1.0e-123, 0.0, 0.0, min_sub],
+            rtol: 1.0e-201,
+            expected: &[0, 1],
+        },
+        RealCase {
+            name: "min_subnormal_dropped_at_rtol_1e_200",
+            r_col_major: [1.0e-123, 0.0, 0.0, min_sub],
+            rtol: 1.0e-200,
+            expected: &[0],
+        },
+        RealCase {
+            name: "wide_normal_range_kept_at_rtol_1e_201",
+            r_col_major: [1.0e100, 0.0, 0.0, 1.0e-100],
+            rtol: 1.0e-201,
+            expected: &[0, 1],
+        },
+        RealCase {
+            name: "wide_normal_range_dropped_at_rtol_1e_199",
+            r_col_major: [1.0e100, 0.0, 0.0, 1.0e-100],
+            rtol: 1.0e-199,
+            expected: &[0],
+        },
+        RealCase {
+            name: "ratio_1e_600_dropped_at_rtol_1e_201",
+            r_col_major: [1.0e300, 0.0, 0.0, 1.0e-300],
+            rtol: 1.0e-201,
+            expected: &[0],
+        },
+        RealCase {
+            name: "ratio_1e_600_kept_at_zero_rtol",
+            r_col_major: [1.0e300, 0.0, 0.0, 1.0e-300],
+            rtol: 0.0,
+            expected: &[0, 1],
+        },
+        RealCase {
+            name: "1e308_to_min_subnormal_dropped_at_rtol_1e_201",
+            r_col_major: [1.0e308, 0.0, 0.0, min_sub],
+            rtol: 1.0e-201,
+            expected: &[0],
+        },
+        RealCase {
+            name: "1e308_to_min_subnormal_kept_at_zero_rtol",
+            r_col_major: [1.0e308, 0.0, 0.0, min_sub],
+            rtol: 0.0,
+            expected: &[0, 1],
+        },
+        RealCase {
+            name: "near_f64_max_two_entry_row_kept_at_default_rtol",
+            r_col_major: [1.0e308, 0.0, 1.0e308, 1.0e294],
+            rtol: 1.0e-15,
+            expected: &[0, 1],
+        },
+        RealCase {
+            name: "near_f64_max_two_entry_row_dropped_at_default_rtol",
+            r_col_major: [1.0e308, 0.0, 1.0e308, 1.0e292],
+            rtol: 1.0e-15,
+            expected: &[0],
+        },
+        RealCase {
+            name: "all_zero_matrix_at_zero_rtol",
+            r_col_major: [0.0; 4],
+            rtol: 0.0,
+            expected: &[0],
+        },
+        RealCase {
+            name: "all_zero_matrix_at_default_rtol",
+            r_col_major: [0.0; 4],
+            rtol: 1.0e-15,
+            expected: &[0],
+        },
+        RealCase {
+            name: "all_zero_matrix_at_rtol_1e_201",
+            r_col_major: [0.0; 4],
+            rtol: 1.0e-201,
+            expected: &[0],
+        },
+    ];
+
+    for case in &real_cases {
+        let host_f64 =
+            compute_retained_rows_qr_from_dense(&case.r_col_major, 2, 2, case.rtol).unwrap();
+        assert_eq!(host_f64, case.expected, "host f64: {}", case.name);
+
+        let eager_f64 = runtime
+            .constant_from(
+                tenferro::Tensor::from_vec_col_major(vec![2, 2], case.r_col_major.to_vec())
+                    .unwrap(),
+            )
+            .unwrap();
+        let res_parts_f64 = resident_row_norms(&eager_f64, 2, &context).unwrap();
+        let res_f64 = retained_rows_from_scaled_parts(&res_parts_f64, case.rtol).unwrap();
+        assert_eq!(res_f64, case.expected, "resident f64: {}", case.name);
+
+        let c64_data: Vec<Complex64> = case
+            .r_col_major
+            .iter()
+            .map(|&re| Complex64::new(re, 0.0))
+            .collect();
+        let host_c64 = compute_retained_rows_qr_from_dense(&c64_data, 2, 2, case.rtol).unwrap();
+        assert_eq!(host_c64, case.expected, "host c64(real): {}", case.name);
+
+        let eager_c64 = runtime
+            .constant_from(tenferro::Tensor::from_vec_col_major(vec![2, 2], c64_data).unwrap())
+            .unwrap();
+        let res_parts_c64 = resident_row_norms(&eager_c64, 2, &context).unwrap();
+        let res_c64 = retained_rows_from_scaled_parts(&res_parts_c64, case.rtol).unwrap();
+        assert_eq!(res_c64, case.expected, "resident c64(real): {}", case.name);
+    }
+
+    struct ComplexCase {
+        name: &'static str,
+        r_col_major: [Complex64; 4],
+        rtol: f64,
+        expected: &'static [usize],
+    }
+
+    let complex_cases = [
+        ComplexCase {
+            name: "imaginary_subnormal_and_zero_at_default_rtol",
+            r_col_major: [Complex64::new(0.0, 1.0e-310), zero_c, zero_c, zero_c],
+            rtol: 1.0e-15,
+            expected: &[0],
+        },
+        ComplexCase {
+            name: "imaginary_subnormal_and_zero_at_zero_rtol",
+            r_col_major: [Complex64::new(0.0, 1.0e-310), zero_c, zero_c, zero_c],
+            rtol: 0.0,
+            expected: &[0, 1],
+        },
+        ComplexCase {
+            name: "imaginary_min_subnormal_dropped_at_rtol_1e_14",
+            r_col_major: [
+                Complex64::new(0.0, 1.0e-309),
+                zero_c,
+                zero_c,
+                Complex64::new(0.0, min_sub),
+            ],
+            rtol: 1.0e-14,
+            expected: &[0],
+        },
+        ComplexCase {
+            name: "imaginary_min_subnormal_kept_at_default_rtol",
+            r_col_major: [
+                Complex64::new(0.0, 1.0e-309),
+                zero_c,
+                zero_c,
+                Complex64::new(0.0, min_sub),
+            ],
+            rtol: 1.0e-15,
+            expected: &[0, 1],
+        },
+        ComplexCase {
+            name: "complex_subnormal_pythagorean_kept_at_default_rtol",
+            r_col_major: [
+                Complex64::new(3.0e-315, 4.0e-315),
+                zero_c,
+                zero_c,
+                Complex64::new(0.0, 1.0e-322),
+            ],
+            rtol: 1.0e-15,
+            expected: &[0, 1],
+        },
+        ComplexCase {
+            name: "complex_subnormal_pythagorean_dropped_at_rtol_1e_7",
+            r_col_major: [
+                Complex64::new(3.0e-315, 4.0e-315),
+                zero_c,
+                zero_c,
+                Complex64::new(0.0, 1.0e-322),
+            ],
+            rtol: 1.0e-7,
+            expected: &[0],
+        },
+        ComplexCase {
+            name: "complex_hypot_overflow_kept_at_default_rtol",
+            r_col_major: [
+                Complex64::new(1.3e308, 1.3e308),
+                zero_c,
+                zero_c,
+                Complex64::new(0.0, 1.3e300),
+            ],
+            rtol: 1.0e-15,
+            expected: &[0, 1],
+        },
+        ComplexCase {
+            name: "complex_hypot_overflow_kept_at_rtol_1e_201",
+            r_col_major: [
+                Complex64::new(1.3e308, 1.3e308),
+                zero_c,
+                zero_c,
+                Complex64::new(1.3e108, -1.3e108),
+            ],
+            rtol: 1.0e-201,
+            expected: &[0, 1],
+        },
+        ComplexCase {
+            name: "complex_hypot_overflow_dropped_at_rtol_1e_199",
+            r_col_major: [
+                Complex64::new(1.3e308, 1.3e308),
+                zero_c,
+                zero_c,
+                Complex64::new(1.3e108, -1.3e108),
+            ],
+            rtol: 1.0e-199,
+            expected: &[0],
+        },
+        ComplexCase {
+            name: "complex_hypot_overflow_to_min_subnormal_dropped_at_rtol_1e_201",
+            r_col_major: [
+                Complex64::new(1.3e308, 1.3e308),
+                zero_c,
+                zero_c,
+                Complex64::new(0.0, min_sub),
+            ],
+            rtol: 1.0e-201,
+            expected: &[0],
+        },
+        ComplexCase {
+            name: "complex_hypot_overflow_to_min_subnormal_kept_at_zero_rtol",
+            r_col_major: [
+                Complex64::new(1.3e308, 1.3e308),
+                zero_c,
+                zero_c,
+                Complex64::new(0.0, min_sub),
+            ],
+            rtol: 0.0,
+            expected: &[0, 1],
+        },
+    ];
+
+    for case in &complex_cases {
+        let host_c64 =
+            compute_retained_rows_qr_from_dense(&case.r_col_major, 2, 2, case.rtol).unwrap();
+        assert_eq!(host_c64, case.expected, "host c64: {}", case.name);
+
+        let eager_c64 = runtime
+            .constant_from(
+                tenferro::Tensor::from_vec_col_major(vec![2, 2], case.r_col_major.to_vec())
+                    .unwrap(),
+            )
+            .unwrap();
+        let res_parts_c64 = resident_row_norms(&eager_c64, 2, &context).unwrap();
+        let res_c64 = retained_rows_from_scaled_parts(&res_parts_c64, case.rtol).unwrap();
+        assert_eq!(res_c64, case.expected, "resident c64: {}", case.name);
+    }
+}
+
+#[test]
+fn truncated_qr_drops_zero_row_below_subnormal_leading_row_on_every_route() {
+    let i = Index::new_dyn(2);
+    let j = Index::new_dyn(2);
+    let tensor = IdxTensor::from_dense(vec![i.clone(), j], vec![1.0e-310, 0.0, 0.0, 0.0]).unwrap();
+    for (route, result) in truncated_qr_on_every_route(&tensor, std::slice::from_ref(&i)) {
+        let (q, r) = result.unwrap_or_else(|error| panic!("{route}: {error:?}"));
+        assert_eq!(q.dims(), vec![2, 1], "{route}");
+        assert_eq!(r.dims(), vec![1, 2], "{route}");
+        let recovered = q.contract_pair(&r).unwrap().to_vec::<f64>().unwrap();
+        assert!(
+            recovered.iter().all(|value| value.is_finite()),
+            "{route}: non-finite entry in {recovered:?}"
+        );
+        assert!(
+            (recovered[0] / 1.0e-310 - 1.0).abs() < 1.0e-12,
+            "{route}: {recovered:?}"
+        );
+        assert_eq!(recovered[1], 0.0, "{route}: {recovered:?}");
+        assert_eq!(recovered[2], 0.0, "{route}: {recovered:?}");
+        assert_eq!(recovered[3], 0.0, "{route}: {recovered:?}");
     }
 }

@@ -171,73 +171,157 @@ where
         parts.push((row_scale, unit_norm));
     }
 
-    let row_norms = row_norms_from_scaled_parts(&parts)?;
-    retained_rows_from_row_norms(&row_norms, rtol)
+    retained_rows_from_scaled_parts(&parts, rtol)
 }
 
-/// Convert per-row `(row_scale, unit_norm)` pairs into finite, comparably scaled row norms.
+/// Non-negative real value represented either as zero or in normalized binary
+/// scientific form `mantissa * 2^exp2` with `mantissa in [1.0, 2.0)`.
 ///
-/// Row `i` has mathematical Euclidean norm `row_scale * unit_norm`. When every row's
-/// product fits in `f64`, the unscaled products are returned directly so wide dynamic
-/// ranges across rows keep their full `f64` exponent range. When a row near `f64::MAX`
-/// would overflow `row_scale * unit_norm` (for example `1.3e308 + 1.3e308i`, where
-/// `row_scale = 1.3e308` and `unit_norm = sqrt(2)`), every `row_scale` is divided by
-/// the smallest common power of two that keeps all products finite.
-fn row_norms_from_scaled_parts(parts: &[(f64, f64)]) -> Result<Vec<f64>, QrError> {
+/// Storing `exp2` in `i64` keeps products `row_scale * unit_norm` and thresholds
+/// `rtol * max_row_norm` exact in exponent across the entire `f64` range — from
+/// the smallest positive subnormal (`2^-1074`) up to complex row norms exceeding
+/// `f64::MAX` (such as `|1.3e308 + 1.3e308i|`) — without squaring cross-row ratios
+/// or underflowing subnormal thresholds to zero.
+#[derive(Clone, Copy, Debug)]
+enum ScaledNonNeg {
+    Zero,
+    Positive { exp2: i64, mantissa: f64 },
+}
+
+impl PartialEq for ScaledNonNeg {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for ScaledNonNeg {}
+
+impl Ord for ScaledNonNeg {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (*self, *other) {
+            (Self::Zero, Self::Zero) => std::cmp::Ordering::Equal,
+            (Self::Zero, Self::Positive { .. }) => std::cmp::Ordering::Less,
+            (Self::Positive { .. }, Self::Zero) => std::cmp::Ordering::Greater,
+            (
+                Self::Positive {
+                    exp2: e1,
+                    mantissa: m1,
+                },
+                Self::Positive {
+                    exp2: e2,
+                    mantissa: m2,
+                },
+            ) => e1.cmp(&e2).then_with(|| m1.total_cmp(&m2)),
+        }
+    }
+}
+
+impl PartialOrd for ScaledNonNeg {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl ScaledNonNeg {
+    fn from_nonneg_f64(x: f64) -> Self {
+        debug_assert!(x.is_finite() && x >= 0.0);
+        if x == 0.0 {
+            return Self::Zero;
+        }
+        const EXP_MASK: u64 = 0x7ff;
+        const FRAC_MASK: u64 = (1_u64 << 52) - 1;
+        const BIAS: i64 = 1023;
+        const TWO_POW_54: f64 = (1_u64 << 54) as f64;
+
+        let (normal, exp_offset) = if x.to_bits() < (1_u64 << 52) {
+            (x * TWO_POW_54, -54_i64)
+        } else {
+            (x, 0_i64)
+        };
+        let bits = normal.to_bits();
+        let biased_exp = ((bits >> 52) & EXP_MASK) as i64;
+        let exp2 = biased_exp - BIAS + exp_offset;
+        let mantissa = f64::from_bits((bits & FRAC_MASK) | ((BIAS as u64) << 52));
+        Self::Positive { exp2, mantissa }
+    }
+
+    fn mul(self, other: Self) -> Self {
+        match (self, other) {
+            (
+                Self::Positive {
+                    exp2: e1,
+                    mantissa: m1,
+                },
+                Self::Positive {
+                    exp2: e2,
+                    mantissa: m2,
+                },
+            ) => {
+                let prod = m1 * m2;
+                if prod >= 2.0 {
+                    Self::Positive {
+                        exp2: e1 + e2 + 1,
+                        mantissa: prod * 0.5,
+                    }
+                } else {
+                    Self::Positive {
+                        exp2: e1 + e2,
+                        mantissa: prod,
+                    }
+                }
+            }
+            _ => Self::Zero,
+        }
+    }
+}
+
+/// Select the retained rows of the upper-triangular QR factor from per-row
+/// `(row_scale, unit_norm)` pairs.
+///
+/// Returns the increasing indices of the rows whose Euclidean norm
+/// `row_scale * unit_norm` is at least `rtol * max_row_norm`; at least one row
+/// (row 0 for an all-zero factor) is kept. Dropping row `i` of `R` together with
+/// column `i` of `Q` changes `Q R` by at most that row's norm, wherever the row sits.
+///
+/// Shared by the host dense path and the device path (which reduces per-row scales
+/// and scaled sums of squares on-device and reads back only the `2 * k`-element
+/// decision vector). Comparing in [`ScaledNonNeg`] `(exp2, mantissa)` form avoids
+/// both overflow near `f64::MAX` and threshold underflow on subnormal rows.
+///
+/// # Errors
+///
+/// Returns [`QrError::InvalidRtol`] if `rtol` is negative or not finite, and
+/// [`QrError::ComputationError`] when any `(row_scale, unit_norm)` is negative
+/// or not finite (for example from a NaN or infinite entry of `R`).
+fn retained_rows_from_scaled_parts(parts: &[(f64, f64)], rtol: f64) -> Result<Vec<usize>, QrError> {
+    if !options_rtol_is_valid(rtol) {
+        return Err(QrError::InvalidRtol(rtol));
+    }
+    if parts.is_empty() {
+        return Ok(vec![0]);
+    }
+    let mut norms = Vec::with_capacity(parts.len());
     for (row, &(row_scale, unit_norm)) in parts.iter().enumerate() {
-        if !row_scale.is_finite() || !unit_norm.is_finite() {
+        if !row_scale.is_finite() || !unit_norm.is_finite() || row_scale < 0.0 || unit_norm < 0.0 {
             return Err(QrError::ComputationError(anyhow::anyhow!(
                 "QR factor R has a non-finite norm (scale {row_scale}, unit norm {unit_norm}) in row {row}"
             )));
         }
+        norms.push(
+            ScaledNonNeg::from_nonneg_f64(row_scale).mul(ScaledNonNeg::from_nonneg_f64(unit_norm)),
+        );
     }
-    let mut downscale = 1.0_f64;
-    while parts
-        .iter()
-        .any(|&(row_scale, unit_norm)| !((row_scale / downscale) * unit_norm).is_finite())
-    {
-        downscale *= 2.0;
-    }
-    Ok(parts
-        .iter()
-        .map(|&(row_scale, unit_norm)| (row_scale / downscale) * unit_norm)
-        .collect())
-}
 
-/// Select the retained rows of the upper-triangular QR factor from its row norms.
-///
-/// Returns the increasing indices of the rows whose norm is at least
-/// `rtol * max_row_norm`; at least one row (row 0 for an all-zero factor) is kept.
-/// Dropping row `i` of `R` together with column `i` of `Q` changes `Q R` by at most
-/// that row's norm, wherever the row sits.
-///
-/// Shared by the host dense path and the device path (which reduces per-row scales
-/// and scaled sums of squares on-device and reads back only the `2 * k`-element
-/// decision vector). The norms may carry any common positive scale.
-///
-/// # Errors
-///
-/// Returns [`QrError::ComputationError`] when a row norm is not finite (for
-/// example from a NaN or infinite entry of `R`). Such a row cannot be compared
-/// with the others, and dropping it would return finite factors of a different
-/// matrix.
-fn retained_rows_from_row_norms(row_norms: &[f64], rtol: f64) -> Result<Vec<usize>, QrError> {
-    if let Some((row, norm)) = row_norms
+    let max_row_norm = norms
         .iter()
-        .enumerate()
-        .find(|(_, norm)| !norm.is_finite())
-    {
-        return Err(QrError::ComputationError(anyhow::anyhow!(
-            "QR factor R has a non-finite norm ({norm}) in row {row}"
-        )));
-    }
-    let max_row_norm = row_norms.iter().cloned().fold(0.0_f64, f64::max);
-    if max_row_norm == 0.0 {
+        .copied()
+        .fold(ScaledNonNeg::Zero, ScaledNonNeg::max);
+    if max_row_norm == ScaledNonNeg::Zero {
         return Ok(vec![0]);
     }
 
-    let threshold = rtol * max_row_norm;
-    let mut retained: Vec<usize> = row_norms
+    let threshold = ScaledNonNeg::from_nonneg_f64(rtol).mul(max_row_norm);
+    let mut retained: Vec<usize> = norms
         .iter()
         .enumerate()
         .filter(|&(_, &norm)| norm >= threshold)
@@ -248,22 +332,26 @@ fn retained_rows_from_row_norms(row_norms: &[f64], rtol: f64) -> Result<Vec<usiz
         // above keeps nothing. The documented contract still keeps at least
         // one row: fall back to the first maximum-norm row instead of
         // assembling a rank-0 factor (this mirrors the SVD policy).
-        let (argmax, _) = row_norms.iter().enumerate().fold(
-            (0usize, f64::NEG_INFINITY),
-            |(best, best_norm), (row, &norm)| {
-                if norm > best_norm {
-                    (row, norm)
-                } else {
-                    (best, best_norm)
-                }
-            },
-        );
-        retained.push(argmax);
+        let mut best_row = 0;
+        let mut best_norm = norms[0];
+        for (row, &norm) in norms.iter().enumerate().skip(1) {
+            if norm > best_norm {
+                best_row = row;
+                best_norm = norm;
+            }
+        }
+        retained.push(best_row);
     }
     Ok(retained)
 }
 
-/// Read the `k` upper-triangular row norms of a resident `R` factor.
+#[cfg(test)]
+fn retained_rows_from_row_norms(row_norms: &[f64], rtol: f64) -> Result<Vec<usize>, QrError> {
+    let parts: Vec<(f64, f64)> = row_norms.iter().map(|&norm| (norm, 1.0)).collect();
+    retained_rows_from_scaled_parts(&parts, rtol)
+}
+
+/// Read the `k` upper-triangular `(row_scale, unit_norm)` pairs of a resident `R` factor.
 ///
 /// All arithmetic stays in the operand's owning runtime: each row is scaled by
 /// its largest component magnitude (`|re|` or `|im|`) on-device before summing
@@ -274,7 +362,7 @@ fn resident_row_norms(
     r_inner: &EagerTensor,
     k: usize,
     context: &ExecutionContext,
-) -> Result<Vec<f64>, QrError> {
+) -> Result<Vec<(f64, f64)>, QrError> {
     let &[rows, n] = r_inner.shape() else {
         return Err(QrError::ComputationError(anyhow::anyhow!(
             "device QR factor R has shape {:?}, expected [{k}, n]",
@@ -287,7 +375,7 @@ fn resident_row_norms(
         )));
     }
     if k == 0 || n == 0 {
-        return Ok(vec![0.0; k]);
+        return Ok(vec![(0.0, 0.0); k]);
     }
     let is_complex = match r_inner.dtype() {
         DType::F64 => false,
@@ -348,12 +436,11 @@ fn resident_row_norms(
         .read_decision_data(context)
         .map_err(|error| QrError::ComputationError(anyhow::Error::new(error)))?;
     let (scales, unit_sums) = values.split_at(k);
-    let parts: Vec<(f64, f64)> = scales
+    Ok(scales
         .iter()
         .zip(unit_sums)
         .map(|(&scale, &sum_sq)| (scale, sum_sq.sqrt()))
-        .collect();
-    row_norms_from_scaled_parts(&parts)
+        .collect())
 }
 
 /// Compute QR decomposition of a tensor with arbitrary rank, returning (Q, R).
@@ -489,8 +576,9 @@ pub fn qr_with<T>(
 ///
 /// The factorization, truncation slicing, and result assembly all execute in
 /// `context`. With a CUDA context the retained-rank decision reads back only
-/// the `k`-element row-norm vector through [`IdxTensor::read_decision_data`];
-/// with a CPU context the rank decision uses the same host read as [`qr_with`].
+/// the `2 * k`-element row-scale and scaled-sum-of-squares vector through
+/// [`IdxTensor::read_decision_data`]; with a CPU context the rank decision
+/// uses the same host read as [`qr_with`].
 ///
 /// # Arguments
 ///
@@ -593,8 +681,8 @@ fn qr_retained_rows(
     #[cfg(feature = "tenferro-cuda")]
     if let Some(context) = context {
         if matches!(context, ExecutionContext::Cuda(_)) {
-            let row_norms = resident_row_norms(r_inner, k, context)?;
-            return retained_rows_from_row_norms(&row_norms, rtol);
+            let parts = resident_row_norms(r_inner, k, context)?;
+            return retained_rows_from_scaled_parts(&parts, rtol);
         }
     }
     #[cfg(not(feature = "tenferro-cuda"))]
