@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use super::note_eager_payload_read;
-use super::{lassq_norm, IdxTensor, IdxTensorError, IdxTensorStorage, StructuredPayload};
+use super::{dense_norm, IdxTensor, IdxTensorError, IdxTensorStorage, StructuredPayload};
 use crate::{AnyScalar, DynIndex, IndexLike};
 use num_complex::{Complex32, Complex64};
 use std::borrow::Cow;
@@ -149,10 +149,7 @@ impl IdxTensor {
             if tensor.storage.eager().is_some() {
                 note_eager_payload_read();
             }
-            let norm = lassq_norm::<SQUARED>(values.iter().map(|&value| {
-                let (re, im) = value.widened_parts();
-                Complex64::new(re, im)
-            }));
+            let norm = dense_norm::<SQUARED>(values);
             Some(norm.ok_or(IdxTensorError::NaNInput { operation }))
         }
         match dtype {

@@ -5989,139 +5989,6 @@ impl IdxTensor {
     }
 }
 
-/// Norm over contiguous host values, shared by the compatibility and session routes.
-/// A direct sum of squares is sufficient for ordinary magnitudes. Use LASSQ
-/// when the squares overflow or risk underflow, including when individually
-/// underflowing squares can add up to a representable result. `None` means
-/// a NaN was observed.
-pub(crate) fn lassq_norm<const SQUARED: bool>(
-    values: impl ExactSizeIterator<Item = Complex64> + Clone,
-) -> Option<f64> {
-    let squared: f64 = values.clone().map(|value| value.norm_sqr()).sum();
-    if squared.is_nan() {
-        return None;
-    }
-    // Bound the relative rounding error from subnormal component squares.
-    // A normal sum above this threshold is large enough that their total
-    // rounding error is at most ordinary floating-point roundoff.
-    if squared.is_finite() && squared >= f64::MIN_POSITIVE * 2.0 * values.len().max(1) as f64 {
-        let norm = squared.sqrt();
-        return Some(if SQUARED { norm * norm } else { norm });
-    }
-    let mut norm = Lassq::default();
-    for value in values {
-        if value.re.is_nan() || value.im.is_nan() {
-            return None;
-        }
-        norm.add_complex(value);
-    }
-    let value = if SQUARED {
-        norm.norm_squared()
-    } else {
-        norm.norm()
-    };
-    (!value.is_nan()).then_some(value)
-}
-
-#[derive(Debug, Default)]
-struct Lassq {
-    scale: f64,
-    sumsq: f64,
-    infinite: bool,
-}
-
-impl Lassq {
-    fn add_component(&mut self, value: f64) {
-        let value = value.abs();
-        if value == 0.0 {
-            return;
-        }
-        if value.is_infinite() {
-            self.infinite = true;
-            return;
-        }
-        if self.scale < value {
-            if self.scale == 0.0 {
-                self.sumsq = 1.0;
-            } else {
-                let ratio = self.scale / value;
-                self.sumsq = 1.0 + self.sumsq * ratio * ratio;
-            }
-            self.scale = value;
-        } else {
-            let ratio = value / self.scale;
-            self.sumsq += ratio * ratio;
-        }
-    }
-
-    fn add_complex(&mut self, value: Complex64) {
-        self.add_component(value.re);
-        self.add_component(value.im);
-    }
-
-    fn add_scaled(&mut self, scale: f64, coefficient: f64) {
-        if scale == 0.0 || coefficient == 0.0 {
-            return;
-        }
-        if self.scale < scale {
-            if self.scale == 0.0 {
-                self.sumsq = coefficient * coefficient;
-            } else {
-                let ratio = self.scale / scale;
-                self.sumsq = coefficient * coefficient + self.sumsq * ratio * ratio;
-            }
-            self.scale = scale;
-        } else {
-            let ratio = scale / self.scale * coefficient;
-            self.sumsq += ratio * ratio;
-        }
-    }
-
-    fn add_component_difference(&mut self, lhs: f64, rhs: f64) {
-        if lhs == rhs {
-            return;
-        }
-        let scale = lhs.abs().max(rhs.abs());
-        if scale != 0.0 {
-            self.add_scaled(scale, (lhs / scale - rhs / scale).abs());
-        }
-    }
-
-    fn add_complex_difference(&mut self, lhs: Complex64, rhs: Complex64) {
-        self.add_component_difference(lhs.re, rhs.re);
-        self.add_component_difference(lhs.im, rhs.im);
-    }
-
-    fn is_zero(&self) -> bool {
-        !self.infinite && self.scale == 0.0
-    }
-
-    fn norm(&self) -> f64 {
-        if self.infinite {
-            f64::INFINITY
-        } else if self.scale == 0.0 {
-            0.0
-        } else {
-            self.scale * self.sumsq.sqrt()
-        }
-    }
-
-    fn norm_squared(&self) -> f64 {
-        let norm = self.norm();
-        norm * norm
-    }
-
-    fn log_norm(&self) -> f64 {
-        if self.infinite {
-            f64::INFINITY
-        } else if self.scale == 0.0 {
-            f64::NEG_INFINITY
-        } else {
-            self.scale.ln() + 0.5 * self.sumsq.ln()
-        }
-    }
-}
-
 // ============================================================================
 // Norm Computation
 // ============================================================================
@@ -6131,8 +5998,12 @@ impl IdxTensor {
     ///
     /// For real tensors: sum of squares of all elements.
     /// For complex tensors: sum of `|z|²` over the compact payload.
-    /// The reduction promotes source values to `f64` before squaring, using
-    /// a stable LASSQ accumulator for extreme magnitudes and general layouts.
+    /// The reduction promotes source values to `f64` before squaring and
+    /// compensates the rounding errors of the sum, so that small entries of a
+    /// large tensor are not lost. Tests of up to 65537 entries, with large entries
+    /// first, last and scattered, bound the relative error by `8 * f64::EPSILON`.
+    /// Values whose squares overflow or underflow are scaled first. A subnormal
+    /// result is also rounded to the spacing of subnormal numbers.
     ///
     /// # Errors
     /// Returns [`IdxTensorError`] when storage/materialization or scalar
@@ -6177,15 +6048,10 @@ impl IdxTensor {
             return Err(IdxTensorError::NaNInput { operation });
         }
 
-        let mut norm = Lassq::default();
-        self.storage
-            .for_each_payload_value(|value| norm.add_complex(value))
+        let len = checked_product(self.storage.payload_dims())
             .map_err(IdxTensorError::materialization)?;
-        let value = if SQUARED {
-            norm.norm_squared()
-        } else {
-            norm.norm()
-        };
+        let value = visited_norm::<SQUARED, _>(len, |f| self.storage.for_each_payload_value(f))
+            .map_err(IdxTensorError::materialization)?;
         if value.is_nan() {
             return Err(IdxTensorError::NaNInput { operation });
         }
@@ -6664,7 +6530,7 @@ impl IdxTensor {
         } else if atol == 0.0 || diff.infinite {
             false
         } else {
-            diff.log_norm() <= atol.ln()
+            diff.is_at_most(atol)
         };
         let relative_ok = if rtol == 0.0 || diff.is_zero() {
             diff.is_zero()
@@ -6673,8 +6539,8 @@ impl IdxTensor {
         } else if lhs_norm.infinite || rhs_norm.infinite {
             true
         } else {
-            let reference_log = lhs_norm.log_norm().max(rhs_norm.log_norm());
-            diff.log_norm() <= rtol.ln() + reference_log
+            // Relative to the larger of the two norms.
+            diff.is_at_most_times(rtol, &lhs_norm) || diff.is_at_most_times(rtol, &rhs_norm)
         };
         Ok(absolute_ok || relative_ok)
     }
@@ -10815,6 +10681,9 @@ impl IdxTensor {
 mod block_ops;
 mod compact;
 pub(crate) use compact::payload_is_all_ones;
+mod norm;
+pub(crate) use norm::dense_norm;
+use norm::{visited_norm, Lassq};
 mod probe_growth;
 mod vector_ops;
 pub use compact::CompactLayout;

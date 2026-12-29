@@ -71,11 +71,12 @@ of CG inside TreeTN sweeps are separate extensions.
 
 ## Shared norm boundary
 
-`IdxTensor::norm` finishes the LASSQ accumulator directly, while
+`IdxTensor::norm` adds the squares of the entries without losing small ones,
+and scales the entries first when their squares overflow or underflow, while
 `norm_squared` still squares its result. `TensorVectorSpace::norm` for
 `IdxTensor` delegates to the stable norm, and `BlockTensor::norm` combines
 block norms with `hypot`. The explicit CPU-session norm shares the same
-LASSQ accumulation and direct finish. This preserves norms such as `1e-200`
+reduction. This preserves norms such as `1e-200`
 and `1e200` even though their squares cannot be represented in `f64`.
 Other vector-space implementations should override the trait's default
 square-root-of-squared-norm calculation when they need that range.

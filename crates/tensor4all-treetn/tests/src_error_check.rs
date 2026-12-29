@@ -768,3 +768,40 @@ fn computed_check_rejects_nonzero_product_whose_image_norm_underflows_to_zero() 
         );
     }
 }
+
+/// The identity applied to a sum of `RANK` orthogonal product states whose
+/// weights fall to 1e-8, on a star with three leaves. Nothing is truncated. The
+/// norm of the result is that of a center with 65536 entries, most of them
+/// small, and the check failed when the norm lost them (#1973).
+#[test]
+fn an_untruncated_result_with_a_large_center_passes_a_tight_limit() {
+    const RANK: usize = 32;
+    let sites = |first: u64| {
+        let mut sites = fixed_indices(first, 1, 2);
+        sites.extend(fixed_indices(first + 1, 3, RANK));
+        sites
+    };
+    let (input, output) = (sites(0), sites(4));
+    let (bonds, links) = (fixed_indices(8, 3, RANK), fixed_indices(11, 3, 1));
+    let dense = |indices: Vec<DynIndex>, data| IdxTensor::from_dense(indices, data).unwrap();
+    let unit = |n: usize| -> Vec<f64> { (0..n * n).map(|x| f64::from(x % (n + 1) == 0)).collect() };
+
+    let mut center = vec![0.0; 2 * RANK.pow(3)];
+    for term in 0..RANK {
+        center[2 * term * (1 + RANK + RANK * RANK)] =
+            10.0_f64.powf(-8.0 * term as f64 / RANK as f64);
+    }
+    let mut state = vec![dense([&input[..1], &bonds[..]].concat(), center)];
+    let center_sites = [input[0].clone(), output[0].clone()];
+    let mut identity = vec![dense([&center_sites[..], &links[..]].concat(), unit(2))];
+    for leaf in 0..3 {
+        let (i, o) = (input[leaf + 1].clone(), output[leaf + 1].clone());
+        state.push(dense(vec![i.clone(), bonds[leaf].clone()], unit(RANK)));
+        identity.push(dense(vec![i, o, links[leaf].clone()], unit(RANK)));
+    }
+    let state = Network::from_tensors(state, (0..4).collect()).unwrap();
+    let identity = Network::from_tensors(identity, (0..4).collect()).unwrap();
+
+    let src = SrcOptions::fixed().with_error_check(SrcErrorCheck::computed(1.0e-7));
+    contract(&state, &identity, &0, options(src, RANK)).unwrap();
+}
