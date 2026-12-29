@@ -6,7 +6,8 @@
 //! columns differ by orders of magnitude and show the rest only weakly.
 
 use num_complex::Complex64;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use tensor4all_core::{
     AnyScalar, DynIndex, IdxTensor, IndexLike, TensorContractionLike, TensorElement,
 };
@@ -23,7 +24,7 @@ fn network<T: TensorElement>(
     sites: Vec<Vec<DynIndex>>,
     parents: &[usize],
     bond: usize,
-    rng: &mut StdRng,
+    rng: &mut ChaCha8Rng,
     value: fn(f64, f64) -> T,
 ) -> Network {
     let bonds: Vec<_> = sites.iter().map(|_| DynIndex::new_dyn(bond)).collect();
@@ -68,9 +69,15 @@ fn orthogonality_error(network: &Network, parents: &[usize]) -> f64 {
     worst
 }
 
-fn check<T: TensorElement>(parents: &[usize], bond: usize, value: fn(f64, f64) -> T) {
-    for seed in 0..3 {
-        let mut rng = StdRng::seed_from_u64(seed);
+/// With each of these seeds, SRC failed one of the checks before #1968 was fixed.
+fn check<T: TensorElement>(
+    parents: &[usize],
+    bond: usize,
+    seeds: [u64; 3],
+    value: fn(f64, f64) -> T,
+) {
+    for seed in seeds {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let [input, output] =
             [(); 2].map(|()| -> Vec<_> { parents.iter().map(|_| DynIndex::new_dyn(2)).collect() });
         let sites = input.iter().map(|i| vec![i.clone()]).collect();
@@ -109,13 +116,13 @@ fn check<T: TensorElement>(parents: &[usize], bond: usize, value: fn(f64, f64) -
 #[test]
 fn adaptive_src_reaches_its_tolerance_on_a_long_chain() {
     let parents: Vec<usize> = (0..100_usize).map(|node| node.saturating_sub(1)).collect();
-    check(&parents, 5, |re, _| re);
-    check(&parents, 5, Complex64::new);
+    check(&parents, 5, [4, 7, 9], |re, _| re);
+    check(&parents, 5, [4, 7, 9], Complex64::new);
 }
 
 #[test]
 fn adaptive_src_reaches_its_tolerance_on_long_arms() {
     // Three arms of 30 nodes that meet in node 0.
     let parents: Vec<usize> = (0..91_usize).map(|node| node.saturating_sub(3)).collect();
-    check(&parents, 4, |re, _| re);
+    check(&parents, 4, [3, 8, 11], |re, _| re);
 }
