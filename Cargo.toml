@@ -79,6 +79,7 @@ overflow-checks = true
 opt-level = 3
 debug-assertions = false
 overflow-checks = false
+strip = "symbols"
 
 # Coverage builds every test binary with instrumentation, so workspace code uses
 # opt-level 1 to cut compile time while dependencies keep release optimization.

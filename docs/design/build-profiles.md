@@ -73,10 +73,16 @@ overflow-checks = true
 opt-level = 3
 debug-assertions = false
 overflow-checks = false
+strip = "symbols"
 ```
 
 Workspace crates therefore keep debug assertions and overflow checks on in PR
 CI (release semantics omit them), while dependency kernels stay at opt-level 3.
+Cargo does not inherit `strip = "symbols"` into `package."*"` overrides, so it
+is repeated there to match `ci`. `package."*"` also takes precedence over the
+default `build-override`, so host units (build scripts, proc-macros and
+build-dependencies) compile at opt-level 3 under `ci-pr` while they compile at
+opt-level 0 under `ci`.
 Nightly runs (`.github/workflows/linux-nightly.yml`,
 `.github/workflows/macos-nightly.yml`, `.github/workflows/heavy-tests.yml`,
 `.github/workflows/weekly-forge.yml`) keep `ci` with full optimization for all
