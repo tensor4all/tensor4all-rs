@@ -63,7 +63,8 @@ HISTORY_DIRS = (
 )
 DATED_RE = re.compile(r"^(?:docs|benchmarks)/(?:.*/)?[^/]*20\d\d-?[01]\d[^/]*\.md$")
 SELF = ("scripts/rename-to-tenkai.py", "scripts/test-rename-to-tenkai.py")
-RELEASED_RE = re.compile(r"^## \[?v?\d.*?(?=^## |\Z)", re.M | re.S)
+# Every section except `## Unreleased`: also the commands that look an entry up at its old tag.
+RELEASED_RE = re.compile(r"^## (?!\[?Unreleased).*?(?=^## |\Z)", re.M | re.S | re.I)
 
 Rule = namedtuple("Rule", "name new pattern")  # new is None: the old name stays
 Hit = namedtuple("Hit", "start end old new rule")  # rule is None: unexplained
@@ -91,7 +92,7 @@ def make_rules(crates):
         rule("keep:org-phrase", None,
              r"[Tt]ensor4all(?=\s+(?:(?:#|//[/!]?|\*|>)\s*)?"
              r"(?:collaboration|contributors|organi[sz]ation|stack|agent rules|repositor(?:y|ies))\b)"
-             r"|(?<=projects exist in )tensor4all(?=:)"),
+             r"|(?<=projects exist in )tensor4all(?=:)|(?<=short for )tensor4all\b"),
         rule("keep:org-logo", None, r"tensor4all-wordmark(?:-dark)?\.svg|(?<=<img alt=\")tensor4all(?=\")"),
         # Kept: Tensor4all.jl, its modules, its rule file and the variable its build script reads.
         rule("keep:julia-package", None,
@@ -101,7 +102,7 @@ def make_rules(crates):
         rule("keep:retired-crate", None, rf"tensor4all[-_]{names(RETIRED_CRATES)}{end}"),
         rule("keep:deleted-file", None, r"(?<=plan/)tensor4all-core-api-cleanup\.md"),
         # Renamed.
-        rule("env", "TENKAI", r"TENSOR4ALL_[A-Z0-9_]+"),
+        rule("env", "TENKAI", r"TENSOR4ALL_(?:[A-Z0-9_]*[A-Z0-9])?(?![A-Za-z0-9_])"),
         rule("repository", NEW, rf"[Tt]ensor4all-rs(?:-(?:specific|feature))?{end}"),
         rule("crate", NEW, rf"[Tt]ensor4all[-_]{names(crates)}{end}"),
         rule("identifier", NEW, rf"tensor4all[-_]{names(IDENTIFIERS)}(?:(?<=[-_])|{end})"),
