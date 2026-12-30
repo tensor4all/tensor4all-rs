@@ -4,6 +4,7 @@
 //! state stay separate `[[test]]` targets in `Cargo.toml`.
 
 mod adaptive_common;
+mod common;
 
 mod adaptive_cache_candidates;
 mod adaptive_contraction_baseline;

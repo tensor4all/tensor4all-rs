@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use hataori_tenferro::TenferroLanes;
 use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
@@ -17,324 +16,11 @@ use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::{TreeTN, TruncationOptions};
 
-fn make_lanes(count: usize) -> TenferroLanes {
-    let engines = (0..count).map(|_| CpuEngine::serial()).collect();
-    TenferroLanes::new(engines).expect("one serial CpuEngine per lane")
-}
-
-fn make_f64_chain(
-    k: &DynIndex,
-    s: &DynIndex,
-    x: &DynIndex,
-    bond_dim: usize,
-    seed: f64,
-) -> TreeTN<IdxTensor, usize> {
-    let b01 = DynIndex::new_dyn(bond_dim);
-    let b12 = DynIndex::new_dyn(bond_dim);
-
-    let mut d0 = Vec::with_capacity(k.dim * bond_dim);
-    for b in 0..bond_dim {
-        for ik in 0..k.dim {
-            d0.push(seed + 0.13 * (ik as f64) + 0.37 * (b as f64));
-        }
-    }
-
-    let mut d1 = Vec::with_capacity(bond_dim * s.dim * bond_dim);
-    for br in 0..bond_dim {
-        for is in 0..s.dim {
-            for bl in 0..bond_dim {
-                d1.push(
-                    0.5 + 0.07 * seed + 0.29 * (is as f64) + 0.17 * (bl as f64)
-                        - 0.23 * (br as f64),
-                );
-            }
-        }
-    }
-
-    let mut d2 = Vec::with_capacity(bond_dim * x.dim);
-    for ix in 0..x.dim {
-        for b in 0..bond_dim {
-            d2.push(0.3 * seed - 0.41 * (ix as f64) + 0.31 * (b as f64));
-        }
-    }
-
-    let t0 = IdxTensor::from_dense(vec![k.clone(), b01.clone()], d0).unwrap();
-    let t1 = IdxTensor::from_dense(vec![b01, s.clone(), b12.clone()], d1).unwrap();
-    let t2 = IdxTensor::from_dense(vec![b12, x.clone()], d2).unwrap();
-    TreeTN::from_tensors(vec![t0, t1, t2], vec![0usize, 1, 2]).unwrap()
-}
-
-fn make_c64_chain(
-    k: &DynIndex,
-    s: &DynIndex,
-    x: &DynIndex,
-    bond_dim: usize,
-    seed: f64,
-) -> TreeTN<IdxTensor, usize> {
-    let b01 = DynIndex::new_dyn(bond_dim);
-    let b12 = DynIndex::new_dyn(bond_dim);
-
-    let mut d0 = Vec::with_capacity(k.dim * bond_dim);
-    for b in 0..bond_dim {
-        for ik in 0..k.dim {
-            let re = seed + 0.13 * (ik as f64) + 0.37 * (b as f64);
-            let im = -0.21 * seed + 0.19 * (ik as f64) - 0.11 * (b as f64);
-            d0.push(Complex64::new(re, im));
-        }
-    }
-
-    let mut d1 = Vec::with_capacity(bond_dim * s.dim * bond_dim);
-    for br in 0..bond_dim {
-        for is in 0..s.dim {
-            for bl in 0..bond_dim {
-                let re = 0.5 + 0.07 * seed + 0.29 * (is as f64) + 0.17 * (bl as f64)
-                    - 0.23 * (br as f64);
-                let im = 0.11 * (is as f64) - 0.05 * (bl as f64) + 0.13 * (br as f64);
-                d1.push(Complex64::new(re, im));
-            }
-        }
-    }
-
-    let mut d2 = Vec::with_capacity(bond_dim * x.dim);
-    for ix in 0..x.dim {
-        for b in 0..bond_dim {
-            let re = 0.3 * seed - 0.41 * (ix as f64) + 0.31 * (b as f64);
-            let im = 0.27 * (ix as f64) + 0.09 * (b as f64) - 0.15 * seed;
-            d2.push(Complex64::new(re, im));
-        }
-    }
-
-    let t0 = IdxTensor::from_dense(vec![k.clone(), b01.clone()], d0).unwrap();
-    let t1 = IdxTensor::from_dense(vec![b01, s.clone(), b12.clone()], d1).unwrap();
-    let t2 = IdxTensor::from_dense(vec![b12, x.clone()], d2).unwrap();
-    TreeTN::from_tensors(vec![t0, t1, t2], vec![0usize, 1, 2]).unwrap()
-}
-
-fn make_f32_chain(
-    k: &DynIndex,
-    s: &DynIndex,
-    x: &DynIndex,
-    bond_dim: usize,
-    seed: f32,
-) -> TreeTN<IdxTensor, usize> {
-    let b01 = DynIndex::new_dyn(bond_dim);
-    let b12 = DynIndex::new_dyn(bond_dim);
-
-    let mut d0 = Vec::with_capacity(k.dim * bond_dim);
-    for b in 0..bond_dim {
-        for ik in 0..k.dim {
-            d0.push(seed + 0.13 * (ik as f32) + 0.37 * (b as f32));
-        }
-    }
-
-    let mut d1 = Vec::with_capacity(bond_dim * s.dim * bond_dim);
-    for br in 0..bond_dim {
-        for is in 0..s.dim {
-            for bl in 0..bond_dim {
-                d1.push(
-                    0.5 + 0.07 * seed + 0.29 * (is as f32) + 0.17 * (bl as f32)
-                        - 0.23 * (br as f32),
-                );
-            }
-        }
-    }
-
-    let mut d2 = Vec::with_capacity(bond_dim * x.dim);
-    for ix in 0..x.dim {
-        for b in 0..bond_dim {
-            d2.push(0.3 * seed - 0.41 * (ix as f32) + 0.31 * (b as f32));
-        }
-    }
-
-    let t0 = IdxTensor::from_dense(vec![k.clone(), b01.clone()], d0).unwrap();
-    let t1 = IdxTensor::from_dense(vec![b01, s.clone(), b12.clone()], d1).unwrap();
-    let t2 = IdxTensor::from_dense(vec![b12, x.clone()], d2).unwrap();
-    TreeTN::from_tensors(vec![t0, t1, t2], vec![0usize, 1, 2]).unwrap()
-}
-
-fn make_c32_chain(
-    k: &DynIndex,
-    s: &DynIndex,
-    x: &DynIndex,
-    bond_dim: usize,
-    seed: f32,
-) -> TreeTN<IdxTensor, usize> {
-    let b01 = DynIndex::new_dyn(bond_dim);
-    let b12 = DynIndex::new_dyn(bond_dim);
-
-    let mut d0 = Vec::with_capacity(k.dim * bond_dim);
-    for b in 0..bond_dim {
-        for ik in 0..k.dim {
-            let re = seed + 0.13 * (ik as f32) + 0.37 * (b as f32);
-            let im = -0.21 * seed + 0.19 * (ik as f32) - 0.11 * (b as f32);
-            d0.push(Complex32::new(re, im));
-        }
-    }
-
-    let mut d1 = Vec::with_capacity(bond_dim * s.dim * bond_dim);
-    for br in 0..bond_dim {
-        for is in 0..s.dim {
-            for bl in 0..bond_dim {
-                let re = 0.5 + 0.07 * seed + 0.29 * (is as f32) + 0.17 * (bl as f32)
-                    - 0.23 * (br as f32);
-                let im = 0.11 * (is as f32) - 0.05 * (bl as f32) + 0.13 * (br as f32);
-                d1.push(Complex32::new(re, im));
-            }
-        }
-    }
-
-    let mut d2 = Vec::with_capacity(bond_dim * x.dim);
-    for ix in 0..x.dim {
-        for b in 0..bond_dim {
-            let re = 0.3 * seed - 0.41 * (ix as f32) + 0.31 * (b as f32);
-            let im = 0.27 * (ix as f32) + 0.09 * (b as f32) - 0.15 * seed;
-            d2.push(Complex32::new(re, im));
-        }
-    }
-
-    let t0 = IdxTensor::from_dense(vec![k.clone(), b01.clone()], d0).unwrap();
-    let t1 = IdxTensor::from_dense(vec![b01, s.clone(), b12.clone()], d1).unwrap();
-    let t2 = IdxTensor::from_dense(vec![b12, x.clone()], d2).unwrap();
-    TreeTN::from_tensors(vec![t0, t1, t2], vec![0usize, 1, 2]).unwrap()
-}
-
-fn assert_partitions_bit_identical_f64(
-    actual: &PartitionedTreeTN<usize>,
-    expected: &PartitionedTreeTN<usize>,
-) {
-    assert_eq!(actual.coverage(), expected.coverage(), "coverage mismatch");
-    assert_eq!(actual.len(), expected.len(), "patch count mismatch");
-    let expected_keys: HashSet<Projector> = expected.projectors().cloned().collect();
-    let actual_keys: HashSet<Projector> = actual.projectors().cloned().collect();
-    assert_eq!(actual_keys, expected_keys, "projector keys mismatch");
-    for key in &expected_keys {
-        let a_patch = actual.get(key).unwrap();
-        let e_patch = expected.get(key).unwrap();
-        assert_eq!(a_patch.data().link_dims(), e_patch.data().link_dims());
-        for node in 0..3usize {
-            let a_vals = a_patch
-                .data()
-                .tensor(a_patch.data().node_index(&node).unwrap())
-                .unwrap()
-                .to_vec::<f64>()
-                .unwrap();
-            let e_vals = e_patch
-                .data()
-                .tensor(e_patch.data().node_index(&node).unwrap())
-                .unwrap()
-                .to_vec::<f64>()
-                .unwrap();
-            assert_eq!(a_vals.len(), e_vals.len());
-            for (av, ev) in a_vals.iter().zip(e_vals.iter()) {
-                assert_eq!(av.to_bits(), ev.to_bits());
-            }
-        }
-    }
-}
-
-fn assert_partitions_bit_identical_c64(
-    actual: &PartitionedTreeTN<usize>,
-    expected: &PartitionedTreeTN<usize>,
-) {
-    assert_eq!(actual.coverage(), expected.coverage(), "coverage mismatch");
-    assert_eq!(actual.len(), expected.len(), "patch count mismatch");
-    let expected_keys: HashSet<Projector> = expected.projectors().cloned().collect();
-    let actual_keys: HashSet<Projector> = actual.projectors().cloned().collect();
-    assert_eq!(actual_keys, expected_keys, "projector keys mismatch");
-    for key in &expected_keys {
-        let a_patch = actual.get(key).unwrap();
-        let e_patch = expected.get(key).unwrap();
-        assert_eq!(a_patch.data().link_dims(), e_patch.data().link_dims());
-        for node in 0..3usize {
-            let a_vals = a_patch
-                .data()
-                .tensor(a_patch.data().node_index(&node).unwrap())
-                .unwrap()
-                .to_vec::<Complex64>()
-                .unwrap();
-            let e_vals = e_patch
-                .data()
-                .tensor(e_patch.data().node_index(&node).unwrap())
-                .unwrap()
-                .to_vec::<Complex64>()
-                .unwrap();
-            assert_eq!(a_vals.len(), e_vals.len());
-            for (av, ev) in a_vals.iter().zip(e_vals.iter()) {
-                assert_eq!(av.re.to_bits(), ev.re.to_bits());
-                assert_eq!(av.im.to_bits(), ev.im.to_bits());
-            }
-        }
-    }
-}
-
-fn assert_partitions_bit_identical_f32(
-    actual: &PartitionedTreeTN<usize>,
-    expected: &PartitionedTreeTN<usize>,
-) {
-    assert_eq!(actual.coverage(), expected.coverage(), "coverage mismatch");
-    assert_eq!(actual.len(), expected.len(), "patch count mismatch");
-    let expected_keys: HashSet<Projector> = expected.projectors().cloned().collect();
-    let actual_keys: HashSet<Projector> = actual.projectors().cloned().collect();
-    assert_eq!(actual_keys, expected_keys, "projector keys mismatch");
-    for key in &expected_keys {
-        let a_patch = actual.get(key).unwrap();
-        let e_patch = expected.get(key).unwrap();
-        assert_eq!(a_patch.data().link_dims(), e_patch.data().link_dims());
-        for node in 0..3usize {
-            let a_vals = a_patch
-                .data()
-                .tensor(a_patch.data().node_index(&node).unwrap())
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap();
-            let e_vals = e_patch
-                .data()
-                .tensor(e_patch.data().node_index(&node).unwrap())
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap();
-            assert_eq!(a_vals.len(), e_vals.len());
-            for (av, ev) in a_vals.iter().zip(e_vals.iter()) {
-                assert_eq!(av.to_bits(), ev.to_bits());
-            }
-        }
-    }
-}
-
-fn assert_partitions_bit_identical_c32(
-    actual: &PartitionedTreeTN<usize>,
-    expected: &PartitionedTreeTN<usize>,
-) {
-    assert_eq!(actual.coverage(), expected.coverage(), "coverage mismatch");
-    assert_eq!(actual.len(), expected.len(), "patch count mismatch");
-    let expected_keys: HashSet<Projector> = expected.projectors().cloned().collect();
-    let actual_keys: HashSet<Projector> = actual.projectors().cloned().collect();
-    assert_eq!(actual_keys, expected_keys, "projector keys mismatch");
-    for key in &expected_keys {
-        let a_patch = actual.get(key).unwrap();
-        let e_patch = expected.get(key).unwrap();
-        assert_eq!(a_patch.data().link_dims(), e_patch.data().link_dims());
-        for node in 0..3usize {
-            let a_vals = a_patch
-                .data()
-                .tensor(a_patch.data().node_index(&node).unwrap())
-                .unwrap()
-                .to_vec::<Complex32>()
-                .unwrap();
-            let e_vals = e_patch
-                .data()
-                .tensor(e_patch.data().node_index(&node).unwrap())
-                .unwrap()
-                .to_vec::<Complex32>()
-                .unwrap();
-            assert_eq!(a_vals.len(), e_vals.len());
-            for (av, ev) in a_vals.iter().zip(e_vals.iter()) {
-                assert_eq!(av.re.to_bits(), ev.re.to_bits());
-                assert_eq!(av.im.to_bits(), ev.im.to_bits());
-            }
-        }
-    }
-}
+use crate::common::{
+    assert_partitions_bit_identical_unordered_c32, assert_partitions_bit_identical_unordered_c64,
+    assert_partitions_bit_identical_unordered_f32, assert_partitions_bit_identical_unordered_f64,
+    make_c32_chain, make_c64_chain, make_f32_chain, make_f64_chain, make_lanes,
+};
 
 fn assert_partitions_close_to_serial_c64(
     actual: &PartitionedTreeTN<usize>,
@@ -538,12 +224,12 @@ fn scale_on_lanes_bit_identical_all_dtypes_and_edge_cases() {
         let res_f64 = part_f64
             .scale_on_lanes(real_scalar.clone(), &mut lanes)
             .unwrap();
-        assert_partitions_bit_identical_f64(&res_f64, &serial_f64);
+        assert_partitions_bit_identical_unordered_f64(&res_f64, &serial_f64);
 
         let res_f64_zero = part_f64
             .scale_on_lanes(zero_scalar.clone(), &mut lanes)
             .unwrap();
-        assert_partitions_bit_identical_f64(&res_f64_zero, &serial_f64_zero);
+        assert_partitions_bit_identical_unordered_f64(&res_f64_zero, &serial_f64_zero);
 
         let res_f64_c64 = one_node_f64
             .scale_on_lanes(complex_scalar.clone(), &mut lanes)
@@ -586,17 +272,17 @@ fn scale_on_lanes_bit_identical_all_dtypes_and_edge_cases() {
         let res_c64 = part_c64
             .scale_on_lanes(complex_scalar.clone(), &mut lanes)
             .unwrap();
-        assert_partitions_bit_identical_c64(&res_c64, &serial_c64);
+        assert_partitions_bit_identical_unordered_c64(&res_c64, &serial_c64);
 
         let res_f32 = part_f32
             .scale_on_lanes(real_scalar.clone(), &mut lanes)
             .unwrap();
-        assert_partitions_bit_identical_f32(&res_f32, &serial_f32);
+        assert_partitions_bit_identical_unordered_f32(&res_f32, &serial_f32);
 
         let res_c32 = part_c32
             .scale_on_lanes(complex_scalar.clone(), &mut lanes)
             .unwrap();
-        assert_partitions_bit_identical_c32(&res_c32, &ref_c32);
+        assert_partitions_bit_identical_unordered_c32(&res_c32, &ref_c32);
 
         let res_empty = empty
             .scale_on_lanes(real_scalar.clone(), &mut lanes)
@@ -671,7 +357,7 @@ fn axpby_truncated_on_lanes_parity_and_lane_invariance() {
             &mut session,
         )
         .unwrap();
-    assert_partitions_bit_identical_c64(&on_session_c64, &ref_c64);
+    assert_partitions_bit_identical_unordered_c64(&on_session_c64, &ref_c64);
 
     // 2. f64 with real scalars, zero coefficients, and complex scalars.
     let left_f64 = PartitionedTreeTN::from_subdomains(vec![
@@ -842,7 +528,7 @@ fn axpby_truncated_on_lanes_parity_and_lane_invariance() {
                     &mut lanes,
                 )
                 .unwrap();
-            assert_partitions_bit_identical_c64(&res_c64, &ref_c64);
+            assert_partitions_bit_identical_unordered_c64(&res_c64, &ref_c64);
 
             let res_f64 = left_f64
                 .axpby_truncated_on_lanes(
@@ -855,7 +541,7 @@ fn axpby_truncated_on_lanes_parity_and_lane_invariance() {
                     &mut lanes,
                 )
                 .unwrap();
-            assert_partitions_bit_identical_f64(&res_f64, &ref_f64);
+            assert_partitions_bit_identical_unordered_f64(&res_f64, &ref_f64);
 
             let res_f32 = left_f32
                 .axpby_truncated_on_lanes(
@@ -868,7 +554,7 @@ fn axpby_truncated_on_lanes_parity_and_lane_invariance() {
                     &mut lanes,
                 )
                 .unwrap();
-            assert_partitions_bit_identical_f32(&res_f32, &ref_f32);
+            assert_partitions_bit_identical_unordered_f32(&res_f32, &ref_f32);
 
             let res_c32 = left_c32
                 .axpby_truncated_on_lanes(
@@ -881,7 +567,7 @@ fn axpby_truncated_on_lanes_parity_and_lane_invariance() {
                     &mut lanes,
                 )
                 .unwrap();
-            assert_partitions_bit_identical_c32(&res_c32, &ref_c32);
+            assert_partitions_bit_identical_unordered_c32(&res_c32, &ref_c32);
         }
     }
 }
@@ -950,7 +636,7 @@ fn axpby_truncated_on_lanes_mismatched_layouts_and_coverage_clipping() {
                 &mut lanes,
             )
             .unwrap();
-        assert_partitions_bit_identical_c64(&res, &ref_lane);
+        assert_partitions_bit_identical_unordered_c64(&res, &ref_lane);
     }
 }
 
