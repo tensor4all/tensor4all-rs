@@ -116,6 +116,42 @@ fn rank_two_binary_star(sites: &[DynIndex], input: usize) -> TreeTN<IdxTensor, u
     TreeTN::from_tensors(vec![center, left, right], vec![0, 1, 2]).unwrap()
 }
 
+fn rank_two_quaternary_hub(sites: &[DynIndex], input: usize) -> TreeTN<IdxTensor, usize> {
+    assert_eq!(sites.len(), 5);
+    let bonds: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let root = IdxTensor::from_dense(
+        vec![bonds[0].clone(), sites[0].clone()],
+        (0..4)
+            .map(|flat| 0.4 + (flat * 3 + input * 7) as f64 / 19.0)
+            .collect(),
+    )
+    .unwrap();
+    let hub = IdxTensor::from_dense(
+        vec![
+            sites[1].clone(),
+            bonds[0].clone(),
+            bonds[1].clone(),
+            bonds[2].clone(),
+            bonds[3].clone(),
+        ],
+        (0..32)
+            .map(|flat| 0.3 + (flat * 5 + input * 11) as f64 / 37.0)
+            .collect(),
+    )
+    .unwrap();
+    let mut tensors = vec![root, hub];
+    tensors.extend((2..5).map(|site| {
+        IdxTensor::from_dense(
+            vec![bonds[site - 1].clone(), sites[site].clone()],
+            (0..4)
+                .map(|flat| 0.6 + (flat * 7 + input * 3 + site) as f64 / 23.0)
+                .collect(),
+        )
+        .unwrap()
+    }));
+    TreeTN::from_tensors(tensors, (0..5).collect()).unwrap()
+}
+
 fn check(n_probes: usize, relative_tolerance: f64) -> TreeAciProductErrorCheck {
     TreeAciProductErrorCheck {
         n_probes,
@@ -262,6 +298,38 @@ fn checks_a_rank_two_product_on_a_branching_tree_against_dense_reference() {
         max_bond_dim: Some(16),
         max_sweeps: 8,
         min_sweeps: 2,
+        ..TreeAciOptions::default()
+    };
+    let result =
+        hadamard_many_with_error_check::<f64, _>(&inputs, &options, &check(32, 1.0e-5)).unwrap();
+    let actual = result.tree.to_dense().unwrap().to_vec::<f64>().unwrap();
+    let max_error = actual
+        .iter()
+        .zip(&expected)
+        .map(|(actual, expected)| (actual - expected).abs())
+        .fold(0.0, f64::max);
+    assert!(max_error < 1.0e-8, "dense max error: {max_error:e}");
+}
+
+#[test]
+fn checks_a_rank_two_product_at_a_degree_four_hub_against_dense_reference() {
+    let sites: Vec<_> = (0..5).map(|_| DynIndex::new_dyn(2)).collect();
+    let inputs = [
+        rank_two_quaternary_hub(&sites, 0),
+        rank_two_quaternary_hub(&sites, 1),
+    ];
+    let dense_inputs = inputs
+        .iter()
+        .map(|tree| tree.to_dense().unwrap().to_vec::<f64>().unwrap())
+        .collect::<Vec<_>>();
+    let expected = (0..32)
+        .map(|flat| dense_inputs.iter().map(|values| values[flat]).product())
+        .collect::<Vec<f64>>();
+    let options = TreeAciOptions {
+        tolerance: 1.0e-11,
+        max_bond_dim: Some(16),
+        max_sweeps: 12,
+        min_sweeps: 3,
         ..TreeAciOptions::default()
     };
     let result =

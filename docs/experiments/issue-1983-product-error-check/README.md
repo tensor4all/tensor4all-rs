@@ -1,5 +1,9 @@
 # Issue 1983 product error check benchmark
 
+This is the historical baseline measured for issue #1983. The two-input,
+degree-three branch contraction was optimized later under issue #2014; see the
+[paired follow-up results](../issue-2014-product-error-check/README.md).
+
 ## Setup
 
 The Criterion benchmark compares `hadamard_many` with
@@ -36,9 +40,7 @@ calls from the same library build.
 
 The rank-2 tree confidence intervals overlap, so its small measured difference
 does not establish an overhead at this fixture size. The bond-8 tree shows the
-branching cost clearly: the generic Cartesian contraction is `O(d chi^6)` per
-degree-three node for two inputs, while sequential child/core contraction
-would be `O(d chi^4)`. The latter is not implemented; it is a shared checker
-optimization that would benefit every checked-product caller on branching
-trees. The machine-readable summary is in
+branching cost clearly: at this baseline, the generic Cartesian contraction
+is `O(d chi^6)` per degree-three node for two inputs. The later issue #2014 run
+measures the shared `O(d chi^4)` branch path. The machine-readable summary is in
 [`measurement.json`](measurement.json).

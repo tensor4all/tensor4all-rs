@@ -417,16 +417,33 @@ inputs, each probe costs `O(n d chi_A chi_B (chi_A + chi_B))`, plus a lower-rank
 contraction of the output. The workspace is checked against
 `TreeAciOptions::max_working_bytes`.
 
-Branching nodes use a generic Cartesian contraction. With two inputs, degree
-three, and equal bond dimension `chi`, one such node costs `O(d chi^6)` per
-probe; sequential child/core contraction would reduce this case to
-`O(d chi^4)`. The current checked path does not implement that optimization.
-The 15-node bond-8 benchmark measured 1.308 s with 10 probes versus 4.698 ms
-without the check in the same build (about 278x total runtime). This cost is
-specific to the checked path and grows steeply with branching bond dimension;
-the optimization belongs in the shared product-error checker so it benefits
-all checked-product callers. See the benchmark results for the setup and
-confidence intervals.
+For two input cores at a degree-three node (one parent and two children), the
+checker contracts each child message into its corresponding input-core slice
+before combining the transformed slices. With equal bond dimension `chi`, this
+reduces the per-probe node cost from the generic Cartesian `O(d chi^6)` to
+`O(d chi^4)`. The reusable branch temporaries are included in the
+`max_working_bytes` check. Other input counts and branch shapes, including a
+degree-four node with three children, retain the generic contraction and its
+higher cost. For a non-root node with `n` input cores and `q` child messages,
+the generic loop visits `chi^n * d * (chi^n)^q = d chi^(n(q+1))` output/site/
+child-combination tuples when all bonds have dimension `chi`. Thus a
+two-input degree-four node (`q=3`) has `O(d chi^8)` work, while a three-input
+degree-three node (`q=2`) has `O(d chi^9)` work. At `d=2` and `chi=8`, these
+are 33,554,432 and 268,435,456 loop iterations per node and probe. These are
+counts from the generic loop, not measured latencies. A general sequential
+kernel must contract rank-`n` child messages and account for its intermediate
+tensors; this change only validates and specializes the two-input,
+two-child case. Further optimization belongs in the shared checker
+contraction path, where contraction order and workspace can be validated for
+all input counts.
+
+On the 15-node two-input binary-tree benchmark, the checked mean for bond 8
+fell from 1,321.8 ms to 10.096 ms across 10 probes. The unchecked mean was
+4.7123 ms, but both calls ended after two sweeps at the rank cap with 14
+saturated edges; this early stop makes a checked/unchecked ratio a poor cost
+summary. The measured absolute check additions were 0.292 ms at bond 2,
+1.103 ms at bond 4, and 5.384 ms at bond 8. See the issue #2014 benchmark
+results for the paired confidence intervals and all acceptance checks.
 
 This estimate is a check, not a bound or certificate. A localized missing peak
 contributes its exact error magnitude to each probe, but an error spread across
