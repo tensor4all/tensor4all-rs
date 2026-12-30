@@ -248,13 +248,17 @@ jobs:
         # spread. 45 s is above the slowest observed at `ci-pr` with margin; the
         # optimized `linux-nightly` suite keeps the 2 s limit. No test at
         # `ci-pr` currently exceeds 45 s, so no --slow-test-reason entries are
-        # needed here. The 300 s suite budget is unchanged. The diagnostics
-        # wrapper fails the job when the suite outgrows the budget
-        # (CONTRIBUTING.md, CI time budget), prints the ten slowest tests, and
-        # requires a written --slow-test-reason for a test between the soft and
-        # hard limits.
+        # needed here. The 300 s suite budget is unchanged. The compile-time
+        # budget is 235 s: build_finished_seconds was 169.7 s on run
+        # 52755283676, 180.3 s on run 52767110424 and 171.3 s on run 52775165331
+        # after #2008, so the slowest 180.3 s plus 30% is 234.4 s, rounded up
+        # (CONTRIBUTING.md, CI time budget). The diagnostics wrapper fails the
+        # job when the build or the suite outgrows its budget, prints the ten
+        # slowest tests, and requires a written --slow-test-reason for a test
+        # between the soft and hard limits.
         run: >-
           python3 scripts/ci-build-diagnostics.py --budget-seconds 300
+          --compile-budget-seconds 235
           --test-limit-seconds 45
           nextest -- cargo nextest run --locked --cargo-profile ci-pr --workspace --lib --bins --tests --timings -v
 

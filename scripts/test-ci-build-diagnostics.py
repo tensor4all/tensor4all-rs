@@ -91,6 +91,58 @@ class BuildDiagnosticsTests(unittest.TestCase):
             self.assertTrue(summary["budget_exceeded"])
 
 
+    def test_compile_budget_is_recorded_and_fails_the_wrapper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
+                       "--compile-budget-seconds", "0", "probe", "--", sys.executable, "-c",
+                       "print('Finished release target(s) in 1s'); "
+                       "print('Summary [  10.0s] 1 test run: 1 passed')"]
+            result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("above its 0s budget", result.stderr)
+            summary = json.loads((Path(directory) / "probe.json").read_text())
+            self.assertGreater(summary["build_finished_seconds"], 0.0)
+            self.assertEqual(summary["compile_budget_seconds"], 0.0)
+            self.assertTrue(summary["compile_budget_exceeded"])
+
+    def test_compile_budget_accepts_a_fast_build_and_an_unreached_budget(self):
+        for extra, expected in ((["--compile-budget-seconds", "300"], 0), ([], 0)):
+            with tempfile.TemporaryDirectory() as directory:
+                command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
+                           *extra, "probe", "--", sys.executable, "-c",
+                           "print('Finished release target(s) in 1s')"]
+                result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected)
+                summary = json.loads((Path(directory) / "probe.json").read_text())
+                self.assertGreater(summary["build_finished_seconds"], 0.0)
+                self.assertFalse(summary["compile_budget_exceeded"])
+                if extra:
+                    self.assertEqual(summary["compile_budget_seconds"], 300.0)
+                else:
+                    self.assertIsNone(summary["compile_budget_seconds"])
+
+    def test_compile_budget_reports_a_missing_marker_and_keeps_a_child_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
+                       "--compile-budget-seconds", "300", "probe", "--", sys.executable, "-c",
+                       "print('no build marker here')"]
+            result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("no Cargo Finished line", result.stderr)
+
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
+                       "--compile-budget-seconds", "0", "probe", "--", sys.executable, "-c",
+                       "print('Finished release target(s) in 1s'); raise SystemExit(7)"]
+            result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 7)
+            summary = json.loads((Path(directory) / "probe.json").read_text())
+            self.assertTrue(summary["compile_budget_exceeded"])
+
     def test_test_limit_prints_slowest_and_accepts_a_written_reason(self):
         with tempfile.TemporaryDirectory() as directory:
             command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
