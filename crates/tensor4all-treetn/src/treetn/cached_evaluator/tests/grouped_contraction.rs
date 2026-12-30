@@ -630,6 +630,7 @@ fn prepared_branch_slice_cache_reuses_hits_and_returns_over_budget_fallbacks() {
             raw: &raw,
             physical_values: &physical_values,
             child1_columns: &child1_columns,
+            child1_assignments: &(0..physical_values.len()).collect::<Vec<_>>(),
             child2_columns: &child2_columns,
         },
     )
@@ -645,6 +646,7 @@ fn prepared_branch_slice_cache_reuses_hits_and_returns_over_budget_fallbacks() {
             raw: &vec![999.0; raw.len()],
             physical_values: &physical_values,
             child1_columns: &child1_columns,
+            child1_assignments: &(0..physical_values.len()).collect::<Vec<_>>(),
             child2_columns: &child2_columns,
         },
     )
@@ -665,6 +667,7 @@ fn prepared_branch_slice_cache_reuses_hits_and_returns_over_budget_fallbacks() {
             raw: &raw,
             physical_values: &physical_values_with_new_slice,
             child1_columns: &child1_columns,
+            child1_assignments: &(0..physical_values_with_new_slice.len()).collect::<Vec<_>>(),
             child2_columns: &child2_columns,
         },
     )
@@ -693,6 +696,7 @@ fn prepared_branch_slice_cache_reuses_hits_and_returns_over_budget_fallbacks() {
             raw: &raw,
             physical_values: &physical_values,
             child1_columns: &child1_columns,
+            child1_assignments: &(0..physical_values.len()).collect::<Vec<_>>(),
             child2_columns: &child2_columns,
         },
     )
@@ -772,6 +776,7 @@ fn prepared_branch_slices_match_scalar_for_all_real_axis_orders_and_unequal_bond
                             raw: &raw,
                             physical_values: &physical_values,
                             child1_columns: &child1_columns,
+                            child1_assignments: &(0..physical_values.len()).collect::<Vec<_>>(),
                             child2_columns: &child2_columns,
                         },
                     )
@@ -857,6 +862,7 @@ fn prepared_branch_slices_match_scalar_for_all_complex_axis_orders_and_unequal_b
                             raw: &raw,
                             physical_values: &physical_values,
                             child1_columns: &child1_columns,
+                            child1_assignments: &(0..physical_values.len()).collect::<Vec<_>>(),
                             child2_columns: &child2_columns,
                         },
                     )
