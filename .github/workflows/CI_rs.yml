@@ -54,11 +54,11 @@ jobs:
 
       - name: Check explicit-only library crates (#1403)
         # Library builds are explicit by default; only test/bench builds and the
-        # C API, Python and docs crates opt into `global-defaults`. Fail if a
-        # library dependency edge turns it back on for this set: every workspace
-        # library that depends on tensor4all-core except the context-free
-        # facades that opt in on purpose (tensor4all-capi, tensor4all-hdf5);
-        # the tools under xtask/ and tools/ do not depend on core.
+        # Python and docs crates opt into `global-defaults`. Fail if a library
+        # dependency edge turns it back on for this set: every workspace library
+        # that depends on tensor4all-core except the context-free facade that
+        # opts in on purpose (tensor4all-hdf5); the tools under xtask/ and
+        # tools/ do not depend on core.
         run: |
           LIBS="-p tensor4all-tensorbackend -p tensor4all-core -p tensor4all-simplett -p tensor4all-aci -p tensor4all-treetn -p tensor4all-treeaci -p tensor4all-treersi -p tensor4all-treetci -p tensor4all-tensorci -p tensor4all-interpolativeqtt -p tensor4all-quanticstci -p tensor4all-quanticstransform -p tensor4all-itensorlike -p tensor4all-partitionedtreetn"
           # Capture first, so a failing `cargo tree` fails the step instead of
@@ -322,16 +322,10 @@ jobs:
         with:
           components: clippy
 
-      - name: Install cbindgen
-        run: cargo install cbindgen --version 0.29.2 --locked
-
       - uses: Swatinem/rust-cache@v2
         with:
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Check generated C API header
-        run: ./scripts/check-capi-header.sh
 
       - name: Generate and verify public API inventory
         run: cargo run --locked -p xtask --release -- api-dump

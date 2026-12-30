@@ -154,22 +154,6 @@ The public batch callbacks (`crossinterpolate2*`,
 from the source chain. `anyhow` there is an internal choice, not the caller's
 obligation (#1023).
 
-### C API Error Handling
-
-`tensor4all-capi` preserves error details through `t4a_last_error_message`; ABI
-rules in `docs/CAPI_DESIGN.md`.
-
-- Fallible C API functions return `enum t4a_status_code`, not a bare `int` or
-  generic `StatusCode` typedef.
-- Use `run_catching`, `unwrap_catch`, `capi_error`, and `err_status` so `Err(e)`
-  values and panic payloads reach `t4a_last_error_message`.
-- **No new `catch_unwind` / `Err(_) => T4A_INTERNAL_ERROR` patterns** that drop
-  error messages.
-- Release builds omit Rust debug info. For source-level backtraces through
-  Tensor4all.jl or the C API, build with
-  `cargo build --profile release-debug -p tensor4all-capi` and run the caller
-  with `RUST_BACKTRACE=1`.
-
 ## Testing
 
 ```bash
@@ -238,7 +222,7 @@ alike.
   instead of exposing internals.
 - **Prefer type-generic Rust APIs.** No scalar-specific entry points such as
   `*_f64` / `*_c64` when a generic form is possible; prefer the generic form in
-  library code, tests, examples, and docs. The C API / FFI boundary is exempt.
+  library code, tests, examples, and docs. The paused C API / FFI boundary is exempt.
 - Examples: `scalar.real()`, `scalar.is_complex()`, `scalar.is_zero()` instead
   of `match scalar { AnyScalar::F64(x) => ... }`; `AnyScalar::new_real(1.0)`
   instead of `AnyScalar::F64(1.0)`; `AnyScalar::new_complex(re, im)` instead
@@ -283,32 +267,20 @@ fn test_op_c64() { test_op_generic::<Complex64>(); }
 
 ## C API & Language Bindings
 
-The C API is the binding boundary for C, C++, and Julia; patterns in
-`docs/CAPI_DESIGN.md`. Bindings: [Tensor4all.jl](https://github.com/tensor4all/Tensor4all.jl)
-(separate repo).
+The C API (`tensor4all-capi`) is paused since tensor4all-rs#1994: it is
+excluded from the workspace, is not built or tested, and may not compile with
+the current crates. Do not change it together with Rust changes. To resume it,
+follow the note at the top of `crates/tensor4all-capi/README.md` (move it back
+to `members`, repair it, run the header check and its tests).
 
 Python uses a direct PyO3 boundary instead: `crates/tensor4all-py` wraps the
-public Rust APIs of `tensor4all-core` and `tensor4all-treetn` and is not part of
-the C API surface. It is a prototype and not a workspace member (it links
-CPython); see `crates/tensor4all-py/README.md`. Features needed by Python still
-land in the Rust crates first.
+public Rust APIs of `tensor4all-core` and `tensor4all-treetn`. It is a
+prototype and not a workspace member (it links CPython); see
+`crates/tensor4all-py/README.md`. Features needed by Python still land in the
+Rust crates first.
 
 Truncation tolerance: support both `cutoff` (ITensors) and `rtol`
 (tensor4all-rs); `rtol = √cutoff`.
-
-### Cross-repo development with Tensor4all.jl
-
-When a Tensor4all.jl feature needs new C API functions:
-
-1. Develop both sides locally; Tensor4all.jl's `deps/build.jl` uses a local
-   Rust build via `TENSOR4ALL_RS_PATH`.
-2. Test both sides locally until all tests pass.
-3. Create and merge the tensor4all-rs PR **first**.
-4. Update the pin hash in Tensor4all.jl `deps/build.jl` to the merged remote
-   commit and create the Tensor4all.jl PR.
-
-Issue templates: `.github/ISSUE_TEMPLATE/`. Feature requests from Tensor4all.jl
-link the related Julia-side issue.
 
 ## Dependencies
 

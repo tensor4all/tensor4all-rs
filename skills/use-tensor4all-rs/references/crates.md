@@ -467,9 +467,9 @@ has the entry-point mapping (`PartitionedTT` -> `PartitionedTreeTN`,
   group; load all or a named subset. Use it for tens of trees or more.
 - Features: `link` (default, compile-time HDF5), `runtime-loading` (dlopen for FFI).
 
-## tensor4all-capi — C FFI
+## tensor4all-capi — C FFI (paused)
 
-Status enum `t4a_status_code` with `T4A_` prefix (`T4A_SUCCESS`, `T4A_NULL_POINTER`, `T4A_INTERNAL_ERROR`). Header `crates/tensor4all-capi/include/tensor4all_capi.h` regenerated with `cbindgen`. See `docs/CAPI_DESIGN.md`. Wrapped by Tensor4all.jl. Not for direct Rust use.
+Paused since tensor4all-rs#1994: excluded from the workspace, not built or tested, and may not compile with the current crates. See the note at the top of `crates/tensor4all-capi/README.md` before touching it.
 
 ## tensor4all-treersi — experimental tree RSI products
 

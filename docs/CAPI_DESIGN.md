@@ -1,5 +1,14 @@
 # C API Design Guidelines
 
+> **Paused (tensor4all-rs#1994).** `tensor4all-capi` is excluded from the
+> workspace, is not built or tested, and may not compile with the current
+> crates. The last commit where it was built and tested is
+> `077dc248f500b1b225cc462a9a935e486f1e0344` (`fix(treetn): give SRC probe
+> vectors a fixed length per site (#1870) (#1871)`, 2026-12-23). To take it up
+> again, move `crates/tensor4all-capi` from `exclude` back to `members` in the
+> root `Cargo.toml`, repair it against the current crates, and run
+> `./scripts/check-capi-header.sh` and the crate tests.
+
 This document describes the current `tensor4all-capi` surface and the design
 rules that new C-facing entry points must follow. The crate intentionally keeps
 a small Julia-oriented ABI rather than mirroring the full Rust API.

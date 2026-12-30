@@ -97,7 +97,7 @@ Follow the repository vocabulary documented in the [architecture guide](docs/boo
 - `_batched` for batched input;
 - `_owned` only when input ownership enables a distinct optimization.
 
-Use `max_bond_dim: Option<usize>` for bond caps and `SvdTruncationPolicy` for SVD truncation. Dense flat buffers are column-major. Do not add scalar-specific Rust entry points when a generic API works; scalar-specific names belong at the C FFI boundary.
+Use `max_bond_dim: Option<usize>` for bond caps and `SvdTruncationPolicy` for SVD truncation. Dense flat buffers are column-major. Do not add scalar-specific Rust entry points when a generic API works; scalar-specific names belong at the C FFI boundary (paused, see tensor4all-rs#1994).
 
 ## Changelog entries
 
@@ -151,7 +151,7 @@ existing `debug = 0` settings remain unchanged.
 | Crate-local code | Formatting, focused changed-crate regression tests (or `cargo check` for compile-only changes), changed-crate Clippy, and relevant deterministic scripts. |
 | Documentation/API | For prose only, check links and consistency. For changed examples/APIs, run affected crate doctests and rustdoc; run `./scripts/test-mdbook.sh` when guide snippets or their APIs change. |
 | Cross-crate, manifests, dependencies, features | Expand checks to affected dependents and feature configurations; use the full workspace when the impact is workspace-wide or uncertain. Run boundary checks for dependency changes. |
-| Numerical, FFI, unsafe, optimization-sensitive code | Run focused numerical/boundary regressions and relevant audits; include release tests where optimized behavior matters (including unsafe changes), and benchmarks for performance claims. C API changes require the header check and affected binding validation. |
+| Numerical, FFI, unsafe, optimization-sensitive code | Run focused numerical/boundary regressions and relevant audits; include release tests where optimized behavior matters (including unsafe changes), and benchmarks for performance claims. |
 | CI/helpers | Run the changed helper's tests and relevant deterministic checks; reproduce affected jobs as needed. Unknown changes use the conservative code-change tier. |
 | Release preparation or hosted-CI failure reproduction | Run the applicable release gates or failing job commands; full local CI-equivalent validation is appropriate for broad failures or explicit maintainer requests. Publication remains human-only. |
 
@@ -178,8 +178,7 @@ night files a `ci-nightly` issue. That workflow pins its Rust toolchain because 
 thresholds are measured percentages; bump it in a dedicated PR and re-measure there. Consult `.github/workflows/CI_rs.yml`
 for the current commands and platform setup. The following commands are useful
 when broader local validation is needed, not as a checklist for every push.
-They require `cargo-nextest`, mdBook 0.5.2, the HDF5 development library, and
-(for C-header checks) cbindgen 0.29.2.
+They require `cargo-nextest`, mdBook 0.5.2, and the HDF5 development library.
 
 ```bash
 cargo fmt --all -- --check
@@ -191,7 +190,6 @@ cargo test --profile ci -p tensor4all-hdf5
 cargo test --doc --profile ci --workspace -j 8
 TENSOR4ALL_CARGO_PROFILE=ci ./scripts/test-mdbook.sh
 cargo doc --workspace --no-deps
-./scripts/check-capi-header.sh
 cargo run -p xtask --release -- api-dump
 ```
 

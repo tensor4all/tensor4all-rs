@@ -2,7 +2,9 @@
 # `tensor4all-py` (PyO3 bindings) is intentionally not a workspace member: it
 # links libpython, which the Rust-only CI matrix does not provide. Build it from
 # its own directory (see crates/tensor4all-py/README.md).
-exclude = ["crates/tensor4all-py"]
+# `tensor4all-capi` is paused (tensor4all-rs#1994): it stays in the repository
+# but is excluded from the workspace and is not built or tested.
+exclude = ["crates/tensor4all-py", "crates/tensor4all-capi"]
 members = [
     "crates/tensor4all-aci",
     "crates/tensor4all-treeaci",
@@ -18,7 +20,6 @@ members = [
     "crates/tensor4all-quanticstci",
     "crates/tensor4all-interpolativeqtt",
     "crates/tensor4all-treetci",
-    "crates/tensor4all-capi",
     "crates/tensor4all-hdf5",
     "benchmarks/rust",
     "tools/api-dump",
@@ -37,7 +38,7 @@ license = "MIT"
 repository = "https://github.com/tensor4all/tensor4all-rs"
 
 # Keep ordinary local profiles free of debug info (shared rule: build-artifact
-# hygiene). For Rust source-level C API diagnostics or debugger sessions, build
+# hygiene). For Rust source-level diagnostics or debugger sessions, build
 # with --profile release-debug. One-command dev/test overrides remain available
 # through CARGO_PROFILE_DEV_DEBUG=2 / CARGO_PROFILE_TEST_DEBUG=2.
 [profile.dev]
