@@ -139,8 +139,7 @@ fn opt_first_pivot_continues_extreme_scale_sweeps_until_convergence() {
                 (1, 1) => 3.0 * scale,
                 _ => unreachable!(),
             };
-            let pivot = opt_first_pivot::<f64, _>(&f, &[2, 2], &vec![0, 0], 10);
-            pivot
+            opt_first_pivot::<f64, _>(&f, &[2, 2], &vec![0, 0], 10)
         })
         .collect();
     assert_eq!(actual, vec![vec![1, 1]; scales.len()]);
