@@ -23,6 +23,7 @@ def cases(trees, arms):
 
 
 CASES = cases(("comb", "binary"), ARMS) + cases(("hub",), ["flat", "flat_wide"])
+CASES += cases(("spread16", "spread64"), ["flat", "flat_wide", "flat_b16", "flat_b64"])
 CONTROL_CASES = cases(("comb", "binary"), CONTROLS)
 
 # The timed processes in the order run.sh starts them; each has one record STATE, RUN and END, in this order.
@@ -31,7 +32,7 @@ PROCESSES = [
     for r in range(1, ROUNDS + 1)
     for threads in (1, 4)
     for side in (SIDES if r % 2 else SIDES[::-1])
-    for trees in ("comb+binary", "hub")
+    for trees in ("comb+binary", "hub", "spread16+spread64")
 ]
 RECORDS = [(kind, *process) for process in PROCESSES for kind in ("STATE", "RUN", "END")]
 SUMMARIES = [(*process, tree, bond) for process in PROCESSES for tree in process[3].split("+") for bond in (16, 64, 128)]

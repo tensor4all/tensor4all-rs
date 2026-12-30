@@ -1,8 +1,9 @@
 //! Batch evaluation of a random TreeTN at many points: TreeTNCachedEvaluator against a whole-batch reference.
 //!
-//! Usage: shared_prefixes <threads> <reps> [topology ...]   (topologies: comb, binary, hub; default the first two)
+//! Usage: shared_prefixes <threads> <reps> [topology ...]   (topologies: comb, binary, hub, spread16, spread64;
+//! default the first two)
 //! Environment: BATCH_CHIS, BATCH_NS, BATCH_ARMS (comma-separated lists).
-//! Every node carries one site of dimension 2. Bonds: min(chi, 2^min(sites on either side)).
+//! Every node carries one site of dimension 2, except the branch node of spread<d>, whose site has dimension d. Bonds: min(chi, 2^min(sites on either side)).
 //! Points: N uniform random pairs (left, right) from two pools of min(ceil(2 sqrt N), 2^sites) distinct uniform random
 //! half-assignments, the halves being the two sides of one edge (comb: tooth 0 | the rest; binary: left subtree | the rest).
 //! Arms, interleaved per rep: `cand` = evaluate_candidates_typed(left pool, right pool, Pairs) (the API given the
@@ -43,6 +44,26 @@ impl Rng {
     }
 }
 
+/// Sites on each chain of spread<d>.
+const SPREAD_CHAIN: usize = 10;
+
+/// Root 0, the branch node 1 below it, and two chains of `length` sites below that.
+fn two_chains(length: usize) -> Vec<Option<usize>> {
+    (0..2 + 2 * length)
+        .map(|v| match v {
+            0 => None,
+            1 => Some(0),
+            _ if (v - 2) % length == 0 => Some(1),
+            _ => Some(v - 1),
+        })
+        .collect()
+}
+
+/// Site dimension of the branch node 1 of spread<d>.
+fn spread_dimension(topology: &str) -> Option<usize> {
+    topology.strip_prefix("spread")?.parse().ok()
+}
+
 /// Parent of every node (None at the root), node = site.
 fn topology(name: &str) -> (Vec<Option<usize>>, usize, usize) {
     match name {
@@ -60,18 +81,9 @@ fn topology(name: &str) -> (Vec<Option<usize>>, usize, usize) {
         // complete binary tree of depth 4 (31 nodes), children of v are 2v+1, 2v+2.
         "binary" => ((0..31).map(|v| (v > 0).then(|| (v - 1) / 2)).collect(), 0, 1),
         // hub 1 below the root 0, with two chains of 14 sites; read at the root.
-        "hub" => (
-            (0..30usize)
-                .map(|v| match v {
-                    0 => None,
-                    1 => Some(0),
-                    2 | 16 => Some(1),
-                    _ => Some(v - 1),
-                })
-                .collect(),
-            0,
-            1,
-        ),
+        "hub" => (two_chains(14), 0, 1),
+        // the same with chains of 10 sites and a site of dimension 16 or 64 on the branch node.
+        "spread16" | "spread64" => (two_chains(SPREAD_CHAIN), 0, 1),
         _ => panic!("unknown topology {name}"),
     }
 }
@@ -122,17 +134,19 @@ fn run(topo: &str, chi: usize, n: usize, threads: usize, reps: usize) -> anyhow:
     let bond_index: Vec<DynIndex> = (0..n_sites)
         .map(|v| DynIndex::new_dyn(if v == root { 1 } else { bond(v) }))
         .collect();
-    let site_index: Vec<DynIndex> = (0..n_sites).map(|_| DynIndex::new_dyn(2)).collect();
+    let spread = spread_dimension(topo);
+    let site_dim = |v: usize| spread.filter(|_| v == 1).unwrap_or(2);
+    let site_index: Vec<DynIndex> = (0..n_sites).map(|v| DynIndex::new_dyn(site_dim(v))).collect();
     let nodes: Vec<Node> = (0..n_sites)
         .map(|v| {
             let parent_dim = if v == root { 1 } else { bond(v) };
-            let fan_in: usize = children[v].iter().map(|&c| bond(c)).product::<usize>() * 2;
+            let fan_in: usize = children[v].iter().map(|&c| bond(c)).product::<usize>() * site_dim(v);
             let scale = 1.0 / (fan_in as f64).sqrt();
             let len = parent_dim * fan_in;
             let data = (0..len).map(|_| C::new(rng.unit(), rng.unit()) * scale).collect();
             Node {
                 site: v,
-                site_dim: 2,
+                site_dim: site_dim(v),
                 parent_dim,
                 children: children[v].clone(),
                 data,
@@ -193,7 +207,27 @@ fn run(topo: &str, chi: usize, n: usize, threads: usize, reps: usize) -> anyhow:
             });
         }
     }
-    let center = (topo == "hub").then_some(root);
+    // spread<d>: consecutive points take the branch values 0, 1, .., d - 1 in turn, so a batch of at most d points has
+    // one point per value; points with the same value have distinct chain-1 assignments, so none share a prefix.
+    if let Some(d) = spread {
+        let assignments = 1 << SPREAD_CHAIN;
+        anyhow::ensure!(
+            n.div_ceil(d) <= assignments,
+            "spread{d} holds at most {} points",
+            d * assignments
+        );
+        for (i, point) in points.chunks_exact_mut(n_sites).enumerate() {
+            let chain1 = (i / d * 331 + i % d * 17) % assignments;
+            let chain2 = (i * 597 + 11) % assignments;
+            point[0] = 0;
+            point[1] = i % d;
+            (0..SPREAD_CHAIN).for_each(|b| {
+                point[2 + b] = chain1 >> b & 1;
+                point[2 + SPREAD_CHAIN + b] = chain2 >> b & 1;
+            });
+        }
+    }
+    let center = (topo == "hub" || spread.is_some()).then_some(root);
     let bonds: Vec<usize> = (0..n_sites).filter(|&v| v != root).map(bond).collect();
     log(format!(
         "config {topo} chi {chi} N {n} threads {threads} sites {n_sites} max_bond {} pools {}x{}",

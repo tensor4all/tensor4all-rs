@@ -97,33 +97,47 @@ the change is not promoted. It is promoted only if all gates pass.
 
 The first run ([`superseded-run/`](../experiments/issue-1962-shared-prefixes/superseded-run/results.md)) is kept but is not evidence: its log has one load record per pair of processes, so the per-process gates are not evidenced for every process. A complete new run under the same registration supersedes it.
 
-**Decision: promoted.** In the new run all validity gates and all other gates pass. It is
-complete: 80 processes, each with one record before and one after it, and 11520 samples,
-nothing repeated or dropped. Full results:
-[`results.md`](../experiments/issue-1962-shared-prefixes/results.md), with the rows in
-[`results.csv`](../experiments/issue-1962-shared-prefixes/results.csv) and the raw log in
-[`run.log.gz`](../experiments/issue-1962-shared-prefixes/run.log.gz).
+That second run ([`superseded-run-2/`](../experiments/issue-1962-shared-prefixes/superseded-run-2/results.md)) passed all gates, but for an earlier candidate and without a case of many physical values. The amendment below replaces it.
 
-**Primary result.** Binary tree, bond 128, 1 thread, flat, one batch: 1.85 times
-faster, 95 % interval 1.76–1.94 (required: lower end at least 1.3, width at most 20 %
-of the ratio; measured width 10 %).
+## Amendment of the registration
 
-**Validity.** At most 0.73 CPU busy on cores 0–7 and a machine load of at most 5.53;
-governor and boost unchanged. Control ratios: geometric mean 1.01, range 0.98–1.06.
-Values agree to 2.9e-15 of max |f|. None of the other 155 product cases is slower
-beyond the 5 % floor.
+Written before the run it governs and not changed after it. The registration above stays
+as history. It holds for the new run too, except for what is stated here.
 
-**Limitations.**
+**Reason.** The earlier candidate built a hash map and two vectors for every
+physical-value group, also for a group of one point, which has nothing to share. The
+hub has two physical values, so it does not show that cost. The new candidate does
+not number single-point groups, and the other groups of a kernel call reuse one map and
+two vectors.
 
-- Other activity on the machine raised the load to 3.5–5.5 for about ten minutes in
-  rounds 4 and 5. This is within the registered limits, and those rounds are included.
-- Default flat calls do not gain (ratios 0.97–1.02 on the comb and binary trees): their
-  internal batches are too small to share prefixes. Flat calls gain from about 256
-  points per batch, clearly from about 1000, and at bond 16 at most 3 % at any batch size.
-- Six flat cases at default or small batches, five of them on the comb, have ratios of
-  0.98–0.99 with an interval entirely below 1.
-- Four cases are not resolved, among them the binary tree at bond 64 on 1 thread with
-  one batch (1.23, interval 1.07–1.35). They support no claim.
-- On the hub, where no prefix is shared, no cost is visible, but bond 16 on 4 threads
-  with default options is not resolved (1.00, interval 0.82–1.08).
-- One machine, `Complex64` and one GEMM backend. Frequencies were not fixed.
+**Revisions.** Baseline: unchanged, `248be6aeebe0f7d0185e257aa27a6265810bc54f`.
+Candidate: `28836b359dda10e70bf5e91ebb63ca77a9066446`. Later commits of the PR add only
+this record, the experiment files, the results and the numbers in the changelog
+fragment.
+
+**Added cases.** `spread16` and `spread64`: a root, one branch node below it whose site
+has dimension 16 or 64, and two chains of 10 sites. The chains are short, so their
+messages are soon cached and the branch node does most of the work. Consecutive points
+take the branch values 0, 1, … in turn, so a batch with no more points than the site
+dimension holds only single-point groups. Points with the same value have distinct first-chain assignments,
+so no case shares a prefix. 1e4 points, `Complex64`, bonds 16, 64 and 128, 1 and 4
+threads:
+
+| calls | groups in a batch, dimension 16 | dimension 64 | cases |
+|---|---|---|---|
+| flat: `max_batch_points` 16 | 16 of one point | 16 of one point | 12 |
+| flat: `max_batch_points` 64 | 16 of 4 points | 64 of one point | 12 |
+| flat: one batch | 16 of 625 points | 64 of 156 or 157 points | 12 |
+| flat: default options | set by the evaluator | set by the evaluator | 12 |
+
+That makes 204 product cases and, as before, 36 control cases.
+
+**Processes.** In every round, thread count and build, a third process times the two new
+trees after the hub. This gives 120 timed processes, each with one host-state record
+before and one after it, and 14400 samples. `report.py` requires all of them.
+
+**Statistic and gates.** Unchanged: 10 rounds of 3 repetitions, the same ratio and
+interval, the same validity gates, the same primary case and thresholds. The
+non-regression gate now covers the other 203 product cases, with the same 5 % floor for
+the new ones. The correctness gate applies to the new candidate and includes the new
+tests of single-point groups.

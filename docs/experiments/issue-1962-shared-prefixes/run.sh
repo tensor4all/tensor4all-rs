@@ -50,6 +50,7 @@ for round in $(seq $rounds); do
     for side in $order; do
       BATCH_NS=100000 timed "$side" "$threads" "$round" comb binary
       BATCH_NS=10000 BATCH_ARMS=flat,flat_wide timed "$side" "$threads" "$round" hub
+      BATCH_NS=10000 BATCH_ARMS=flat,flat_wide,flat_b16,flat_b64 timed "$side" "$threads" "$round" spread16 spread64
     done
   done
 done

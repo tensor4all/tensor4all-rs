@@ -1,6 +1,9 @@
-# Results of the registered paired run (#1962)
+# Superseded second run (#1962): an earlier candidate
 
-Protocol and gates: [work log](../../worklogs/2026-12-30-1962-shared-prefixes.md). Written by `report.py` from the
+It measured 962ddfb7, before single-point groups skipped the prefix numbering, and has no
+case with many physical values. The amended registration replaces it.
+
+Protocol and gates: [work log](../../../worklogs/2026-12-30-1962-shared-prefixes.md). Written by `report.py` from the
 raw log `run.log.gz` (unpack it first); `results.csv` holds the same rows. "before" is the
 baseline, "after" the candidate, and before/after is above 1 when the candidate is faster.
 
