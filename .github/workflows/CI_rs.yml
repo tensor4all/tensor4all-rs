@@ -240,19 +240,22 @@ jobs:
         # workflow keep them compiling. The job runs the `ci-pr` profile:
         # workspace crates compile at opt-level 0 (debug assertions and overflow
         # checks on) while dependencies keep release optimization. Because the
-        # workspace code is unoptimized, the per-test limit here is 20 s (40 s
-        # hard fail), calibrated from run 52731436078 at `ci-pr` (AMD EPYC 9V45,
-        # slowest test 16.509 s, ten slowest 7.1-16.5 s) and kept below the 30 s
-        # heavy-tests limit; the optimized `linux-nightly` suite keeps the 2 s
-        # limit. No test at `ci-pr` currently exceeds 20 s, so no
-        # --slow-test-reason entries are needed here. The 300 s suite budget is
-        # unchanged. The diagnostics wrapper fails the job when the suite
-        # outgrows the budget (CONTRIBUTING.md, CI time budget), prints the ten
-        # slowest tests, and requires a written --slow-test-reason for a test
-        # between the soft and hard limits.
+        # workspace code is unoptimized, the per-test limit here is 45 s (90 s
+        # hard fail), calibrated from the `ci-pr` runs on the two GitHub runner
+        # CPU classes: run 52731436078 (AMD EPYC 9V45, slowest test 16.509 s,
+        # ten slowest 7.1-16.5 s) and run 52736560537 (AMD EPYC 7763, slowest
+        # 30.601 s, second 25.283 s, ten slowest 12.1-30.6 s), a 1.85x runner
+        # spread. 45 s is above the slowest observed at `ci-pr` with margin; the
+        # optimized `linux-nightly` suite keeps the 2 s limit. No test at
+        # `ci-pr` currently exceeds 45 s, so no --slow-test-reason entries are
+        # needed here. The 300 s suite budget is unchanged. The diagnostics
+        # wrapper fails the job when the suite outgrows the budget
+        # (CONTRIBUTING.md, CI time budget), prints the ten slowest tests, and
+        # requires a written --slow-test-reason for a test between the soft and
+        # hard limits.
         run: >-
           python3 scripts/ci-build-diagnostics.py --budget-seconds 300
-          --test-limit-seconds 20
+          --test-limit-seconds 45
           nextest -- cargo nextest run --locked --cargo-profile ci-pr --workspace --lib --bins --tests --timings -v
 
       - name: Save the kache store
