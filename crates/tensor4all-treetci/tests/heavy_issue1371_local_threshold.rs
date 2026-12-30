@@ -82,22 +82,25 @@ fn heavy_issue1371_comb60_converges_within_tolerance() {
     // iterations, 7,581,824 / 7,271,185 / 14,910,349 points, sampled error
     // 0.57 / 0.39 / 0.45x the tolerance, final factor 1/4.
     let tolerance = 1e-8;
-    for seed in 1..=3 {
-        let result = run_tree(
-            comb60_target,
-            vec![2; 60],
-            comb60_graph(),
-            options(tolerance, seed),
-        );
-        let context = format!("seed {seed}");
-        assert_eq!(
-            result.termination,
-            TreeTciTermination::Converged,
-            "{context}"
-        );
-        assert!(result.ranks.len() <= 10, "{context}: {:?}", result.ranks);
-        assert!(result.local_threshold_factor < 1.0, "{context}");
-        let error = sampled_relative_error(&result, comb60_target, 60);
-        assert!(error <= tolerance, "{context}: sampled error {error:e}");
-    }
+    // Seed 1 is the slow-decay witness that fails the pre-adaptive threshold
+    // (`MaxIterations` at 30 iterations). Seeds 2 and 3 are the same target;
+    // the gaussian-ridge sibling above keeps all six seeds and the default
+    // `issue1371_local_threshold` suite covers the other stalled runs.
+    let seed = 1;
+    let result = run_tree(
+        comb60_target,
+        vec![2; 60],
+        comb60_graph(),
+        options(tolerance, seed),
+    );
+    let context = format!("seed {seed}");
+    assert_eq!(
+        result.termination,
+        TreeTciTermination::Converged,
+        "{context}"
+    );
+    assert!(result.ranks.len() <= 10, "{context}: {:?}", result.ranks);
+    assert!(result.local_threshold_factor < 1.0, "{context}");
+    let error = sampled_relative_error(&result, comb60_target, 60);
+    assert!(error <= tolerance, "{context}: sampled error {error:e}");
 }

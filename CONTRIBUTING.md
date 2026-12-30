@@ -32,6 +32,10 @@ budget instead of per-test or per-job caps:
   run, and the gate's own scheduling wait is not charged to the pipeline.
 - **5 minutes of suite execution** (`--budget-seconds 300`) in the test jobs, so a
   single test that makes the suite slower than that fails the job that ran it.
+- **2 s per test in the default suite and 30 s per heavy test** on the CI runner.
+  `scripts/ci-build-diagnostics.py --test-limit-seconds` prints the ten slowest
+  tests, requires a written `--slow-test-reason` next to the command for a test
+  above the limit, and fails a test above twice the limit.
 
 Do not raise either number to accommodate a slow test. A test that needs more is a
 heavy test:

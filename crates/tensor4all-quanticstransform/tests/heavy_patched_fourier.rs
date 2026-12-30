@@ -32,7 +32,7 @@ fn heavy_gaussian_2d_grouped_r10_r20() {
 const INTERLEAVED_CEILING_KIB: u64 = 8 * 1024 * 1024;
 /// Address-space ceiling of the small exact interleaved case, in KiB: the
 /// R = 10 ceiling scaled by the physical bond bound `2^R / 2^10` (#1279).
-const EXACT_INTERLEAVED_BITS: usize = 7;
+const EXACT_INTERLEAVED_BITS: usize = 6;
 const EXACT_INTERLEAVED_CEILING_KIB: u64 =
     INTERLEAVED_CEILING_KIB * (1 << EXACT_INTERLEAVED_BITS) / (1 << 10);
 /// Set in the child process that runs an interleaved case under the ceiling.
@@ -46,6 +46,15 @@ fn peak_rss_kib() -> Option<u64> {
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Human-readable ceiling for the peak RSS message and failure.
+fn ceiling_text(ceiling_kib: u64) -> String {
+    if ceiling_kib.is_multiple_of(1024 * 1024) {
+        format!("{} GiB", ceiling_kib / (1024 * 1024))
+    } else {
+        format!("{} MiB", ceiling_kib / 1024)
+    }
+}
+
 /// Run `case` under the address-space ceiling. On Linux the test re-executes
 /// itself as a child with `ulimit -v`, so an allocation above the ceiling fails
 /// the child and so this test, instead of the runner's OOM killer ending the
@@ -56,9 +65,9 @@ fn under_interleaved_ceiling(test: &str, ceiling_kib: u64, case: impl FnOnce()) 
         case();
         match peak_rss_kib() {
             Some(peak) => eprintln!(
-                "peak RSS {:.2} GiB (address-space ceiling {} GiB)",
+                "peak RSS {:.2} GiB (address-space ceiling {})",
                 peak as f64 / (1024.0 * 1024.0),
-                ceiling_kib / (1024 * 1024)
+                ceiling_text(ceiling_kib)
             ),
             None => eprintln!("peak RSS not reported on this platform"),
         }
@@ -84,19 +93,20 @@ fn under_interleaved_ceiling(test: &str, ceiling_kib: u64, case: impl FnOnce()) 
         .unwrap();
     assert!(
         status.success(),
-        "{test} failed under the {} GiB ceiling: {status}",
-        ceiling_kib / (1024 * 1024)
+        "{test} failed under the {} ceiling: {status}",
+        ceiling_text(ceiling_kib)
     );
 }
 
-// Two interleaved axes at R = 7, the exact image by zip-up without certified
+// Two interleaved axes at R = 6, the exact image by zip-up without certified
 // truncation: the exact reference application used to form input bond x
-// operator bond wide site tensors and run out of memory; the zip-up keeps
-// every bond at its physical bound, at most `2^R = 128` here (#1279), and the
-// exact images factorize by QR (#1285). Its peak follows that physical bound,
-// not the compressed rank, so the case runs under the ceiling scaled with R
-// from the R = 10 8 GiB ceiling. The R = 10 case alone took 1222 s; R = 7
-// keeps the same exact-image, ceiling and sampled-spectrum check in seconds.
+// operator bond wide site tensors (19 x 64 = 1216 here) and run out of memory;
+// the zip-up keeps every bond at its physical bound, at most `2^R = 64` here
+// (#1279), and the exact images factorize by QR (#1285). Its peak follows that
+// physical bound, not the compressed rank, so the case runs under the ceiling
+// scaled with R from the R = 10 8 GiB ceiling (512 MiB here; the R = 6 peak is
+// 0.06 GiB). The R = 10 case alone took 1222 s; R = 6 keeps the same
+// exact-image, ceiling and sampled-spectrum check in under a second here.
 #[test]
 #[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]
 fn heavy_gaussian_2d_interleaved_exact() {

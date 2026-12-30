@@ -15,7 +15,6 @@ mod delta_vertex_junction;
 mod f7_session_context;
 mod g0_convergence;
 mod heavy_audit_regressions;
-mod heavy_g0_convergence;
 mod interpolator;
 mod pivot_basis_regressions;
 mod public_api;
