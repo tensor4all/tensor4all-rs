@@ -59,7 +59,8 @@ pub(crate) fn two_site_graph() -> TreeTciGraph {
     TreeTciGraph::new(2, &[TreeTciEdge::new(0, 1)]).unwrap()
 }
 
-/// Star with junction 0 and leaves 1, 2, 3 of local dimension 4.
+/// Star topology with junction 0 and leaves 1, 2, 3; the caller chooses the
+/// local dimensions.
 pub(crate) fn star_graph() -> TreeTciGraph {
     TreeTciGraph::new(
         4,
