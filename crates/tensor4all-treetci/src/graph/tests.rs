@@ -1,21 +1,7 @@
 use super::{TreeTciEdge, TreeTciGraph};
+use crate::test_support::sample_graph;
 use crate::SubtreeKey;
 use std::collections::{BTreeMap, BTreeSet};
-
-fn sample_graph() -> TreeTciGraph {
-    TreeTciGraph::new(
-        7,
-        &[
-            TreeTciEdge::new(0, 1),
-            TreeTciEdge::new(1, 2),
-            TreeTciEdge::new(1, 3),
-            TreeTciEdge::new(3, 4),
-            TreeTciEdge::new(4, 5),
-            TreeTciEdge::new(4, 6),
-        ],
-    )
-    .unwrap()
-}
 
 #[test]
 fn tree_graph_utils_match_julia_reference_tree() {

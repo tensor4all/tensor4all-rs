@@ -3,12 +3,16 @@ use crate::common;
 use anyhow::Result;
 use common::{assert_complex_samples_close, assert_real_samples_close};
 use num_complex::Complex64;
-use tensor4all_core::ColMajorArrayRef;
+use tensor4all_core::{AnyScalar, ColMajorArrayRef, DynIndex, IdxTensor};
 use tensor4all_treetci::{
     crossinterpolate2, DefaultProposer, GlobalIndexBatch, SimpleProposer, TreeTciEdge,
     TreeTciGraph, TreeTciOptions,
 };
+use tensor4all_treetn::TreeTN;
 
+/// Kept local to the integration target: the unit tests share
+/// `crate::test_support::sample_graph`, which is `#[cfg(test)]` and not
+/// visible to integration binaries.
 fn sample_graph() -> TreeTciGraph {
     TreeTciGraph::new(
         7,
@@ -24,6 +28,19 @@ fn sample_graph() -> TreeTciGraph {
     .unwrap()
 }
 
+/// The deterministic sample points checked on `sample_graph`.
+const SAMPLE_POINTS_7: [[usize; 7]; 6] = [
+    [0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 1, 1, 1],
+    [1, 1, 1, 1, 0, 0, 0],
+    [0, 1, 0, 1, 0, 1, 0],
+    [1, 0, 1, 0, 1, 0, 1],
+    [1, 1, 1, 1, 1, 1, 1],
+];
+
+/// The deterministic sample points checked on the two-site tree.
+const SAMPLE_POINTS_2: [[usize; 2]; 4] = [[0, 0], [0, 1], [1, 0], [1, 1]];
+
 fn batch_eval_from_point<T: Clone>(
     point_eval: impl Fn(&[usize]) -> T,
 ) -> impl Fn(GlobalIndexBatch<'_>) -> Result<Vec<T>> {
@@ -38,6 +55,42 @@ fn batch_eval_from_point<T: Clone>(
         }
         Ok(values)
     }
+}
+
+/// Site indices of `tn` in evaluation order and the position of each site's
+/// index in that order.
+fn site_layout(tn: &TreeTN<IdxTensor, usize>, n_sites: usize) -> (Vec<DynIndex>, Vec<usize>) {
+    let (indices, _vertices) = tn.all_site_indices().unwrap();
+    let pos: Vec<usize> = (0..n_sites)
+        .map(|v| {
+            let site_index = tn.site_space(&v).unwrap().iter().next().unwrap();
+            indices
+                .iter()
+                .position(|index| index == site_index)
+                .unwrap()
+        })
+        .collect();
+    (indices, pos)
+}
+
+/// Evaluate `tn` at one site-assignment point.
+fn evaluate_point(
+    tn: &TreeTN<IdxTensor, usize>,
+    indices: &[DynIndex],
+    pos: &[usize],
+    point: &[usize],
+) -> AnyScalar {
+    let mut data = vec![0usize; indices.len()];
+    for (v, &val) in point.iter().enumerate() {
+        data[pos[v]] = val;
+    }
+    let shape = [indices.len(), 1];
+    let values = ColMajorArrayRef::new(&data, &shape).unwrap();
+    tn.evaluate(indices, values)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
 }
 
 #[test]
@@ -70,39 +123,11 @@ fn simple_tree_parity_matches_reference_points() {
     )
     .unwrap();
 
-    let (indices, _vertices) = tn.all_site_indices().unwrap();
-    // Build position map: vertex -> position in indices
-    let pos: Vec<usize> = (0..7)
-        .map(|v| {
-            let site_index = tn.site_space(&v).unwrap().iter().next().unwrap();
-            indices
-                .iter()
-                .position(|index| index == site_index)
-                .unwrap()
-        })
-        .collect();
-
-    let eval = |point: [usize; 7]| -> f64 {
-        let mut data = vec![0usize; indices.len()];
-        for (v, &val) in point.iter().enumerate() {
-            data[pos[v]] = val;
-        }
-        let shape = [indices.len(), 1];
-        let values = ColMajorArrayRef::new(&data, &shape).unwrap();
-        tn.evaluate(&indices, values).unwrap()[0].real()
-    };
-
-    let got = [
-        [0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 1, 1, 1],
-        [1, 1, 1, 1, 0, 0, 0],
-        [0, 1, 0, 1, 0, 1, 0],
-        [1, 0, 1, 0, 1, 0, 1],
-        [1, 1, 1, 1, 1, 1, 1],
-    ]
-    .into_iter()
-    .map(|point| (point, eval(point)))
-    .collect::<Vec<_>>();
+    let (indices, pos) = site_layout(&tn, 7);
+    let got = SAMPLE_POINTS_7
+        .into_iter()
+        .map(|point| (point, evaluate_point(&tn, &indices, &pos, &point).real()))
+        .collect::<Vec<_>>();
     assert_real_samples_close(&got, &f, 1e-8);
 }
 
@@ -133,38 +158,11 @@ fn simple_tree_product_function_is_exact_on_branching_tree() {
     )
     .unwrap();
 
-    let (indices, _vertices) = tn.all_site_indices().unwrap();
-    let pos: Vec<usize> = (0..7)
-        .map(|v| {
-            let site_index = tn.site_space(&v).unwrap().iter().next().unwrap();
-            indices
-                .iter()
-                .position(|index| index == site_index)
-                .unwrap()
-        })
-        .collect();
-
-    let eval = |point: [usize; 7]| -> f64 {
-        let mut data = vec![0usize; indices.len()];
-        for (v, &val) in point.iter().enumerate() {
-            data[pos[v]] = val;
-        }
-        let shape = [indices.len(), 1];
-        let values = ColMajorArrayRef::new(&data, &shape).unwrap();
-        tn.evaluate(&indices, values).unwrap()[0].real()
-    };
-
-    let got = [
-        [0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 1, 1, 1],
-        [1, 1, 1, 1, 0, 0, 0],
-        [0, 1, 0, 1, 0, 1, 0],
-        [1, 0, 1, 0, 1, 0, 1],
-        [1, 1, 1, 1, 1, 1, 1],
-    ]
-    .into_iter()
-    .map(|point| (point, eval(point)))
-    .collect::<Vec<_>>();
+    let (indices, pos) = site_layout(&tn, 7);
+    let got = SAMPLE_POINTS_7
+        .into_iter()
+        .map(|point| (point, evaluate_point(&tn, &indices, &pos, &point).real()))
+        .collect::<Vec<_>>();
     assert_real_samples_close(&got, &f, 1e-12);
 }
 
@@ -199,45 +197,14 @@ fn simple_tree_complex_product_function_is_exact_on_branching_tree() {
     )
     .unwrap();
 
-    let (indices, _vertices) = tn.all_site_indices().unwrap();
-    let pos: Vec<usize> = (0..7)
-        .map(|v| {
-            let site_index = tn.site_space(&v).unwrap().iter().next().unwrap();
-            indices
-                .iter()
-                .position(|index| index == site_index)
-                .unwrap()
+    let (indices, pos) = site_layout(&tn, 7);
+    let got = SAMPLE_POINTS_7
+        .into_iter()
+        .map(|point| {
+            let value = evaluate_point(&tn, &indices, &pos, &point);
+            (point, Complex64::new(value.real(), value.imag()))
         })
-        .collect();
-
-    let eval = |point: [usize; 7]| {
-        let mut data = vec![0usize; indices.len()];
-        for (v, &val) in point.iter().enumerate() {
-            data[pos[v]] = val;
-        }
-        let shape = [indices.len(), 1];
-        let values = ColMajorArrayRef::new(&data, &shape).unwrap();
-        tn.evaluate(&indices, values)
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap()
-    };
-
-    let got = [
-        [0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 1, 1, 1],
-        [1, 1, 1, 1, 0, 0, 0],
-        [0, 1, 0, 1, 0, 1, 0],
-        [1, 0, 1, 0, 1, 0, 1],
-        [1, 1, 1, 1, 1, 1, 1],
-    ]
-    .into_iter()
-    .map(|point| {
-        let val = eval(point);
-        (point, Complex64::new(val.real(), val.imag()))
-    })
-    .collect::<Vec<_>>();
+        .collect::<Vec<_>>();
     assert_complex_samples_close(&got, &f, 1e-12);
 }
 
@@ -273,32 +240,11 @@ fn simple_tree_complex_product_function_is_exact_on_two_site_tree() {
     )
     .unwrap();
 
-    let (indices, _vertices) = tn.all_site_indices().unwrap();
-    let pos: Vec<usize> = (0..2)
-        .map(|v| {
-            let site_index = tn.site_space(&v).unwrap().iter().next().unwrap();
-            indices
-                .iter()
-                .position(|index| index == site_index)
-                .unwrap()
-        })
-        .collect();
-
-    let got = [[0, 0], [0, 1], [1, 0], [1, 1]]
+    let (indices, pos) = site_layout(&tn, 2);
+    let got = SAMPLE_POINTS_2
         .into_iter()
         .map(|point| {
-            let mut data = vec![0usize; indices.len()];
-            for (v, &val) in point.iter().enumerate() {
-                data[pos[v]] = val;
-            }
-            let shape = [indices.len(), 1];
-            let values = ColMajorArrayRef::new(&data, &shape).unwrap();
-            let value = tn
-                .evaluate(&indices, values)
-                .unwrap()
-                .into_iter()
-                .next()
-                .unwrap();
+            let value = evaluate_point(&tn, &indices, &pos, &point);
             (point, Complex64::new(value.real(), value.imag()))
         })
         .collect::<Vec<_>>();

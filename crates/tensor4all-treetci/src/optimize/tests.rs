@@ -1,7 +1,7 @@
 use super::{
     optimize_default, StopRule, TreeTciOptimizationResult, TreeTciOptions, TreeTciTermination,
 };
-use crate::test_support::assert_scalar_close;
+use crate::test_support::{assert_scalar_close, two_site_graph};
 use crate::{
     AllEdges, DefaultProposer, EdgeVisitor, GlobalIndexBatch, PivotCandidateProposer, TreeTCI2,
     TreeTciEdge, TreeTciGraph,
@@ -125,10 +125,6 @@ fn accepted_global_pivots_prevent_sampled_convergence() {
         assert_eq!(observed.0.last().unwrap().1, result.evaluation);
         assert_swept_pivot_sets(&state, usize::MAX);
     }
-}
-
-fn two_site_graph() -> TreeTciGraph {
-    TreeTciGraph::new(2, &[TreeTciEdge::new(0, 1)]).unwrap()
 }
 
 #[test]
