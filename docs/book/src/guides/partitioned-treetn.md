@@ -74,6 +74,16 @@ also say what the truncation discarded. Their `PartitionTruncationReport` holds 
 record per input patch with a bound on the patch's error, the share that only the
 bond cap caused, and the patches that the budget dropped; `error_bound()` and
 `relative_error_bound()` combine them for the whole partition.
+`add_with_patching_with_report` and `contract_adaptive_with_report` report the
+same discarded-norm bounds in `PatchCapRecord` and `PatchingReport`, with
+dropped patches in `dropped_patches` (whole norm, zero cap share). For
+`add_with_patching_with_report`, `error_bound()` combines split-projection
+compressions, closing sweeps, and dropped patches over the split tree and bounds
+the distance from the exact combined inputs to the returned partition. For
+`contract_adaptive_with_report`, it covers only post-sum group truncations, the
+closing sweep, and dropped patches; it does not include pairwise contraction
+error (for example from a fit, randomized sketch, or truncating zip-up) or
+operand projection compression when a group splits.
 
 When several patches are summed exactly (contributions to one output projector in
 `contract` and `contract_adaptive`, inputs with an equal key in `add_with_patching`,

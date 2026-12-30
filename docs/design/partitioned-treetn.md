@@ -507,12 +507,24 @@ retained the cap anyway. A patch whose exact rank equals the cap, and one that
 the cutoff alone brought below it, is not flagged. The comparison is
 patch-level, from the largest bond dimension on each side, not per bond.
 
-Answering it costs one further truncation of each patch that keeps a bond
-exactly at the cap, with the same threshold and no cap; a patch below the cap
-cannot have been capped and pays nothing, and the functions without
-`_with_report` never pay it. These two reports do not hold the discarded norm
-yet. The functions without `_with_report` keep their signature and return no
-report, so existing callers are unaffected.
+Answering `cap_truncated` costs one further truncation of each patch that keeps a
+bond exactly at the cap, with the same threshold and no cap; a patch below the
+cap cannot have been capped and pays nothing, and the functions without
+`_with_report` never pay it. Each `PatchCapRecord` also carries `input_norm`,
+`discarded_norm: DiscardedNorm` (from the sweeps' own singular values, with no
+extra factorization), and `relative_error_bound()`, and `PatchingReport` carries
+`dropped_patches`, `input_norm()`, `error_bound()`, and
+`relative_error_bound()`. In `add_with_patching_with_report`, split-projection
+round-off compressions (`project_if_present`) are folded recursively over the
+split tree (triangle inequality along ancestor edges, quadrature across disjoint
+children), so `error_bound()` bounds the Frobenius distance from the exact
+combined input patches to the returned partition up to rounding. In
+`contract_adaptive_with_report`, each record adds its post-sum group truncation
+bound and its closing truncation bound; the report does not include pairwise
+contraction error (e.g. fit approximation, randomized sketch error, or zip-up
+truncation) or operand projection error when a group splits. The functions
+without `_with_report` keep their signature and return no report, so existing
+callers are unaffected.
 
 `cutoff` is a direct discarded-weight threshold, not a re-labelled relative
 tolerance. The default is `cutoff = 1e-24`, the exact square of the superseded

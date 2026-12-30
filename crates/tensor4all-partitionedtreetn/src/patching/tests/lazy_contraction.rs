@@ -207,8 +207,9 @@ fn gain_no_candidate_and_no_cap_paths_complete_every_pair() {
         ),
     ] {
         let opts = options(order, strategy, cap);
-        let (result, probes) =
-            measure(|| contract_group_project_first(group.pairs.clone(), &0, &contraction, &opts));
+        let (result, probes) = measure(|| {
+            contract_group_project_first(group.pairs.clone(), &0, &contraction, &opts, None)
+        });
         let result = result.unwrap();
         assert_eq!(probes[0], (2, 2, if cap == Some(3) { 2 } else { 0 }));
         let error = dense_error(result, &group.expected);
@@ -226,6 +227,7 @@ fn implicit_order_uses_the_first_completed_contributions_site_layout() {
             &0,
             &ContractionOptions::zipup().with_svd_policy(SvdTruncationPolicy::new(1e-12)),
             &opts,
+            None,
         )
     });
     let result = result.unwrap();
@@ -313,6 +315,7 @@ fn a_completed_unsaturated_pair_does_not_hide_a_later_saturated_pair() {
             &0,
             &ContractionOptions::zipup().with_svd_policy(SvdTruncationPolicy::new(1e-12)),
             &opts,
+            None,
         )
     });
     let result = result.unwrap();

@@ -54,6 +54,7 @@ mod partitioned_tree_tn;
 mod patch_distances_borrowed;
 mod patch_order_determinism;
 mod patching;
+mod patching_report;
 mod project_first_add;
 mod real_imag_part;
 mod reconstruction;
