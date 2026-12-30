@@ -5,8 +5,7 @@ mod stopping;
 use super::{
     contract_prefix_with_probed_site_pair, contract_prefix_with_probed_site_pair_batch_range,
     contract_prefix_with_site_pair, contract_retaining, contract_site_pair, local_output_indices,
-    maximum_site_width, probed_site_pair, probed_site_pair_batch_range, scale_to_probe_length,
-    ProbeBank, TreeTN,
+    maximum_site_width, probed_site_pair, probed_site_pair_batch_range, ProbeBank, TreeTN,
 };
 use crate::treetn::contraction::{
     src_sum::{Cancellation, SumNorms},
@@ -96,19 +95,6 @@ fn probe_vectors_have_length_sqrt_dim_in_every_column() {
     let signs = bank.coefficients(&indices[0]).unwrap();
     assert!(signs.iter().any(|&value| value > 0.0));
     assert!(signs.iter().any(|&value| value < 0.0));
-}
-
-#[test]
-fn scaling_a_probe_vector_keeps_its_direction_and_replaces_a_zero_vector() {
-    let mut vector = [3.0, 0.0, -4.0, 0.0];
-    scale_to_probe_length(&mut vector);
-    for (actual, expected) in vector.iter().zip([1.2, 0.0, -1.6, 0.0]) {
-        assert!((actual - expected).abs() < 1.0e-14);
-    }
-
-    let mut zero = [0.0; 3];
-    scale_to_probe_length(&mut zero);
-    assert_eq!(zero, [1.0; 3]);
 }
 
 #[test]

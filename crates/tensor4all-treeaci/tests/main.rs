@@ -17,6 +17,7 @@ mod g0_convergence;
 mod heavy_audit_regressions;
 mod interpolator;
 mod pivot_basis_regressions;
+mod product_error_check;
 mod public_api;
 mod rank_scaling;
 mod resource_limits;

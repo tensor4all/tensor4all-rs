@@ -1,0 +1,30 @@
+{
+  "verdict": "CLEAN",
+  "started": "2026-12-30T13:29:45+0100",
+  "cpu_model": "AMD Ryzen 9 6900HX with Radeon Graphics",
+  "environment": "WSL2 under Hyper-V; frequency and boost policy are not exposed by this environment",
+  "cpu_affinity": "8-15",
+  "thread_settings": {
+    "RAYON_NUM_THREADS": 1,
+    "BLAS_NUM_THREADS": 1,
+    "OMP_NUM_THREADS": 1,
+    "OPENBLAS_NUM_THREADS": 1,
+    "MKL_NUM_THREADS": 1
+  },
+  "isolation": {
+    "foreign_cpu_fraction": 0.0063,
+    "other_busy_cpus": 0.17,
+    "memory_stall_fraction": 0.0,
+    "memory_limit_bytes": 8589934592,
+    "peak_memory_bytes": 19017728
+  },
+  "criterion": {
+    "sample_size": 15,
+    "warmup_seconds": 1,
+    "target_measurement_seconds": 3,
+    "chain_disabled_ms": 16.769,
+    "chain_checked_ms": 17.253,
+    "binary_tree_disabled_ms": 11.544,
+    "binary_tree_checked_ms": 12.157
+  }
+}

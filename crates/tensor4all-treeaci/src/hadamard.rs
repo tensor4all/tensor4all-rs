@@ -3,6 +3,7 @@
 use tensor4all_core::IdxTensor;
 use tensor4all_treetn::TreeTN;
 
+use crate::{product_error_check, TreeAciProductErrorCheck};
 use crate::{
     tree_elementwise_batched, Result, TreeAciNode, TreeAciOptions, TreeAciResult, TreeAciScalar,
 };
@@ -77,4 +78,105 @@ where
         inputs,
         options,
     )
+}
+
+/// Approximate a simultaneous pointwise product and check its sampled relative
+/// L2 error against the exact product.
+///
+/// The check is an explicit product API: it is not available on the general
+/// [`crate::tree_elementwise`] callback, whose pointwise function may not be
+/// multilinear. The existing [`hadamard_many`] call remains unchecked.
+///
+/// Each probe chooses an independent random sign for every coordinate of every
+/// physical index and contracts the signed product and result site by site.
+/// The relative error estimate is normalized by an estimate of the exact
+/// product norm. This matches the usual relative error of an approximation to
+/// that product; using the result norm could accept a badly missed product
+/// when the result is close to zero.
+///
+/// This is a randomized check, not an error bound. An error spread nearly
+/// uniformly over a large grid can produce estimates that are too small. The
+/// check uses [`TreeAciOptions::rng_seed`] with a separate deterministic random
+/// stream, and the serial probe contractions do not depend on execution thread
+/// count. It makes no retry when the estimate exceeds the limit.
+///
+/// The check does not materialize the dense product or a product TreeTN. For a
+/// chain with two inputs, each probe costs
+/// `O(n d χ_A χ_B (χ_A + χ_B))`, plus a lower-rank contraction of the result.
+/// Workspace is checked against [`TreeAciOptions::max_working_bytes`].
+///
+/// # Arguments
+///
+/// * `inputs` - Nonempty, topology-compatible input TreeTNs.
+/// * `options` - TreeACI sweep, guard, rank, and allocation controls.
+/// * `check` - Probe count and relative error limit.
+///
+/// # Returns
+///
+/// Returns the TreeACI product and its diagnostics only when the estimated
+/// relative error satisfies `check.relative_tolerance`.
+///
+/// # Errors
+///
+/// Returns the same errors as [`hadamard_many`], plus
+/// [`TreeAciError::ProductErrorCheckFailed`] when the estimate exceeds the
+/// limit, [`TreeAciError::ProductErrorCheckInvalidProductNorm`] when the
+/// estimated product norm is zero or non-finite, and
+/// [`TreeAciError::ResourceLimit`] when the check workspace does not fit the
+/// configured budget. The option is rejected if the probe count is zero or the
+/// relative tolerance is negative or non-finite.
+///
+/// # Panics
+///
+/// This function does not intentionally panic.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_treeaci::{
+///     hadamard_many_with_error_check, TreeAciOptions, TreeAciProductErrorCheck,
+/// };
+/// use tensor4all_treetn::TreeTN;
+///
+/// let site = DynIndex::new_dyn(2);
+/// let a = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(vec![site.clone()], vec![2.0_f64, 3.0])?],
+///     vec![0usize],
+/// )?;
+/// let b = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(vec![site], vec![5.0_f64, 7.0])?],
+///     vec![0usize],
+/// )?;
+/// let check = TreeAciProductErrorCheck {
+///     n_probes: 10,
+///     relative_tolerance: 1.0e-3,
+/// };
+/// let result = hadamard_many_with_error_check::<f64, _>(
+///     &[a, b],
+///     &TreeAciOptions::default(),
+///     &check,
+/// )?;
+/// assert_eq!(result.tree.to_dense()?.to_vec::<f64>()?, vec![10.0, 21.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn hadamard_many_with_error_check<T, V>(
+    inputs: &[TreeTN<IdxTensor, V>],
+    options: &TreeAciOptions<V>,
+    check: &TreeAciProductErrorCheck,
+) -> Result<TreeAciResult<V>>
+where
+    T: TreeAciScalar,
+    V: TreeAciNode,
+{
+    check.validate()?;
+    let result = hadamard_many::<T, V>(inputs, options)?;
+    product_error_check::check_product_error::<T, V>(
+        inputs,
+        &result.tree,
+        check,
+        options.rng_seed,
+        options.max_working_bytes,
+    )?;
+    Ok(result)
 }
