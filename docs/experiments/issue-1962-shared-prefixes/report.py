@@ -25,25 +25,49 @@ def cases(trees, arms):
 CASES = cases(("comb", "binary"), ARMS) + cases(("hub",), ["flat", "flat_wide"])
 CONTROL_CASES = cases(("comb", "binary"), CONTROLS)
 
+# The timed processes in the order run.sh starts them; each has one record STATE, RUN and END, in this order.
+PROCESSES = [
+    (side, threads, r, trees)
+    for r in range(1, ROUNDS + 1)
+    for threads in (1, 4)
+    for side in (SIDES if r % 2 else SIDES[::-1])
+    for trees in ("comb+binary", "hub")
+]
+RECORDS = [(kind, *process) for process in PROCESSES for kind in ("STATE", "RUN", "END")]
+SUMMARIES = [(*process, tree, bond) for process in PROCESSES for tree in process[3].split("+") for bond in (16, 64, 128)]
+
 
 def parse(path):
-    walls, states, ends, values = defaultdict(list), [], [], []
-    side = threads = round_ = None
+    """Samples and values count only between the RUN and END records of a process that covers their tree."""
+    walls, records, busy, loads, modes, values = defaultdict(list), [], [], [], set(), []
+    process = None
     complete = False
+    mode = r"governor (\S+) boost (\S+)"
     with open(path) as log:
         for line in log:
-            if m := re.match(r"RUN (\w+) threads (\d+) round (\d+)", line):
-                side, threads, round_ = m[1], int(m[2]), int(m[3])
-            elif m := re.match(r"\s+(\w+) chi (\d+) N \d+ threads (\d+) rep \d+ (\w+) wall ([\d.]+) s", line):
-                walls[m[1], int(m[2]), int(m[3]), m[4], side, round_].append(float(m[5]) * 1e3)
-            elif m := re.match(r"STATE .* load1 ([\d.]+) l3_busy_cpus ([\d.]+) governor (\S+) boost (\S+)", line):
-                states.append((float(m[1]), float(m[2]), m[3], m[4]))
-            elif m := re.match(r"END load1 ([\d.]+)", line):
-                ends.append(float(m[1]))
-            elif m := re.search(r"max_rel_diff (\S+)", line):
-                values.append(float(m[1]))
+            if m := re.match(r"(STATE|RUN|END) (\w+) threads (\d+) round (\d+) trees (\S+)", line):
+                named = (m[2], int(m[3]), int(m[4]), m[5])
+                process = named if m[1] == "RUN" else None
+                if m[1] == "STATE":
+                    measured = re.search(rf" load1 ([\d.]+) l3_busy_cpus ([\d.]+) {mode}", line)
+                elif m[1] == "END":
+                    measured = re.search(rf" load1 ([\d.]+)() {mode}", line)
+                else:
+                    records.append(("RUN", *named))
+                    continue
+                if measured:
+                    records.append((m[1], *named))
+                    loads.append(float(measured[1]))
+                    modes.add((measured[3], measured[4]))
+                    if m[1] == "STATE":
+                        busy.append(float(measured[2]))
+            elif process and (m := re.match(r"\s+(\w+) chi (\d+) N \d+ threads (\d+) rep \d+ (\w+) wall ([\d.]+) s", line)):
+                if int(m[3]) == process[1] and m[1] in process[3].split("+"):
+                    walls[m[1], int(m[2]), int(m[3]), m[4], process[0], process[2]].append(float(m[5]) * 1e3)
+            elif process and (m := re.match(r"SUMMARY (\w+) chi (\d+) .*max_rel_diff (\S+)", line)):
+                values.append(((*process, m[1], int(m[2])), float(m[3])))
             complete |= line.startswith("COMPLETE")
-    return walls, states, ends, values, complete
+    return walls, records, busy, loads, modes, values, complete
 
 
 def compare(walls, case, rng):
@@ -57,7 +81,7 @@ def compare(walls, case, rng):
 
 
 def report(log, table):
-    walls, states, ends, values, complete = parse(log)
+    walls, records, busy, loads, modes, values, complete = parse(log)
     everything = CASES + CONTROL_CASES
     missing = [
         (*case, side, r)
@@ -66,9 +90,17 @@ def report(log, table):
         for r in range(1, ROUNDS + 1)
         if len(walls.get((*case, side, r), [])) != REPS
     ]
-    if missing or not complete:
-        print(f"Verdict: **INCONCLUSIVE** (incomplete run: {len(missing)} sample groups missing, first {missing[:3]})")
-        return
+    before, after = (sum(record[0] == kind for record in records) for kind in ("STATE", "END"))
+    problems = [
+        (records != RECORDS, f"{before} STATE and {after} END records, not one of each per process in the registered order"),
+        ([key for key, _ in values] != SUMMARIES, f"{len(values)} value summaries, not one per configuration"),
+        (missing, f"{len(missing)} sample groups missing, first {missing[:3]}"),
+        (not complete, "no COMPLETE line"),
+    ]
+    if found := "; ".join(text for bad, text in problems if bad):
+        print(f"Verdict: **INCONCLUSIVE** (incomplete run: {found})")
+        sys.exit(1)
+    largest = max(value for _, value in values)
     rng = random.Random(1962)
     results = {case: compare(walls, case, rng) for case in everything}
     with open(table, "w", newline="") as f:
@@ -78,13 +110,12 @@ def report(log, table):
 
     controls = [results[case][6] for case in CONTROL_CASES]
     mean = geometric_mean(controls)
-    busy = max(state[1] for state in states)
-    load = max(*ends, *(state[0] for state in states))
-    modes = len({state[2:] for state in states})
+    highest_busy, load = max(busy), max(loads)
     validity = [
-        ("CPUs busy on cores 0–7 before a process, highest", busy, "≤ 1.0", busy <= 1.0),
+        ("processes with one record before and one after", before, f"{len(PROCESSES)}", before == after == len(PROCESSES)),
+        ("CPUs busy on cores 0–7 before a process, highest", highest_busy, "≤ 1.0", highest_busy <= 1.0),
         ("machine-wide 1-minute load before or after a process, highest", load, "≤ 6", load <= 6),
-        ("distinct governor and boost settings", modes, "1", modes == 1),
+        ("distinct governor and boost settings", len(modes), "1", len(modes) == 1),
         ("control ratios, geometric mean", mean, "0.97–1.03", 0.97 <= mean <= 1.03),
         ("control ratios, lowest", min(controls), "≥ 0.85", min(controls) >= 0.85),
         ("control ratios, highest", max(controls), "≤ 1.15", max(controls) <= 1.15),
@@ -94,7 +125,7 @@ def report(log, table):
     resolved = width <= RESOLVED_WIDTH
     slower = [case for case in CASES if case != PRIMARY and results[case][8] < OTHER_FLOOR]
     wide = [case for case in CASES if results[case][8] - results[case][7] > RESOLVED_WIDTH * results[case][6]]
-    values_agree = max(values) <= VALUE_TOLERANCE
+    values_agree = largest <= VALUE_TOLERANCE
     if not all(ok for *_, ok in validity):
         verdict = "INCONCLUSIVE** (a validity gate failed)"
     elif low < PRIMARY_FLOOR or not resolved:
@@ -110,7 +141,7 @@ def report(log, table):
     print(f"Verdict: **{verdict}\n\n| gate | measured | required | |\n|---|---|---|---|")
     rows = [(f"validity: {name}", f"{value:.3g}", need, ok) for name, value, need, ok in validity]
     rows += [
-        ("values: largest difference between arms, relative to max abs f", f"{max(values):.1e}", "≤ 1e-10", values_agree),
+        ("values: largest difference between arms, relative to max abs f", f"{largest:.1e}", "≤ 1e-10", values_agree),
         ("primary: lower end of the interval", f"{low:.2f} (ratio {ratio:.2f})", f"≥ {PRIMARY_FLOOR}", low >= PRIMARY_FLOOR),
         ("primary: width of the interval over the ratio", f"{width:.2f}", f"≤ {RESOLVED_WIDTH}", resolved),
         (f"non-regression: cases with the upper end below {OTHER_FLOOR}", f"{len(slower)} of {len(CASES) - 1}", "0", not slower),

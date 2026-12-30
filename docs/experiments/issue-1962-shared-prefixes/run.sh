@@ -27,14 +27,17 @@ busy() {
   awk -v d=$(($(busy_ticks) - before)) -v hz="$(getconf CLK_TCK)" 'BEGIN{printf "%.2f", d / hz / 2}'
 }
 cpu() { cat "/sys/devices/system/cpu/$1" 2>/dev/null || echo unknown; }
-state() {
-  echo "STATE $1 $(date -u +%FT%TZ) load1 $(cut -d' ' -f1 /proc/loadavg) l3_busy_cpus $(busy)" \
-    "governor $(cpu cpu0/cpufreq/scaling_governor) boost $(cpu cpufreq/boost) core0_khz $(cpu cpu0/cpufreq/scaling_cur_freq)"
-}
-timed() { # side threads topologies...
-  local side=$1 threads=$2
-  shift 2
+load() { echo "$(date -u +%FT%TZ) load1 $(cut -d' ' -f1 /proc/loadavg)"; }
+modes() { echo "governor $(cpu cpu0/cpufreq/scaling_governor) boost $(cpu cpufreq/boost) core0_khz $(cpu cpu0/cpufreq/scaling_cur_freq)"; }
+# One timed process between its own records: STATE before it, END after it.
+timed() { # side threads round trees...
+  local side=$1 threads=$2 id
+  id="$1 threads $2 round $3 trees $(IFS=+ && echo "${*:4}")"
+  shift 3
+  echo "STATE $id $(load) l3_busy_cpus $(busy) $(modes)"
+  echo "RUN $id"
   RAYON_NUM_THREADS=$threads taskset -c "0-$((threads - 1))" "$(binary "$side")" "$threads" "$reps" "$@"
+  echo "END $id $(load) $(modes)"
 }
 
 echo "HOST $(LC_ALL=C lscpu | awk -F: '/^Model name/{gsub(/^ +/,"",$2); print $2}') kernel $(uname -r) $(rustc --version)"
@@ -45,13 +48,9 @@ for round in $(seq $rounds); do
   [ $((round % 2)) = 0 ] && order="cand base"
   for threads in 1 4; do
     for side in $order; do
-      state "before $side threads $threads round $round"
-      echo "RUN $side threads $threads round $round"
-      BATCH_NS=100000 timed "$side" "$threads" comb binary
-      BATCH_NS=10000 BATCH_ARMS=flat,flat_wide timed "$side" "$threads" hub
-      echo "END load1 $(cut -d' ' -f1 /proc/loadavg)"
+      BATCH_NS=100000 timed "$side" "$threads" "$round" comb binary
+      BATCH_NS=10000 BATCH_ARMS=flat,flat_wide timed "$side" "$threads" "$round" hub
     done
   done
 done
-state "after all"
 echo "COMPLETE"

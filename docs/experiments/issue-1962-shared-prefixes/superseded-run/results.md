@@ -1,6 +1,10 @@
-# Results of the registered paired run (#1962)
+# Superseded first run (#1962): not evidence
 
-Protocol and gates: [work log](../../worklogs/2026-12-30-1962-shared-prefixes.md). Written by `report.py` from the
+Its log has one load record per pair of processes instead of one before and one after each
+process, so the validity gates are not evidenced for every process. The verdict below is
+withdrawn.
+
+Protocol and gates: [work log](../../../worklogs/2026-12-30-1962-shared-prefixes.md). Written by `report.py` from the
 raw log `run.log.gz` (unpack it first); `results.csv` holds the same rows. "before" is the
 baseline, "after" the candidate, and before/after is above 1 when the candidate is faster.
 
