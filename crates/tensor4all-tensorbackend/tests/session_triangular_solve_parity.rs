@@ -13,23 +13,13 @@ use tensor4all_tensorbackend::{
     triangular_solve_matrix, CpuBackend, Matrix, MatrixTriangularSolveScalar,
 };
 
+mod common;
+
+use common::lcg;
+
 /// Order of the triangular factor and number of right-hand sides in the fixture.
 const N: usize = 8;
 const NRHS: usize = 3;
-
-fn lcg(len: usize, seed: u64) -> Vec<f64> {
-    let mut state = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    (0..len)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((state >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 /// Scalar under test: built from two `f64` parts, compared through its raw bits.
 trait Scalar: MatrixTriangularSolveScalar + Copy + std::fmt::Debug {
