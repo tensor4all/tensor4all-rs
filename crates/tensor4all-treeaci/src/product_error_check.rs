@@ -210,9 +210,79 @@ impl<T, V: TreeAciNode> ProbeTree<T, V> {
         Ok(maximum)
     }
 
+    fn max_branch_temporary_elements(&self) -> Result<usize> {
+        let Some(root) = self.order.first() else {
+            return Err(TreeAciError::InternalInvariant {
+                message: "product error check has no root node",
+            });
+        };
+        let mut maximum = 0usize;
+        for node in self.nodes.values() {
+            if node.name == *root || node.cores.len() != 2 || node.neighbors.len() != 3 {
+                continue;
+            }
+            // A non-root degree-three node has one parent and two children.
+            // Check each possible parent here so this bound does not depend on
+            // the traversal order used by an individual probe.
+            for parent in &node.neighbors {
+                let children = node
+                    .neighbors
+                    .iter()
+                    .filter(|neighbor| *neighbor != parent)
+                    .collect::<Vec<_>>();
+                let parent_a = *node.cores[0].layout.bond_dims.get(parent).ok_or(
+                    TreeAciError::InternalInvariant {
+                        message: "product error check branch is missing a parent dimension",
+                    },
+                )?;
+                let parent_b = *node.cores[1].layout.bond_dims.get(parent).ok_or(
+                    TreeAciError::InternalInvariant {
+                        message: "product error check branch is missing a parent dimension",
+                    },
+                )?;
+                let child0_b = *node.cores[1].layout.bond_dims.get(children[0]).ok_or(
+                    TreeAciError::InternalInvariant {
+                        message: "product error check branch is missing a child dimension",
+                    },
+                )?;
+                let child1_a = *node.cores[0].layout.bond_dims.get(children[1]).ok_or(
+                    TreeAciError::InternalInvariant {
+                        message: "product error check branch is missing a child dimension",
+                    },
+                )?;
+                let shared_dim =
+                    child0_b
+                        .checked_mul(child1_a)
+                        .ok_or(TreeAciError::SizeOverflow {
+                            context: "product error check branch temporary elements",
+                        })?;
+                let left = parent_a
+                    .checked_mul(shared_dim)
+                    .ok_or(TreeAciError::SizeOverflow {
+                        context: "product error check branch temporary elements",
+                    })?;
+                let right = parent_b
+                    .checked_mul(shared_dim)
+                    .ok_or(TreeAciError::SizeOverflow {
+                        context: "product error check branch temporary elements",
+                    })?;
+                maximum =
+                    maximum.max(left.checked_add(right).ok_or(TreeAciError::SizeOverflow {
+                        context: "product error check branch temporary elements",
+                    })?);
+            }
+        }
+        Ok(maximum)
+    }
+
     fn scratch_bytes(&self) -> Result<usize> {
         let scalar_size = size_of::<T>();
-        let temporary_elements = self.max_chain_temporary_elements()?;
+        // A probe contracts one node at a time, and the chain and branch
+        // specializations cannot be live together. Charge the larger
+        // specialization's reusable temporary instead of their sum.
+        let temporary_elements = self
+            .max_chain_temporary_elements()?
+            .max(self.max_branch_temporary_elements()?);
         let message_and_temporary_elements = self
             .message_elements()?
             .checked_add(temporary_elements)
@@ -739,7 +809,28 @@ where
         if let (Some(parent), [child], [child_message]) = (parent, children, child_messages) {
             return contract_two_core_chain_node(node, parent, child, child_message, weights);
         }
+        if let (Some(parent), [child0, child1], [message0, message1]) =
+            (parent, children, child_messages)
+        {
+            return contract_two_core_branch_node(
+                node, parent, child0, message0, child1, message1, weights,
+            );
+        }
     }
+    contract_local_general(node, parent, children, child_messages, weights)
+}
+
+fn contract_local_general<T, V>(
+    node: &ProbeNode<T, V>,
+    parent: Option<&V>,
+    children: &[V],
+    child_messages: &[Vec<T>],
+    weights: &[T],
+) -> Result<Vec<T>>
+where
+    T: TreeAciScalar,
+    V: TreeAciNode,
+{
     let output_dims = if let Some(parent) = parent {
         node.cores
             .iter()
@@ -835,6 +926,178 @@ where
                 sum = sum + child_weight * core_product;
             }
             *output_value = *output_value + weight * sum;
+        }
+    }
+    crate::scalar::ensure_finite_values(&output, "product error check message")?;
+    Ok(output)
+}
+
+// contraction-kernel-ok: the fixed two-core branch layout is contracted in
+// place from mixed-radix core storage; materializing a general tensor product
+// here would add a larger intermediate than the two reusable transformed
+// slices below.
+fn contract_two_core_branch_node<T, V>(
+    node: &ProbeNode<T, V>,
+    parent: &V,
+    child0: &V,
+    message0: &[T],
+    child1: &V,
+    message1: &[T],
+    weights: &[T],
+) -> Result<Vec<T>>
+where
+    T: TreeAciScalar,
+    V: TreeAciNode,
+{
+    let core_a = &node.cores[0];
+    let core_b = &node.cores[1];
+    let parent_a = *core_a
+        .layout
+        .bond_dims
+        .get(parent)
+        .ok_or(TreeAciError::InternalInvariant {
+            message: "product error check first branch parent bond is missing",
+        })?;
+    let parent_b = *core_b
+        .layout
+        .bond_dims
+        .get(parent)
+        .ok_or(TreeAciError::InternalInvariant {
+            message: "product error check second branch parent bond is missing",
+        })?;
+    let child0_a = *core_a
+        .layout
+        .bond_dims
+        .get(child0)
+        .ok_or(TreeAciError::InternalInvariant {
+            message: "product error check first branch child bond is missing",
+        })?;
+    let child0_b = *core_b
+        .layout
+        .bond_dims
+        .get(child0)
+        .ok_or(TreeAciError::InternalInvariant {
+            message: "product error check second branch child bond is missing",
+        })?;
+    let child1_a = *core_a
+        .layout
+        .bond_dims
+        .get(child1)
+        .ok_or(TreeAciError::InternalInvariant {
+            message: "product error check first branch child bond is missing",
+        })?;
+    let child1_b = *core_b
+        .layout
+        .bond_dims
+        .get(child1)
+        .ok_or(TreeAciError::InternalInvariant {
+            message: "product error check second branch child bond is missing",
+        })?;
+    let expected_message0 = child0_a
+        .checked_mul(child0_b)
+        .ok_or(TreeAciError::SizeOverflow {
+            context: "product error check branch child message",
+        })?;
+    if message0.len() != expected_message0 {
+        return Err(TreeAciError::LengthMismatch {
+            expected: expected_message0,
+            actual: message0.len(),
+        });
+    }
+    let expected_message1 = child1_a
+        .checked_mul(child1_b)
+        .ok_or(TreeAciError::SizeOverflow {
+            context: "product error check branch child message",
+        })?;
+    if message1.len() != expected_message1 {
+        return Err(TreeAciError::LengthMismatch {
+            expected: expected_message1,
+            actual: message1.len(),
+        });
+    }
+
+    let output_len = parent_a
+        .checked_mul(parent_b)
+        .ok_or(TreeAciError::SizeOverflow {
+            context: "product error check branch parent message",
+        })?;
+    let shared_len = child0_b
+        .checked_mul(child1_a)
+        .ok_or(TreeAciError::SizeOverflow {
+            context: "product error check branch temporary",
+        })?;
+    let left_len = parent_a
+        .checked_mul(shared_len)
+        .ok_or(TreeAciError::SizeOverflow {
+            context: "product error check branch temporary",
+        })?;
+    let right_len = parent_b
+        .checked_mul(shared_len)
+        .ok_or(TreeAciError::SizeOverflow {
+            context: "product error check branch temporary",
+        })?;
+    let mut output = vec![T::zero(); output_len];
+    let mut left = vec![T::zero(); left_len];
+    let mut right = vec![T::zero(); right_len];
+    let child0_axis_a = core_a.layout.bond_axes[child0];
+    let child0_axis_b = core_b.layout.bond_axes[child0];
+    let child1_axis_a = core_a.layout.bond_axes[child1];
+    let child1_axis_b = core_b.layout.bond_axes[child1];
+    let parent_axis_a = core_a.layout.bond_axes[parent];
+    let parent_axis_b = core_b.layout.bond_axes[parent];
+
+    for (site, weight) in weights.iter().copied().enumerate() {
+        let physical_a = node.physical_offset(0, site);
+        let physical_b = node.physical_offset(1, site);
+        for parent_a_state in 0..parent_a {
+            for child1_a_state in 0..child1_a {
+                for child0_b_state in 0..child0_b {
+                    let mut sum = T::zero();
+                    for child0_a_state in 0..child0_a {
+                        let offset = physical_a
+                            + child0_a_state * core_a.layout.strides[child0_axis_a]
+                            + child1_a_state * core_a.layout.strides[child1_axis_a]
+                            + parent_a_state * core_a.layout.strides[parent_axis_a];
+                        sum = sum
+                            + core_a.values[offset]
+                                * message0[child0_a_state + child0_a * child0_b_state];
+                    }
+                    let index =
+                        child0_b_state + child0_b * (child1_a_state + child1_a * parent_a_state);
+                    left[index] = sum;
+                }
+            }
+        }
+        for parent_b_state in 0..parent_b {
+            for child1_a_state in 0..child1_a {
+                for child0_b_state in 0..child0_b {
+                    let mut sum = T::zero();
+                    for child1_b_state in 0..child1_b {
+                        let offset = physical_b
+                            + child0_b_state * core_b.layout.strides[child0_axis_b]
+                            + child1_b_state * core_b.layout.strides[child1_axis_b]
+                            + parent_b_state * core_b.layout.strides[parent_axis_b];
+                        sum = sum
+                            + core_b.values[offset]
+                                * message1[child1_a_state + child1_a * child1_b_state];
+                    }
+                    let index =
+                        child0_b_state + child0_b * (child1_a_state + child1_a * parent_b_state);
+                    right[index] = sum;
+                }
+            }
+        }
+        for parent_b_state in 0..parent_b {
+            for parent_a_state in 0..parent_a {
+                let mut sum = T::zero();
+                let left_base = parent_a_state * shared_len;
+                let right_base = parent_b_state * shared_len;
+                for shared_state in 0..shared_len {
+                    sum = sum + left[left_base + shared_state] * right[right_base + shared_state];
+                }
+                let output_index = parent_a_state + parent_a * parent_b_state;
+                output[output_index] = output[output_index] + weight * sum;
+            }
         }
     }
     crate::scalar::ensure_finite_values(&output, "product error check message")?;
