@@ -239,8 +239,10 @@ jobs:
         # `cargo clippy --workspace --all-targets` plus the scheduled heavy-tests
         # workflow keep them compiling. The diagnostics wrapper fails this job
         # when the suite itself outgrows the default pipeline (CONTRIBUTING.md,
-        # CI time budget).
-        run: python3 scripts/ci-build-diagnostics.py --budget-seconds 300 nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --timings -v
+        # CI time budget), prints the ten slowest tests, and enforces a 2 s
+        # per-test limit: a test above 2 s needs a written --slow-test-reason
+        # next to this command, and twice the limit (4 s) always fails.
+        run: python3 scripts/ci-build-diagnostics.py --budget-seconds 300 --test-limit-seconds 2 nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --timings -v
 
       - name: Save the kache store
         # Main only (#1486): the nightly safety-net run, not every merge, since

@@ -91,5 +91,60 @@ class BuildDiagnosticsTests(unittest.TestCase):
             self.assertTrue(summary["budget_exceeded"])
 
 
+    def test_test_limit_prints_slowest_and_accepts_a_written_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
+                       "--test-limit-seconds", "2", "--slow-test-reason",
+                       "pkg::integration slow_ok=needs a large fixture", "probe", "--",
+                       sys.executable, "-c",
+                       "print('        PASS [   0.100s] (1/4) pkg::integration fast_a'); "
+                       "print('        PASS [   3.000s] (2/4) pkg::integration slow_ok'); "
+                       "print('        PASS [   1.500s] (3/4) pkg::integration medium'); "
+                       "print('        PASS [   0.200s] (4/4) pkg::integration fast_b')"]
+            result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Ten slowest tests (limit 2s, hard fail above 4s):", result.stdout)
+            self.assertIn("3.000s  pkg::integration slow_ok  [reason: needs a large fixture]",
+                          result.stdout)
+            summary = json.loads((Path(directory) / "probe.json").read_text())
+            self.assertEqual(summary["slowest_tests"][0],
+                             {"test": "pkg::integration slow_ok", "seconds": 3.0})
+            self.assertEqual(summary["slow_test_reasons"],
+                             {"pkg::integration slow_ok": "needs a large fixture"})
+
+    def test_test_limit_fails_above_twice_the_limit_and_without_a_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
+                       "--test-limit-seconds", "2", "--slow-test-reason",
+                       "pkg::integration too_slow=a written reason does not lift the hard limit",
+                       "probe", "--", sys.executable, "-c",
+                       "print('        PASS [   4.500s] (1/3) pkg::integration too_slow'); "
+                       "print('        PASS [   2.500s] (2/3) pkg::integration unexplained'); "
+                       "print('        PASS [   0.100s] (3/3) pkg::integration fast')"]
+            result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Ten slowest tests", result.stdout)
+            self.assertIn("above twice the 2s per-test limit (4s)", result.stderr)
+            self.assertIn("pkg::integration unexplained took 2.500s, above the 2s per-test "
+                          "limit with no written reason", result.stderr)
+            summary = json.loads((Path(directory) / "probe.json").read_text())
+            self.assertEqual(summary["hard_limit_violations"],
+                             [{"test": "pkg::integration too_slow", "seconds": 4.5}])
+            self.assertEqual(summary["unexplained_slow"],
+                             [{"test": "pkg::integration unexplained", "seconds": 2.5}])
+
+    def test_test_limit_requires_nextest_result_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
+                       "--test-limit-seconds", "2", "probe", "--", sys.executable, "-c",
+                       "print('no test result lines here')"]
+            result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("no nextest test lines", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
