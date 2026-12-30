@@ -56,9 +56,30 @@ fn inputs(nodes: usize, branching: bool, bond_dim: usize) -> Vec<TreeTN<IdxTenso
     vec![first, second]
 }
 
+fn report_diagnostics(
+    label: &str,
+    inputs: &[TreeTN<IdxTensor, usize>],
+    options: &TreeAciOptions<usize>,
+    check: Option<&TreeAciProductErrorCheck>,
+) {
+    let result = match check {
+        Some(check) => hadamard_many_with_error_check::<f64, _>(inputs, options, check).unwrap(),
+        None => hadamard_many::<f64, _>(inputs, options).unwrap(),
+    };
+    eprintln!(
+        "diagnostic case={label} sweeps={} max_ranks={:?} termination={:?} global_pivots={:?} saturated_edges={}",
+        result.max_ranks.len(),
+        result.max_ranks,
+        result.termination,
+        result.global_pivots_found,
+        result.diagnostics.saturated_edges.len(),
+    );
+}
+
 fn benchmark_product_error_check(criterion: &mut Criterion) {
     let chain = inputs(16, false, 2);
     let branch = inputs(15, true, 2);
+    let mid_rank_branch = inputs(15, true, 4);
     let high_rank_branch = inputs(15, true, 8);
     let options = TreeAciOptions {
         tolerance: 1.0e-8,
@@ -98,6 +119,23 @@ fn benchmark_product_error_check(criterion: &mut Criterion) {
             )
         })
     });
+    group.bench_function("binary-tree-bond-4-disabled", |bencher| {
+        bencher.iter(|| {
+            black_box(hadamard_many::<f64, _>(black_box(&mid_rank_branch), &options).unwrap())
+        })
+    });
+    group.bench_function("binary-tree-bond-4-enabled", |bencher| {
+        bencher.iter(|| {
+            black_box(
+                hadamard_many_with_error_check::<f64, _>(
+                    black_box(&mid_rank_branch),
+                    &options,
+                    &check,
+                )
+                .unwrap(),
+            )
+        })
+    });
     group.bench_function("binary-tree-bond-8-disabled", |bencher| {
         bencher.iter(|| {
             black_box(hadamard_many::<f64, _>(black_box(&high_rank_branch), &options).unwrap())
@@ -116,6 +154,19 @@ fn benchmark_product_error_check(criterion: &mut Criterion) {
         })
     });
     group.finish();
+
+    for (label, inputs, enabled) in [
+        ("chain-disabled", &chain, false),
+        ("chain-enabled", &chain, true),
+        ("binary-tree-disabled", &branch, false),
+        ("binary-tree-enabled", &branch, true),
+        ("binary-tree-bond-4-disabled", &mid_rank_branch, false),
+        ("binary-tree-bond-4-enabled", &mid_rank_branch, true),
+        ("binary-tree-bond-8-disabled", &high_rank_branch, false),
+        ("binary-tree-bond-8-enabled", &high_rank_branch, true),
+    ] {
+        report_diagnostics(label, inputs, &options, enabled.then_some(&check));
+    }
 }
 
 criterion_group!(benches, benchmark_product_error_check);
