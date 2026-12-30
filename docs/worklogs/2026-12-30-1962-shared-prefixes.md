@@ -177,3 +177,10 @@ Values agree to 2.9e-15 of max |f|.
   The reference evaluator was faster in the same two processes, so this is not a gain of
   the change. Its cause is not known.
 - One machine, `Complex64` and one GEMM backend. Frequencies were not fixed.
+
+**Validator tightened after the fourth review.** `report.py` counted three samples per
+case, side and round, but did not check their repetition numbers or point counts. It now
+requires the repetitions 0, 1 and 2, each once, at the registered point count, and
+refuses a log with an unreadable or misplaced sample. `test_report.py` covers this with
+altered copies of the log. The report was regenerated from the same log, without a new
+run: all 4800 groups are complete, and no measured number changed.

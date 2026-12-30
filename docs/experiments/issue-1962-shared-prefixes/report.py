@@ -35,12 +35,30 @@ PROCESSES = [
     for trees in ("comb+binary", "hub", "spread16+spread64")
 ]
 RECORDS = [(kind, *process) for process in PROCESSES for kind in ("STATE", "RUN", "END")]
-SUMMARIES = [(*process, tree, bond) for process in PROCESSES for tree in process[3].split("+") for bond in (16, 64, 128)]
+# The points of one call on each tree.
+POINTS = {"comb": 100_000, "binary": 100_000, "hub": 10_000, "spread16": 10_000, "spread64": 10_000}
+SUMMARIES = [
+    (*process, tree, bond, POINTS[tree], process[1])
+    for process in PROCESSES
+    for tree in process[3].split("+")
+    for bond in (16, 64, 128)
+]
+# The (points, repetition) of every sample of one case, side and round.
+SAMPLES = {
+    (*case, side, r): [(POINTS[case[0]], rep) for rep in range(REPS)]
+    for case in CASES + CONTROL_CASES
+    for side in SIDES
+    for r in range(1, ROUNDS + 1)
+}
 
 
 def parse(path):
-    """Samples and values count only between the RUN and END records of a process that covers their tree."""
-    walls, records, busy, loads, modes, values = defaultdict(list), [], [], [], set(), []
+    """Reads the records, samples and value summaries of a log.
+
+    A sample is `(points, repetition, wall)`. It belongs to the process whose RUN and END records surround it; one
+    that is unreadable, outside a process, or of another tree or thread count is returned as stray.
+    """
+    samples, stray, records, busy, loads, modes, values = defaultdict(list), [], [], [], [], set(), []
     process = None
     complete = False
     mode = r"governor (\S+) boost (\S+)"
@@ -62,13 +80,17 @@ def parse(path):
                     modes.add((measured[3], measured[4]))
                     if m[1] == "STATE":
                         busy.append(float(measured[2]))
-            elif process and (m := re.match(r"\s+(\w+) chi (\d+) N \d+ threads (\d+) rep \d+ (\w+) wall ([\d.]+) s", line)):
-                if int(m[3]) == process[1] and m[1] in process[3].split("+"):
-                    walls[m[1], int(m[2]), int(m[3]), m[4], process[0], process[2]].append(float(m[5]) * 1e3)
-            elif process and (m := re.match(r"SUMMARY (\w+) chi (\d+) .*max_rel_diff (\S+)", line)):
-                values.append(((*process, m[1], int(m[2])), float(m[3])))
+            elif " wall " in line:
+                m = re.fullmatch(r"\s+(\w+) chi (\d+) N (\d+) threads (\d+) rep (\d+) (\w+) wall ([\d.]+) s .*\n?", line)
+                if m and process and int(m[4]) == process[1] and m[1] in process[3].split("+"):
+                    key = (m[1], int(m[2]), int(m[4]), m[6], process[0], process[2])
+                    samples[key].append((int(m[3]), int(m[5]), float(m[7]) * 1e3))
+                else:
+                    stray.append(line.strip())
+            elif m := re.match(r"SUMMARY (\w+) chi (\d+) N (\d+) threads (\d+) .*max_rel_diff (\S+)", line):
+                values.append(((*(process or ()), m[1], int(m[2]), int(m[3]), int(m[4])), float(m[5])))
             complete |= line.startswith("COMPLETE")
-    return walls, records, busy, loads, modes, values, complete
+    return samples, stray, records, busy, loads, modes, values, complete
 
 
 def compare(walls, case, rng):
@@ -82,25 +104,26 @@ def compare(walls, case, rng):
 
 
 def report(log, table):
-    walls, records, busy, loads, modes, values, complete = parse(log)
+    samples, stray, records, busy, loads, modes, values, complete = parse(log)
     everything = CASES + CONTROL_CASES
-    missing = [
-        (*case, side, r)
-        for case in everything
-        for side in SIDES
-        for r in range(1, ROUNDS + 1)
-        if len(walls.get((*case, side, r), [])) != REPS
-    ]
+    found_samples = {key: sorted(sample[:2] for sample in group) for key, group in samples.items()}
+    wrong = [key for key in SAMPLES | found_samples if found_samples.get(key) != SAMPLES.get(key)]
     before, after = (sum(record[0] == kind for record in records) for kind in ("STATE", "END"))
     problems = [
         (records != RECORDS, f"{before} STATE and {after} END records, not one of each per process in the registered order"),
         ([key for key, _ in values] != SUMMARIES, f"{len(values)} value summaries, not one per configuration"),
-        (missing, f"{len(missing)} sample groups missing, first {missing[:3]}"),
+        (
+            wrong,
+            f"{len(wrong)} sample groups without exactly the repetitions 0 to {REPS - 1} at the registered point count,"
+            f" first {wrong[:3]}",
+        ),
+        (stray, f"{len(stray)} sample lines unreadable or outside their process, first {stray[:1]}"),
         (not complete, "no COMPLETE line"),
     ]
     if found := "; ".join(text for bad, text in problems if bad):
         print(f"Verdict: **INCONCLUSIVE** (incomplete run: {found})")
         sys.exit(1)
+    walls = {key: [wall for *_, wall in group] for key, group in samples.items()}
     largest = max(value for _, value in values)
     rng = random.Random(1962)
     results = {case: compare(walls, case, rng) for case in everything}
@@ -114,6 +137,12 @@ def report(log, table):
     highest_busy, load = max(busy), max(loads)
     validity = [
         ("processes with one record before and one after", before, f"{len(PROCESSES)}", before == after == len(PROCESSES)),
+        (
+            f"sample groups with exactly the repetitions 0 to {REPS - 1} at the registered point count",
+            len(SAMPLES) - len(wrong),
+            f"{len(SAMPLES)}",
+            not wrong,
+        ),
         ("CPUs busy on cores 0–7 before a process, highest", highest_busy, "≤ 1.0", highest_busy <= 1.0),
         ("machine-wide 1-minute load before or after a process, highest", load, "≤ 6", load <= 6),
         ("distinct governor and boost settings", len(modes), "1", len(modes) == 1),
@@ -140,7 +169,7 @@ def report(log, table):
         return "; ".join(" ".join(map(str, case)) for case in some) or "none"
 
     print(f"Verdict: **{verdict}\n\n| gate | measured | required | |\n|---|---|---|---|")
-    rows = [(f"validity: {name}", f"{value:.3g}", need, ok) for name, value, need, ok in validity]
+    rows = [(f"validity: {name}", f"{value:.3g}" if isinstance(value, float) else str(value), need, ok) for name, value, need, ok in validity]
     rows += [
         ("values: largest difference between arms, relative to max abs f", f"{largest:.1e}", "≤ 1e-10", values_agree),
         ("primary: lower end of the interval", f"{low:.2f} (ratio {ratio:.2f})", f"≥ {PRIMARY_FLOOR}", low >= PRIMARY_FLOOR),

@@ -9,6 +9,7 @@ Verdict: **PASS**
 | gate | measured | required | |
 |---|---|---|---|
 | validity: processes with one record before and one after | 120 | 120 | pass |
+| validity: sample groups with exactly the repetitions 0 to 2 at the registered point count | 4800 | 4800 | pass |
 | validity: CPUs busy on cores 0–7 before a process, highest | 0.17 | ≤ 1.0 | pass |
 | validity: machine-wide 1-minute load before or after a process, highest | 3.13 | ≤ 6 | pass |
 | validity: distinct governor and boost settings | 1 | 1 | pass |
