@@ -24,7 +24,7 @@ Small documentation and typo fixes may go directly to a pull request. For nontri
 ### CI time budget and heavy tests
 
 The standard pipeline (`CI_rs`) is declared to stay fast, and it carries one total
-budget instead of per-test or per-job caps:
+budget plus per-test limits:
 
 - **40 minutes for the whole workflow.** The required `rollup-rs` gate measures the
   span from the run's first job start to its last job completion and fails above it,
@@ -32,13 +32,18 @@ budget instead of per-test or per-job caps:
   run, and the gate's own scheduling wait is not charged to the pipeline.
 - **5 minutes of suite execution** (`--budget-seconds 300`) in the test jobs, so a
   single test that makes the suite slower than that fails the job that ran it.
+- **2 s per test in the default suite and 30 s per heavy test** on the CI runner.
+  `scripts/ci-build-diagnostics.py --test-limit-seconds` prints the ten slowest
+  tests, requires a written `--slow-test-reason` next to the command for a test
+  above the limit, and fails a test above twice the limit.
 
 Do not raise either number to accommodate a slow test. A test that needs more is a
 heavy test:
 
 - keep it in `tests/heavy_*.rs`, declared as a module in that package's
-  `tests/main.rs` integration target, or in a private `heavy_*` unit-test module
-  when it needs internal helpers, and mark it
+  `tests/main.rs` integration target, in a `heavy_*` submodule of an existing
+  integration test when it needs that target's helpers, or in a private
+  `heavy_*` unit-test module when it needs internal helpers, and mark it
   `#[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]`;
 - [`.github/workflows/heavy-tests.yml`](.github/workflows/heavy-tests.yml) runs those
   tests nightly (`-E 'test(/(^|::)heavy_/)' --run-ignored ignored-only`), builds every

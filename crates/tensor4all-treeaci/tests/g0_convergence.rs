@@ -161,9 +161,13 @@ fn refused_stop_at_a_saturated_edge_keeps_sweeping() -> g0::TestResult<()> {
     Ok(())
 }
 
-// The r=9 sibling witness of this file's regression lives in
-// `heavy_g0_convergence.rs`: it needs ~23 minutes in the `ci` profile, so it runs
-// from the scheduled heavy-tests workflow instead of on every push.
+// The r=9 sibling witness was removed by #1977. It used `g0::options()` without
+// `retain_pivots`, so the opt-in pivot retention is covered by
+// `low_temperature_g0_with_retained_pivots`; its per-edge rank-stability failure
+// is covered by `schedule::tests::smaller_cut_growth_blocks_convergence_
+// even_when_the_maximum_does_not_grow`, and its tolerance-boundary cycling by
+// `rank_hysteresis::tests`, `local_update::tests::hysteresis`, and
+// `refused_stop_at_a_saturated_edge_keeps_sweeping`.
 
 /// With pivot retention on (#1273), the G0 runs still converge and meet the
 /// same dense error bound as without it.

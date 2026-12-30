@@ -26,6 +26,8 @@ use tensor4all_treetn::LinearOperator;
 
 use crate::subset_operator_exact::{complex, dense_reference, random_operator, random_tree, real};
 
+mod heavy_slow;
+
 /// An eight-site chain of bond 3, a random bond-2 operator on its first six
 /// sites, two interleaved three-bit coordinate groups, and sixteen input
 /// leaves split on the first two bits of each group.
@@ -63,6 +65,49 @@ fn case<T: TensorElement>(entry: fn(&mut ChaCha8Rng) -> T) -> Case {
                 [0, 2, 1, 3]
                     .into_iter()
                     .zip([bits >> 3 & 1, bits >> 2 & 1, bits >> 1 & 1, bits & 1])
+                    .map(|(site, value)| (selection[site].clone(), value)),
+            )
+            .unwrap();
+            full.project(&projector)
+                .unwrap()
+                .expect("a random state has every prefix")
+        })
+        .collect();
+    let preimage = ReconstructionTarget::from_partition(
+        &PartitionedTreeTN::from_subdomains(leaves).unwrap(),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    Case {
+        state,
+        preimage,
+        operator,
+        selection,
+        groups,
+    }
+}
+
+/// A smaller six-site chain, four selected sites in two two-bit groups, and
+/// four input leaves split on the first bit of each group; the default-suite
+/// witness of the pool's bit-for-bit parity (#1977).
+fn small_case<T: TensorElement>(entry: fn(&mut ChaCha8Rng) -> T) -> Case {
+    let mut random = ChaCha8Rng::seed_from_u64(0x1843);
+    let sites: Vec<Vec<DynIndex>> = (0..6).map(|_| vec![DynIndex::new_dyn(2)]).collect();
+    let edges: Vec<(usize, usize)> = (1..6).map(|node| (node - 1, node)).collect();
+    let state = random_tree(&sites, &edges, entry, &mut random);
+    let selection: Vec<DynIndex> = sites[..4].iter().map(|site| site[0].clone()).collect();
+    let operator = random_operator(&selection, entry, &mut random);
+    let groups = vec![
+        CoordinateGroup::new(vec![selection[0].clone(), selection[2].clone()]),
+        CoordinateGroup::new(vec![selection[1].clone(), selection[3].clone()]),
+    ];
+    let full = SubDomainTreeTN::from_treetn(state.clone()).unwrap();
+    let leaves = (0..4)
+        .map(|bits: usize| {
+            let projector = Projector::from_pairs(
+                [0, 1]
+                    .into_iter()
+                    .zip([bits >> 1 & 1, bits & 1])
                     .map(|(site, value)| (selection[site].clone(), value)),
             )
             .unwrap();
@@ -132,8 +177,7 @@ fn signature(result: &MergeRefineResult<usize>) -> (String, Vec<u64>, Vec<Vec<u6
     (format!("{report:?}"), floats, terms)
 }
 
-fn pool_matches_serial<T: TensorElement>(entry: fn(&mut ChaCha8Rng) -> T) {
-    let case = case(entry);
+fn pool_matches_serial(case: &Case, split_depths: &[Option<usize>]) {
     let expected = dense_reference(&case.operator, &case.state, &case.selection);
     let scale = expected.norm().unwrap();
     let tolerance = ReconstructionTolerance {
@@ -141,7 +185,7 @@ fn pool_matches_serial<T: TensorElement>(entry: fn(&mut ChaCha8Rng) -> T) {
         atol: 0.0,
     };
     let mut saw_compression = false;
-    for split_depth in [None, Some(0), Some(1), Some(2), Some(3)] {
+    for &split_depth in split_depths {
         let options = MergeRefineOptions {
             merge_policy: MergePolicy::Tolerance,
             coordinate_groups: Some(case.groups.clone()),
@@ -205,11 +249,11 @@ fn pool_matches_serial<T: TensorElement>(entry: fn(&mut ChaCha8Rng) -> T) {
 }
 
 #[test]
-fn level_pool_matches_the_serial_schedule_real() {
-    pool_matches_serial(real);
+fn small_level_pool_matches_the_serial_schedule_real() {
+    pool_matches_serial(&small_case(real), &[None, Some(0), Some(1), Some(2)]);
 }
 
 #[test]
-fn level_pool_matches_the_serial_schedule_complex() {
-    pool_matches_serial(complex);
+fn small_level_pool_matches_the_serial_schedule_complex() {
+    pool_matches_serial(&small_case(complex), &[None, Some(0), Some(1), Some(2)]);
 }

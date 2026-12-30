@@ -73,11 +73,13 @@ fn orthogonality_error(network: &Network, parents: &[usize]) -> f64 {
 fn check<T: TensorElement>(
     parents: &[usize],
     bond: usize,
-    seeds: [u64; 3],
+    seeds: &[u64],
+    rtols: &[f64],
+    session_route: bool,
     value: fn(f64, f64) -> T,
 ) {
     for seed in seeds {
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut rng = ChaCha8Rng::seed_from_u64(*seed);
         let [input, output] =
             [(); 2].map(|()| -> Vec<_> { parents.iter().map(|_| DynIndex::new_dyn(2)).collect() });
         let sites = input.iter().map(|i| vec![i.clone()]).collect();
@@ -90,17 +92,23 @@ fn check<T: TensorElement>(
         let exact = ContractionOptions::src().with_max_bond_dim(bond * bond);
         let exact = contract(&state, &operator, &0, exact).unwrap();
         let norm = exact.clone().norm().unwrap();
-        for rtol in [1e-6, 1e-10] {
+        for rtol in rtols {
             let options = ContractionOptions::src()
                 .with_max_bond_dim(bond * bond)
-                .with_src_options(SrcOptions::adaptive(rtol, bond * bond).with_seed(seed));
+                .with_src_options(SrcOptions::adaptive(*rtol, bond * bond).with_seed(*seed));
             let mut engine = CpuEngine::serial();
             let mut session = Session::new(&mut engine);
-            let results = [
+            let mut results = vec![(
+                "global context",
                 contract(&state, &operator, &0, options.clone()).unwrap(),
-                contract_on_session(&state, &operator, &0, options, &mut session).unwrap(),
-            ];
-            for (route, result) in ["global context", "session"].into_iter().zip(results) {
+            )];
+            if session_route {
+                results.push((
+                    "session",
+                    contract_on_session(&state, &operator, &0, options, &mut session).unwrap(),
+                ));
+            }
+            for (route, result) in results {
                 let case = format!("seed {seed}, rtol {rtol:e}, {route}");
                 let error = result.axpby(1.0, &exact, -1.0).unwrap().norm().unwrap() / norm;
                 assert!(error < 100.0 * rtol, "{case}: relative error {error:e}");
@@ -115,14 +123,21 @@ fn check<T: TensorElement>(
 
 #[test]
 fn adaptive_src_reaches_its_tolerance_on_a_long_chain() {
+    // The 100-node bond-5 chain is the shortest fixture that shows the
+    // dropped-column failure with these seeds; 80 and 90 nodes and bond 4
+    // pass the pre-#1968 behavior. Seed 9 is the seed that fails the
+    // column-relative threshold; the other seeds and defects are covered by
+    // the SRC unit tests added with #1968.
     let parents: Vec<usize> = (0..100_usize).map(|node| node.saturating_sub(1)).collect();
-    check(&parents, 5, [4, 7, 9], |re, _| re);
-    check(&parents, 5, [4, 7, 9], Complex64::new);
+    check(&parents, 5, &[9], &[1e-10], false, |re, _| re);
+    check(&parents, 5, &[9], &[1e-10], false, Complex64::new);
 }
 
 #[test]
 fn adaptive_src_reaches_its_tolerance_on_long_arms() {
-    // Three arms of 30 nodes that meet in node 0.
+    // Three arms of 30 nodes that meet in node 0. The looser tolerance and the
+    // explicit session route stay here; the long chain above only needs the
+    // strict tolerance, where the dropped-column threshold shows up.
     let parents: Vec<usize> = (0..91_usize).map(|node| node.saturating_sub(3)).collect();
-    check(&parents, 4, [3, 8, 11], |re, _| re);
+    check(&parents, 4, &[3, 8, 11], &[1e-6, 1e-10], true, |re, _| re);
 }

@@ -28,8 +28,13 @@ fn heavy_gaussian_2d_grouped_r10_r20() {
 }
 
 /// Address-space ceiling of the interleaved cases, in KiB: the 8 GiB under
-/// which they were accepted (#1279, #1286). The R = 10 case peaks at 4.0 GiB RSS.
+/// which they were accepted (#1279, #1286). The R = 20 certified case keeps it.
 const INTERLEAVED_CEILING_KIB: u64 = 8 * 1024 * 1024;
+/// Address-space ceiling of the small exact interleaved case, in KiB: the
+/// R = 10 ceiling scaled by the physical bond bound `2^R / 2^10` (#1279).
+const EXACT_INTERLEAVED_BITS: usize = 6;
+const EXACT_INTERLEAVED_CEILING_KIB: u64 =
+    INTERLEAVED_CEILING_KIB * (1 << EXACT_INTERLEAVED_BITS) / (1 << 10);
 /// Set in the child process that runs an interleaved case under the ceiling.
 const INTERLEAVED_CHILD: &str = "T4A_HEAVY_INTERLEAVED_CHILD";
 
@@ -41,19 +46,28 @@ fn peak_rss_kib() -> Option<u64> {
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Human-readable ceiling for the peak RSS message and failure.
+fn ceiling_text(ceiling_kib: u64) -> String {
+    if ceiling_kib.is_multiple_of(1024 * 1024) {
+        format!("{} GiB", ceiling_kib / (1024 * 1024))
+    } else {
+        format!("{} MiB", ceiling_kib / 1024)
+    }
+}
+
 /// Run `case` under the address-space ceiling. On Linux the test re-executes
 /// itself as a child with `ulimit -v`, so an allocation above the ceiling fails
 /// the child and so this test, instead of the runner's OOM killer ending the
 /// job; elsewhere, and inside the child, `case` runs directly and the peak RSS
 /// is reported.
-fn under_interleaved_ceiling(test: &str, case: impl FnOnce()) {
+fn under_interleaved_ceiling(test: &str, ceiling_kib: u64, case: impl FnOnce()) {
     if std::env::var_os(INTERLEAVED_CHILD).is_some() || !cfg!(target_os = "linux") {
         case();
         match peak_rss_kib() {
             Some(peak) => eprintln!(
-                "peak RSS {:.2} GiB (address-space ceiling {} GiB)",
+                "peak RSS {:.2} GiB (address-space ceiling {})",
                 peak as f64 / (1024.0 * 1024.0),
-                INTERLEAVED_CEILING_KIB / (1024 * 1024)
+                ceiling_text(ceiling_kib)
             ),
             None => eprintln!("peak RSS not reported on this platform"),
         }
@@ -65,9 +79,7 @@ fn under_interleaved_ceiling(test: &str, case: impl FnOnce()) {
     let name = format!("{module}::{test}");
     let status = std::process::Command::new("sh")
         .arg("-c")
-        .arg(format!(
-            "ulimit -v {INTERLEAVED_CEILING_KIB} && exec \"$0\" \"$@\""
-        ))
+        .arg(format!("ulimit -v {ceiling_kib} && exec \"$0\" \"$@\""))
         .arg(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -81,28 +93,39 @@ fn under_interleaved_ceiling(test: &str, case: impl FnOnce()) {
         .unwrap();
     assert!(
         status.success(),
-        "{test} failed under the {} GiB ceiling: {status}",
-        INTERLEAVED_CEILING_KIB / (1024 * 1024)
+        "{test} failed under the {} ceiling: {status}",
+        ceiling_text(ceiling_kib)
     );
 }
 
-// Two interleaved axes at R = 10: the exact reference application used to
-// form input bond x operator bond = 50 x 144 = 7200 wide site tensors and run
-// out of memory; the zip-up keeps every bond at its physical bound, at most
-// 1024 here (#1279). Its peak follows that physical bound, not the compressed
-// rank, so the case runs under the 8 GiB ceiling. Since the exact images
-// factorize by QR (#1285) each schedule takes about 6 minutes with one thread,
-// so the case runs the separately timed schedule and the front end, as the
-// other cases do.
+// Two interleaved axes at R = 6, the exact image by zip-up without certified
+// truncation: the exact reference application used to form input bond x
+// operator bond wide site tensors (19 x 64 = 1216 here) and run out of memory;
+// the zip-up keeps every bond at its physical bound, at most `2^R = 64` here
+// (#1279), and the exact images factorize by QR (#1285). Its peak follows that
+// physical bound, not the compressed rank, so the case runs under the ceiling
+// scaled with R from the R = 10 8 GiB ceiling (512 MiB here; the R = 6 peak is
+// 0.06 GiB). The R = 10 case alone took 1222 s; R = 6 keeps the same
+// exact-image, ceiling and sampled-spectrum check in under a second here.
 #[test]
 #[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]
-fn heavy_gaussian_2d_interleaved_r10() {
-    under_interleaved_ceiling("heavy_gaussian_2d_interleaved_r10", || {
-        let measured =
-            large_fourier::run_case(10, 2, true, Runs::ScheduleAndFrontEnd, None).unwrap();
-        assert!(measured.reconstruction_bound > 0.0);
-        assert!(measured.compressions > 0);
-    });
+fn heavy_gaussian_2d_interleaved_exact() {
+    under_interleaved_ceiling(
+        "heavy_gaussian_2d_interleaved_exact",
+        EXACT_INTERLEAVED_CEILING_KIB,
+        || {
+            let measured = large_fourier::run_case(
+                EXACT_INTERLEAVED_BITS,
+                2,
+                true,
+                Runs::ScheduleAndFrontEnd,
+                None,
+            )
+            .unwrap();
+            assert!(measured.reconstruction_bound > 0.0);
+            assert!(measured.compressions > 0);
+        },
+    );
 }
 
 // Two interleaved axes at R = 20, where the exact image itself can be 7200
@@ -114,15 +137,20 @@ fn heavy_gaussian_2d_interleaved_r10() {
 #[test]
 #[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]
 fn heavy_gaussian_2d_interleaved_r20_certified() {
-    under_interleaved_ceiling("heavy_gaussian_2d_interleaved_r20_certified", || {
-        let measured = large_fourier::run_case(20, 2, true, Runs::FrontEndOnly, Some(0.5)).unwrap();
-        // `run_case` (examples/support/large_fourier.rs) already asserts, on the
-        // front-end report, `error_bound <= absolute_tolerance` (the allowance,
-        // `max(atol, rtol * reference_scale)`) and that the sampled error is within
-        // `error_bound` plus its construction allowance.
-        assert!(measured.reconstruction_bound > 0.0);
-        assert_eq!(measured.certified_share, Some(0.5));
-    });
+    under_interleaved_ceiling(
+        "heavy_gaussian_2d_interleaved_r20_certified",
+        INTERLEAVED_CEILING_KIB,
+        || {
+            let measured =
+                large_fourier::run_case(20, 2, true, Runs::FrontEndOnly, Some(0.5)).unwrap();
+            // `run_case` (examples/support/large_fourier.rs) already asserts, on the
+            // front-end report, `error_bound <= absolute_tolerance` (the allowance,
+            // `max(atol, rtol * reference_scale)`) and that the sampled error is within
+            // `error_bound` plus its construction allowance.
+            assert!(measured.reconstruction_bound > 0.0);
+            assert_eq!(measured.certified_share, Some(0.5));
+        },
+    );
 }
 
 #[test]

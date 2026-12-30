@@ -142,7 +142,7 @@ pub(crate) fn run_case(
     runs: Runs,
     certified_share: Option<f64>,
 ) -> Result<Measurement> {
-    assert!((10..=20).contains(&bits));
+    assert!((6..=20).contains(&bits));
     assert!((1..=2).contains(&dimensions));
     let start = Instant::now();
     let n = 1usize << bits;
