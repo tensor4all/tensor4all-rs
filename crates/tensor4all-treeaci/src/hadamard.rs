@@ -103,7 +103,12 @@ where
 /// The check does not materialize the dense product or a product TreeTN. For a
 /// chain with two inputs, each probe costs
 /// `O(n d χ_A χ_B (χ_A + χ_B))`, plus a lower-rank contraction of the result.
-/// Workspace is checked against [`TreeAciOptions::max_working_bytes`].
+/// A branching node uses the generic Cartesian contraction: with two inputs,
+/// degree three, and equal bond dimension `χ`, one node costs `O(d χ^6)` per
+/// probe. Sequential child/core contraction would reduce that case to
+/// `O(d χ^4)`, but is not implemented yet. See the product error check
+/// benchmark for the measured cost at bond dimension 8. Workspace is checked
+/// against [`TreeAciOptions::max_working_bytes`].
 ///
 /// # Arguments
 ///

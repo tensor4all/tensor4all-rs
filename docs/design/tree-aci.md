@@ -417,6 +417,17 @@ inputs, each probe costs `O(n d chi_A chi_B (chi_A + chi_B))`, plus a lower-rank
 contraction of the output. The workspace is checked against
 `TreeAciOptions::max_working_bytes`.
 
+Branching nodes use a generic Cartesian contraction. With two inputs, degree
+three, and equal bond dimension `chi`, one such node costs `O(d chi^6)` per
+probe; sequential child/core contraction would reduce this case to
+`O(d chi^4)`. The current checked path does not implement that optimization.
+The 15-node bond-8 benchmark measured 1.308 s with 10 probes versus 4.698 ms
+without the check in the same build (about 278x total runtime). This cost is
+specific to the checked path and grows steeply with branching bond dimension;
+the optimization belongs in the shared product-error checker so it benefits
+all checked-product callers. See the benchmark results for the setup and
+confidence intervals.
+
 This estimate is a check, not a bound or certificate. A localized missing peak
 contributes its exact error magnitude to each probe, but an error spread across
 many grid points can be underestimated by independent signs. The caller must

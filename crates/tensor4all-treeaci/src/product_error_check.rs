@@ -297,7 +297,11 @@ where
         });
     }
     let estimated_relative_error = residual_squares.ratio_to(&product_squares);
-    if !residual_squares.is_at_most_times(check.relative_tolerance, &product_squares) {
+    // `is_at_most_times` requires a positive factor and nonzero norms.
+    let within_tolerance = residual_squares.is_zero()
+        || (check.relative_tolerance > 0.0
+            && residual_squares.is_at_most_times(check.relative_tolerance, &product_squares));
+    if !within_tolerance {
         // Preserve a nonzero failure when the ratio underflows to zero.
         let reported_relative_error = if estimated_relative_error == 0.0 {
             f64::from_bits(1)

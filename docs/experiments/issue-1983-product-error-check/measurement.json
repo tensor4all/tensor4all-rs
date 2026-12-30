@@ -1,6 +1,6 @@
 {
   "verdict": "CLEAN",
-  "started": "2026-12-30T13:29:45+0100",
+  "started": "2026-12-30T14:33:16+0100",
   "cpu_model": "AMD Ryzen 9 6900HX with Radeon Graphics",
   "environment": "WSL2 under Hyper-V; frequency and boost policy are not exposed by this environment",
   "cpu_affinity": "8-15",
@@ -13,18 +13,46 @@
   },
   "isolation": {
     "foreign_cpu_fraction": 0.0063,
-    "other_busy_cpus": 0.17,
-    "memory_stall_fraction": 0.0,
+    "other_busy_cpus": 0.36,
+    "memory_stall_fraction": 0.0002,
     "memory_limit_bytes": 8589934592,
-    "peak_memory_bytes": 19017728
+    "peak_memory_bytes": 21934080
   },
   "criterion": {
     "sample_size": 15,
     "warmup_seconds": 1,
     "target_measurement_seconds": 3,
-    "chain_disabled_ms": 16.769,
-    "chain_checked_ms": 17.253,
-    "binary_tree_disabled_ms": 11.544,
-    "binary_tree_checked_ms": 12.157
+    "statistic": "mean",
+    "confidence_level": 0.95,
+    "chain_bond_2_disabled_ms": {
+      "lower": 16.654,
+      "estimate": 16.708,
+      "upper": 16.762
+    },
+    "chain_bond_2_checked_ms": {
+      "lower": 17.106,
+      "estimate": 17.192,
+      "upper": 17.322
+    },
+    "binary_tree_bond_2_disabled_ms": {
+      "lower": 11.782,
+      "estimate": 12.073,
+      "upper": 12.409
+    },
+    "binary_tree_bond_2_checked_ms": {
+      "lower": 12.308,
+      "estimate": 12.348,
+      "upper": 12.390
+    },
+    "binary_tree_bond_8_disabled_ms": {
+      "lower": 4.685,
+      "estimate": 4.698,
+      "upper": 4.709
+    },
+    "binary_tree_bond_8_checked_ms": {
+      "lower": 1296.879,
+      "estimate": 1307.588,
+      "upper": 1319.643
+    }
   }
 }

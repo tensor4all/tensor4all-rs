@@ -8,7 +8,12 @@ use tensor4all_treeaci::{
 };
 use tensor4all_treetn::TreeTN;
 
-fn input_tree(sites: &[DynIndex], branching: bool, input: usize) -> TreeTN<IdxTensor, usize> {
+fn input_tree(
+    sites: &[DynIndex],
+    branching: bool,
+    input: usize,
+    bond_dim: usize,
+) -> TreeTN<IdxTensor, usize> {
     let nodes = sites.len();
     let mut neighbors = vec![Vec::new(); nodes];
     let mut bonds = Vec::with_capacity(nodes.saturating_sub(1));
@@ -16,7 +21,10 @@ fn input_tree(sites: &[DynIndex], branching: bool, input: usize) -> TreeTN<IdxTe
         let parent = if branching { (node - 1) / 2 } else { node - 1 };
         neighbors[node].push(parent);
         neighbors[parent].push(node);
-        bonds.push(((parent.min(node), parent.max(node)), DynIndex::new_dyn(2)));
+        bonds.push((
+            (parent.min(node), parent.max(node)),
+            DynIndex::new_dyn(bond_dim),
+        ));
     }
     let bond_by_edge = bonds
         .into_iter()
@@ -28,7 +36,7 @@ fn input_tree(sites: &[DynIndex], branching: bool, input: usize) -> TreeTN<IdxTe
             for neighbor in &neighbors[node] {
                 indices.push(bond_by_edge[&(node.min(*neighbor), node.max(*neighbor))].clone());
             }
-            let elements = 2usize.pow(indices.len() as u32);
+            let elements = 2 * bond_dim.pow(neighbors[node].len() as u32);
             let values = (0..elements)
                 .map(|flat| {
                     let numerator = (flat * 13 + node * 7 + input * 5) % 19;
@@ -41,16 +49,17 @@ fn input_tree(sites: &[DynIndex], branching: bool, input: usize) -> TreeTN<IdxTe
     TreeTN::from_tensors(tensors, (0..nodes).collect()).unwrap()
 }
 
-fn inputs(nodes: usize, branching: bool) -> Vec<TreeTN<IdxTensor, usize>> {
+fn inputs(nodes: usize, branching: bool, bond_dim: usize) -> Vec<TreeTN<IdxTensor, usize>> {
     let sites = (0..nodes).map(|_| DynIndex::new_dyn(2)).collect::<Vec<_>>();
-    let first = input_tree(&sites, branching, 0);
-    let second = input_tree(&sites, branching, 1);
+    let first = input_tree(&sites, branching, 0, bond_dim);
+    let second = input_tree(&sites, branching, 1, bond_dim);
     vec![first, second]
 }
 
 fn benchmark_product_error_check(criterion: &mut Criterion) {
-    let chain = inputs(16, false);
-    let branch = inputs(15, true);
+    let chain = inputs(16, false, 2);
+    let branch = inputs(15, true, 2);
+    let high_rank_branch = inputs(15, true, 8);
     let options = TreeAciOptions {
         tolerance: 1.0e-8,
         max_bond_dim: Some(8),
@@ -86,6 +95,23 @@ fn benchmark_product_error_check(criterion: &mut Criterion) {
             black_box(
                 hadamard_many_with_error_check::<f64, _>(black_box(&branch), &options, &check)
                     .unwrap(),
+            )
+        })
+    });
+    group.bench_function("binary-tree-bond-8-disabled", |bencher| {
+        bencher.iter(|| {
+            black_box(hadamard_many::<f64, _>(black_box(&high_rank_branch), &options).unwrap())
+        })
+    });
+    group.bench_function("binary-tree-bond-8-enabled", |bencher| {
+        bencher.iter(|| {
+            black_box(
+                hadamard_many_with_error_check::<f64, _>(
+                    black_box(&high_rank_branch),
+                    &options,
+                    &check,
+                )
+                .unwrap(),
             )
         })
     });

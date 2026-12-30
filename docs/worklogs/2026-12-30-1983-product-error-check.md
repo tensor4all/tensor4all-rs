@@ -23,14 +23,23 @@
   the error rejection in the mutation check made the Guard-miss regression
   fail. The final ratio comparison also has a regression for a nonzero value
   whose reported floating-point ratio underflows to zero.
-- Final TreeACI suite: 297 unit tests passed and 10 were ignored; 62 integration
+- Final TreeACI suite: 297 unit tests passed and 10 were ignored; 63 integration
   tests passed and 4 were ignored; 28 doctests passed. Core probe tests (3), core
   doctests (483), and the treetn SRC probe suite (29) passed. Clippy passed for
   all targets in the three affected crates, and formatting and the generated API
   inventory passed. Clippy reported only the existing unused `dyn-clone`
   dependency warning in `tensor4all-core/Cargo.toml`.
-- The final clean isolated benchmark measured 2.89% overhead on the chain and
-  5.31% on the branching tree. See
+- Review follow-up: exact `f64` products now pass at zero relative tolerance,
+  while the fixed-seed nonzero-residual regression verifies that a nonzero
+  residual still fails at that tolerance. The review's branching-tree note was
+  measured with a 15-node, bond-8 tree: the checked call took 1.308 s versus
+  4.698 ms unchecked (278.35x total runtime). This exposed the generic
+  Cartesian node cost `O(d chi^6)` for two inputs and degree three; sequential
+  child/core contraction would be `O(d chi^4)` but is a larger change to the
+  shared checker, so it remains a follow-up optimization.
+- The updated clean isolated benchmark measured 2.90% on the chain and 2.27%
+  on the bond-2 branching tree (the confidence intervals overlap), and 278.35x
+  total runtime on the bond-8 tree. See
   [`../experiments/issue-1983-product-error-check/README.md`](../experiments/issue-1983-product-error-check/README.md)
   and its machine-readable measurement summary.
 - The estimate is not an error bound. An error spread nearly uniformly over a

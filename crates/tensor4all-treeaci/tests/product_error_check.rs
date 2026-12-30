@@ -144,7 +144,7 @@ fn detects_a_peak_missed_by_the_guard_and_repeats_exactly_for_a_fixed_seed() {
     let inputs = [input.clone(), input];
 
     let run = || {
-        hadamard_many_with_error_check::<f64, _>(&inputs, &options, &check(10, 1e-3)).unwrap_err()
+        hadamard_many_with_error_check::<f64, _>(&inputs, &options, &check(10, 0.0)).unwrap_err()
     };
     let first = run();
     let second = run();
@@ -155,7 +155,7 @@ fn detects_a_peak_missed_by_the_guard_and_repeats_exactly_for_a_fixed_seed() {
             estimated_relative_error,
             relative_tolerance,
             n_probes: 10,
-        } if (estimated_relative_error - 1.0).abs() < 1e-12 && relative_tolerance == 1e-3
+        } if (estimated_relative_error - 1.0).abs() < 1e-12 && relative_tolerance == 0.0
     ));
 }
 
@@ -203,6 +203,23 @@ fn accepts_an_exact_f32_product() {
     .unwrap();
     assert_eq!(
         result.tree.to_dense().unwrap().to_vec::<f32>().unwrap(),
+        vec![10.0, -21.0, -8.0]
+    );
+}
+
+#[test]
+fn accepts_an_exact_f64_product_with_zero_relative_tolerance() {
+    let site = DynIndex::new_dyn(3);
+    let a = one_site(site.clone(), vec![2.0_f64, -3.0, 4.0]);
+    let b = one_site(site, vec![5.0_f64, 7.0, -2.0]);
+    let result = hadamard_many_with_error_check::<f64, _>(
+        &[a, b],
+        &TreeAciOptions::default(),
+        &check(8, 0.0),
+    )
+    .unwrap();
+    assert_eq!(
+        result.tree.to_dense().unwrap().to_vec::<f64>().unwrap(),
         vec![10.0, -21.0, -8.0]
     );
 }
