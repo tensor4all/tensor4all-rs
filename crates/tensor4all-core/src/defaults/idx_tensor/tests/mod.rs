@@ -17,6 +17,15 @@ fn einsum_subscripts_reject_label_overflow() {
 }
 
 #[test]
+fn einsum_subscripts_preserve_label_order_and_repeats() {
+    let subscripts =
+        IdxTensor::einsum_subscripts_from_usize_ids(&[vec![7, 2, 7], vec![], vec![5, 2]], &[5, 7])
+            .unwrap();
+    assert_eq!(subscripts.inputs, [vec![7, 2, 7], vec![], vec![5, 2]]);
+    assert_eq!(subscripts.output, [5, 7]);
+}
+
+#[test]
 fn contraction_operand_indices_borrow_unless_conjugated() {
     let i = DynIndex::new_dyn(2);
     let j = i.prime();
