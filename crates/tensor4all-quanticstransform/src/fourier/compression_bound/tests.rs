@@ -148,37 +148,6 @@ fn certified_session_cores_are_the_session_production_cores() {
 }
 
 #[test]
-fn compressed_bound_stays_informative_at_large_sizes() {
-    // Regression guard on usefulness (#1798), not on correctness. With the
-    // default options the compressed MPO (bond 13-14) is certified within a
-    // few times the uncompressed route A bound, and the whole bound grows
-    // like sqrt(N): the Loewner Gram enclosure no longer loses 2.4x per site
-    // (see the design note's "Range of usefulness").
-    let mut previous: Option<f64> = None;
-    for r in [12, 20, 30, 40, 50] {
-        let bound = certified_fourier_cores(r, &FourierOptions::forward())
-            .unwrap()
-            .bound;
-        eprintln!(
-            "k=25 R={r}: eps={:.3e} A={:.3e} sweeps={:.3e} normalization={:.3e}",
-            bound.eps, bound.interpolant.eps, bound.sweeps, bound.normalization
-        );
-        assert!(bound.sweeps + bound.normalization < 10.0 * bound.interpolant.eps);
-        assert!(bound.defect() >= 2.0 * bound.eps);
-        if let Some(previous) = previous {
-            // At most about sqrt(2) per bit, with room for the drift.
-            let bits = if r == 20 { 8 } else { 10 };
-            assert!(bound.eps < previous * 1.6_f64.powi(bits), "R={r}");
-        }
-        previous = Some(bound.eps);
-    }
-    let r50 = certified_fourier_cores(50, &FourierOptions::forward())
-        .unwrap()
-        .bound;
-    assert!(r50.eps < 1e-3, "R=50 eps = {:.3e}", r50.eps);
-}
-
-#[test]
 fn compressed_bound_rejects_unnormalized_options() {
     let options = FourierOptions {
         normalize: false,
@@ -240,6 +209,36 @@ mod heavy_dense {
         for options in [FourierOptions::forward(), FourierOptions::inverse()] {
             assert_compressed_bound_holds(options, 9);
         }
+    }
+
+    #[test]
+    #[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]
+    fn compressed_bound_stays_informative_at_large_sizes() {
+        // Regression guard on usefulness (#1798), not on correctness. With the
+        // default options the compressed MPO (bond 13-14) is certified within a
+        // few times the uncompressed route A bound, and the whole bound grows
+        // like sqrt(N): the Loewner Gram enclosure no longer loses 2.4x per site
+        // (see the design note's "Range of usefulness").
+        let mut previous: Option<f64> = None;
+        for r in [12, 20, 30, 40, 50] {
+            let bound = certified_fourier_cores(r, &FourierOptions::forward())
+                .unwrap()
+                .bound;
+            eprintln!(
+                "k=25 R={r}: eps={:.3e} A={:.3e} sweeps={:.3e} normalization={:.3e}",
+                bound.eps, bound.interpolant.eps, bound.sweeps, bound.normalization
+            );
+            assert!(bound.sweeps + bound.normalization < 10.0 * bound.interpolant.eps);
+            assert!(bound.defect() >= 2.0 * bound.eps);
+            if let Some(previous) = previous {
+                // At most about sqrt(2) per bit, with room for the drift.
+                let bits = if r == 20 { 8 } else { 10 };
+                assert!(bound.eps < previous * 1.6_f64.powi(bits), "R={r}");
+            }
+            previous = Some(bound.eps);
+        }
+        let r50_eps = previous.expect("the loop checked R = 50");
+        assert!(r50_eps < 1e-3, "R=50 eps = {:.3e}", r50_eps);
     }
 }
 

@@ -26,6 +26,8 @@ use tensor4all_treetn::LinearOperator;
 
 use crate::subset_operator_exact::{complex, dense_reference, random_operator, random_tree, real};
 
+mod heavy_slow;
+
 /// An eight-site chain of bond 3, a random bond-2 operator on its first six
 /// sites, two interleaved three-bit coordinate groups, and sixteen input
 /// leaves split on the first two bits of each group.
@@ -202,14 +204,4 @@ fn pool_matches_serial<T: TensorElement>(entry: fn(&mut ChaCha8Rng) -> T) {
         saw_compression,
         "the tolerance must compress some merges, or the pool's residual accounting is not exercised"
     );
-}
-
-#[test]
-fn level_pool_matches_the_serial_schedule_real() {
-    pool_matches_serial(real);
-}
-
-#[test]
-fn level_pool_matches_the_serial_schedule_complex() {
-    pool_matches_serial(complex);
 }

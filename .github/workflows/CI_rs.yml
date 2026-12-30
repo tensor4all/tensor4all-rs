@@ -241,8 +241,21 @@ jobs:
         # when the suite itself outgrows the default pipeline (CONTRIBUTING.md,
         # CI time budget), prints the ten slowest tests, and enforces a 2 s
         # per-test limit: a test above 2 s needs a written --slow-test-reason
-        # next to this command, and twice the limit (4 s) always fails.
-        run: python3 scripts/ci-build-diagnostics.py --budget-seconds 300 --test-limit-seconds 2 nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --timings -v
+        # next to this command, and twice the limit (4 s) always fails. The
+        # reasons below cover tests measured near or above 2 s on the CI runner
+        # (1.1-2.0 s) while leaving their coverage in the default suite.
+        run: >-
+          python3 scripts/ci-build-diagnostics.py --budget-seconds 300
+          --test-limit-seconds 2
+          --slow-test-reason 'tensor4all-core::integration thread_count_product_digest::thread_count_may_change_the_complex_product_bits_today=thread-count bit-digest check (1.74 s on CI)'
+          --slow-test-reason 'tensor4all-core::integration thread_count_product_digest::a_fixed_thread_count_repeats_the_product_bits=thread-count bit-digest check (1.11 s on CI)'
+          --slow-test-reason 'tensor4all-core::integration thread_count_factorization_digest::a_fixed_thread_count_repeats_the_factorization_bits=thread-count factorization digest check (1.20 s on CI)'
+          --slow-test-reason 'tensor4all-core::integration thread_count_factorization_digest::thread_count_may_change_the_last_bits_today=thread-count factorization digest check (under 1 s on CI)'
+          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier lanes::adaptive_leaf_modes_and_axis_products_match_across_lanes=multi-lane Fourier parity check (1.24 s on CI)'
+          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier uniform_sequential_on_lanes_bit_identical_across_lane_counts=multi-lane sequential parity check (1.97 s on CI)'
+          --slow-test-reason 'tensor4all-quanticstransform::graded_uniform_fourier dense_2d_parity_graded_fused_and_sequential_r6=graded 2D parity check (1.64 s on CI)'
+          --slow-test-reason 'tensor4all-interpolativeqtt tests::estimate_interpolation_error_n3=interpolative error estimate check (1.60 s on CI)'
+          nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --timings -v
 
       - name: Save the kache store
         # Main only (#1486): the nightly safety-net run, not every merge, since

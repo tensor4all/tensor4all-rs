@@ -41,8 +41,9 @@ Do not raise either number to accommodate a slow test. A test that needs more is
 heavy test:
 
 - keep it in `tests/heavy_*.rs`, declared as a module in that package's
-  `tests/main.rs` integration target, or in a private `heavy_*` unit-test module
-  when it needs internal helpers, and mark it
+  `tests/main.rs` integration target, in a `heavy_*` submodule of an existing
+  integration test when it needs that target's helpers, or in a private
+  `heavy_*` unit-test module when it needs internal helpers, and mark it
   `#[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]`;
 - [`.github/workflows/heavy-tests.yml`](.github/workflows/heavy-tests.yml) runs those
   tests nightly (`-E 'test(/(^|::)heavy_/)' --run-ignored ignored-only`), builds every

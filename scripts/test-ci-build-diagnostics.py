@@ -98,7 +98,7 @@ class BuildDiagnosticsTests(unittest.TestCase):
                        "pkg::integration slow_ok=needs a large fixture", "probe", "--",
                        sys.executable, "-c",
                        "print('        PASS [   0.100s] (1/4) pkg::integration fast_a'); "
-                       "print('        PASS [   3.000s] (2/4) pkg::integration slow_ok'); "
+                       "print('        PASS [   3.000s] ( 2/ 4) pkg::integration slow_ok'); "
                        "print('        PASS [   1.500s] (3/4) pkg::integration medium'); "
                        "print('        PASS [   0.200s] (4/4) pkg::integration fast_b')"]
             result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
