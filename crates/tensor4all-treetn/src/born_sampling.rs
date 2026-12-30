@@ -55,6 +55,7 @@ pub struct BornSample {
 /// ```
 pub struct BornSampler<T> {
     cores: Vec<ColMajorArray<T>>,
+    bond_free_log_probabilities: Vec<Option<Vec<f64>>>,
     max_bond: usize,
     max_site: usize,
     max_candidates: usize,
@@ -120,10 +121,12 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
                 "Born sampling requires a nonempty chain"
             )));
         }
-        for position in (0..cores.len()).rev() {
+        let site_count = cores.len();
+        let mut bond_free_log_probabilities = Vec::new();
+        for position in (0..site_count).rev() {
             let (preceding, remaining) = cores.split_at_mut(position);
             let core = &mut remaining[0];
-            let scale = max_component(core.data().iter()).ok_or_else(|| {
+            let (scale, smallest_local_entry) = input_core_range(core).ok_or_else(|| {
                 TreeTNOperationError::invalid_configuration(anyhow!(
                     "Born sampler input core {position} has a nonfinite component"
                 ))
@@ -132,6 +135,21 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
                 return Err(TreeTNOperationError::invalid_configuration(anyhow!(
                     "Born sampler input core {position} is zero"
                 )));
+            }
+            // The local norm is at most sqrt(2 * len) times the largest
+            // component. Use the original vector if normalization could
+            // put a nonzero entry into the native subnormal range.
+            if smallest_local_entry.is_some_and(|smallest| {
+                smallest / scale < T::min_positive() * (2.0 * core.data().len() as f64).sqrt()
+            }) {
+                if bond_free_log_probabilities.is_empty() {
+                    bond_free_log_probabilities =
+                        reserve(site_count, "bond-free site log probabilities")?;
+                    bond_free_log_probabilities.resize_with(site_count, || None);
+                }
+                let logs = unscaled_local_log_probabilities(core)
+                    .map_err(|error| error.with_context(format!("Born sampler site {position}")))?;
+                bond_free_log_probabilities[position] = Some(logs);
             }
             let rescaled = rescale_input_core(core, scale);
             if let Some(left) = preceding.last_mut() {
@@ -178,6 +196,7 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
         }
         Ok(Self {
             cores,
+            bond_free_log_probabilities,
             max_bond,
             max_site,
             max_candidates,
@@ -193,6 +212,8 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
     ///
     /// The contractions use `T` and the categorical weights use `f64`.
     /// Rounding during canonicalization and contraction can affect probabilities.
+    /// For bond-free sites where canonicalization can produce subnormal values,
+    /// the reported local log probability uses the original site amplitudes.
     /// Branch weights below floating-point or RNG resolution may be unreachable.
     ///
     /// # Errors
@@ -275,7 +296,9 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
                 })?;
                 let weight = weights[selected];
                 draw.indices.push(selected);
-                draw.log_probability += weight.log_weight - max_log - total.ln();
+                draw.log_probability += self
+                    .bond_free_log_probability(position, selected)
+                    .unwrap_or_else(|| weight.log_weight - max_log - total.ln());
                 normalize_prefix(
                     &mut prefix[..right],
                     &candidates[selected * right..(selected + 1) * right],
@@ -284,6 +307,11 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
             }
         }
         Ok(draws)
+    }
+
+    fn bond_free_log_probability(&self, position: usize, selected: usize) -> Option<f64> {
+        let logs = self.bond_free_log_probabilities.get(position)?.as_ref()?;
+        Some(logs[selected])
     }
 }
 
@@ -295,6 +323,47 @@ fn reserve<T>(count: usize, buffer: &str) -> Result<Vec<T>, TreeTNOperationError
         )
     })?;
     Ok(values)
+}
+
+fn input_core_range<T: StorageScalar>(core: &ColMajorArray<T>) -> Option<(f64, Option<f64>)> {
+    if core.shape()[0] != 1 || core.shape()[2] != 1 {
+        return max_component(core.data().iter()).map(|scale| (scale, None));
+    }
+    // Each entry of a bond-free site is one amplitude up to a common scalar.
+    // Track the smallest nonzero amplitude alongside the maximum in one pass.
+    let (largest, smallest) =
+        core.data()
+            .iter()
+            .try_fold((0.0_f64, f64::INFINITY), |(largest, smallest), &entry| {
+                let component = entry_max_component(entry)?;
+                let smallest = if component > 0.0 {
+                    smallest.min(component)
+                } else {
+                    smallest
+                };
+                Some((largest.max(component), smallest))
+            })?;
+    Some((largest, Some(smallest)))
+}
+
+fn unscaled_local_log_probabilities<T: Scalar + StorageScalar>(
+    core: &ColMajorArray<T>,
+) -> Result<Vec<f64>, TreeTNOperationError> {
+    let count = core.shape()[1];
+    let mut candidates = reserve(count, "local candidates")?;
+    candidates.resize(count, T::zero());
+    let mut weights = reserve(count, "local conditional weights")?;
+    weights.resize(count, CandidateWeight::default());
+    // At a bond-free site the scalar incoming phase cancels from the weights.
+    let (max_log, total) = conditional_weights(core, &[T::one()], &mut candidates, &mut weights)?;
+    let log_total = total.ln();
+    let mut logs = reserve(count, "local log probabilities")?;
+    logs.extend(
+        weights
+            .into_iter()
+            .map(|weight| weight.log_weight - max_log - log_total),
+    );
+    Ok(logs)
 }
 
 fn rescale_input_core<T: Scalar + StorageScalar>(core: &mut ColMajorArray<T>, scale: f64) -> f64 {
@@ -437,9 +506,13 @@ fn bounded_divisor<'a, T: Scalar + StorageScalar>(
 
 fn max_component<'a, T: StorageScalar>(mut values: impl Iterator<Item = &'a T>) -> Option<f64> {
     values.try_fold(0.0_f64, |largest, &value| {
-        let (real, imag) = value.widened_parts();
-        (real.is_finite() && imag.is_finite()).then_some(largest.max(real.abs()).max(imag.abs()))
+        Some(largest.max(entry_max_component(value)?))
     })
+}
+
+fn entry_max_component<T: StorageScalar>(value: T) -> Option<f64> {
+    let (real, imag) = value.widened_parts();
+    (real.is_finite() && imag.is_finite()).then_some(real.abs().max(imag.abs()))
 }
 
 fn relative_squared_norm<'a, T: StorageScalar>(

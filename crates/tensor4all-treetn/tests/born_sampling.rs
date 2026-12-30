@@ -416,3 +416,80 @@ fn born_sampling_rejects_a_tree_with_three_leaves() -> anyhow::Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn born_sampling_matches_exhaustive_enumeration_of_complex_amplitudes() -> anyhow::Result<()> {
+    let zero = Complex64::new(0.0, 0.0);
+    let one = Complex64::new(1.0, 0.0);
+    let i = Complex64::new(0.0, 1.0);
+    let left = [[one, i], [one, -i]];
+    let right = [[one, i], [one, -i], [one, zero]];
+    let dense = left.map(|[l0, l1]| right.map(|[r0, r1]| (l0 * r0 + l1 * r1).norm_sqr()));
+    assert_eq!(dense, [[0.0, 4.0, 1.0], [4.0, 0.0, 1.0]]);
+    let norm: f64 = dense.iter().flatten().sum();
+
+    let a = ColMajorArray::new(vec![one, one, i, -i], vec![1, 2, 2])?;
+    let b = ColMajorArray::new(right.into_iter().flatten().collect(), vec![2, 3, 1])?;
+    let (chain, sites) = TreeTN::from_chain_cores(vec![a, b])?;
+    let mut cpu = CpuBackend::with_threads(1)?;
+    let sampler =
+        BornSampler::<Complex64>::prepare(&chain, &sites, &mut Session::new(cpu.engine_mut()))?;
+    let mut rng = ChaCha8Rng::seed_from_u64(30);
+    let mut seen = [[false; 3]; 2];
+
+    for draw in sampler.sample_batched(128, &mut rng)? {
+        let [a, b] = draw.indices.as_slice() else {
+            panic!("expected exactly two site indices");
+        };
+        let probability = dense[*a][*b] / norm;
+        assert!(probability > 0.0, "sampled zero-mass configuration {a},{b}");
+        assert_log_probability(draw.log_probability, probability, 1e-12);
+        seen[*a][*b] = true;
+    }
+
+    assert_eq!(seen, dense.map(|row| row.map(|weight| weight > 0.0)));
+    Ok(())
+}
+
+#[test]
+fn born_sampling_reports_accurate_subnormal_f32_log_for_a_draw() -> anyhow::Result<()> {
+    struct ScriptedRng {
+        words: std::array::IntoIter<u64, 4>,
+    }
+
+    impl rand::RngCore for ScriptedRng {
+        fn next_u32(&mut self) -> u32 {
+            panic!("unexpected 32-bit RNG draw");
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.words.next().expect("unexpected extra RNG draw")
+        }
+
+        fn fill_bytes(&mut self, _: &mut [u8]) {
+            panic!("unexpected RNG byte fill");
+        }
+    }
+
+    let large = 2.0_f32.powi(120);
+    let small = 3.0_f32 * 2.0_f32.powi(-30);
+    let rare_log = 2.0 * (f64::from(small).ln() - f64::from(large).ln());
+    let left = ColMajorArray::new(vec![1.0_f32], vec![1, 1, 1])?;
+    let right = ColMajorArray::new(vec![0.0, small, large], vec![1, 3, 1])?;
+    let (chain, sites) = TreeTN::from_chain_cores(vec![left, right])?;
+    let mut cpu = CpuBackend::with_threads(1)?;
+    let sampler = BornSampler::<f32>::prepare(&chain, &sites, &mut Session::new(cpu.engine_mut()))?;
+    // A zero draw selects the first positive branch. Each site consumes one word.
+    let mut rng = ScriptedRng {
+        words: [u64::MAX, 0, u64::MAX, u64::MAX].into_iter(),
+    };
+    let draws = sampler.sample_batched(2, &mut rng)?;
+    assert_eq!(draws.len(), 2);
+    assert_eq!(rng.words.next(), None);
+    assert_eq!(draws[0].indices, [0, 1]);
+    assert_eq!(draws[1].indices, [0, 2]);
+    let actual = draws[0].log_probability;
+    assert!((actual - rare_log).abs() < 1e-11, "{actual} vs {rare_log}");
+    assert!(draws[1].log_probability.abs() < 1e-12);
+    Ok(())
+}
