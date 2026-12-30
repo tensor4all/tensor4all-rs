@@ -1,6 +1,5 @@
-use super::*;
+use super::{session_adapters::on_both_adapters, *};
 use tensor4all_core::{structured_identity_tensor, structured_outer_product_ones};
-use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
 
 fn compact_identity(input: &DynIndex, output: &DynIndex) -> IdxTensor {
     structured_identity_tensor(
@@ -25,20 +24,22 @@ fn apply_delta(
     delta: &IdxTensor,
     orphan_legs: &[DynIndex],
 ) -> IdxTensor {
-    let mut engine = CpuEngine::serial();
-    let mut session = Session::new(&mut engine);
-    let leaves = SessionViewLeaves::new(&mut session);
-    let classes = leaves.structured_delta_classes(delta).unwrap();
-    apply_structured_delta_block(
-        remainders,
-        state.clone(),
-        delta,
-        &classes,
-        orphan_legs,
-        None,
-        &leaves,
-    )
-    .unwrap()
+    let [view, shared] = on_both_adapters(|leaves, _| {
+        let classes = leaves.structured_delta_classes(delta).unwrap();
+        apply_structured_delta_block(
+            remainders.clone(),
+            state.clone(),
+            delta,
+            &classes,
+            orphan_legs,
+            None,
+            leaves,
+        )
+        .unwrap()
+    });
+    assert_eq!(view.indices(), shared.indices());
+    assert_eq!(view.sub(&shared).unwrap().maxabs().unwrap(), 0.0);
+    view
 }
 
 #[test]
