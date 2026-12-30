@@ -11,8 +11,9 @@ use rand_chacha::ChaCha8Rng;
 use tensor4all_core::{
     AnyScalar, DynIndex, IdxTensor, IndexLike, TensorContractionLike, TensorElement,
 };
+use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
 use tensor4all_treetn::{
-    contraction::{contract, ContractionOptions, SrcOptions},
+    contraction::{contract, contract_on_session, ContractionOptions, SrcOptions},
     TreeTN,
 };
 
@@ -73,6 +74,8 @@ fn check<T: TensorElement>(
     parents: &[usize],
     bond: usize,
     seeds: &[u64],
+    rtols: &[f64],
+    session_route: bool,
     value: fn(f64, f64) -> T,
 ) {
     for seed in seeds {
@@ -89,21 +92,32 @@ fn check<T: TensorElement>(
         let exact = ContractionOptions::src().with_max_bond_dim(bond * bond);
         let exact = contract(&state, &operator, &0, exact).unwrap();
         let norm = exact.clone().norm().unwrap();
-        // The strict tolerance is where the dropped-column threshold shows up;
-        // the looser 1e-6 and the explicit session route are covered by
-        // `src_stopping.rs` and `src_session.rs`.
-        let rtol = 1e-10;
-        let options = ContractionOptions::src()
-            .with_max_bond_dim(bond * bond)
-            .with_src_options(SrcOptions::adaptive(rtol, bond * bond).with_seed(*seed));
-        let result = contract(&state, &operator, &0, options).unwrap();
-        let case = format!("seed {seed}, rtol {rtol:e}");
-        let error = result.axpby(1.0, &exact, -1.0).unwrap().norm().unwrap() / norm;
-        assert!(error < 100.0 * rtol, "{case}: relative error {error:e}");
-        let orthogonality = orthogonality_error(&result, parents);
-        assert!(orthogonality < 1e-13, "{case}: {orthogonality:e}");
-        let growth = result.clone().norm().unwrap() / norm - 1.0;
-        assert!(growth < 1e-12, "{case}: norm grows by {growth:e}");
+        for rtol in rtols {
+            let options = ContractionOptions::src()
+                .with_max_bond_dim(bond * bond)
+                .with_src_options(SrcOptions::adaptive(*rtol, bond * bond).with_seed(*seed));
+            let mut engine = CpuEngine::serial();
+            let mut session = Session::new(&mut engine);
+            let mut results = vec![(
+                "global context",
+                contract(&state, &operator, &0, options.clone()).unwrap(),
+            )];
+            if session_route {
+                results.push((
+                    "session",
+                    contract_on_session(&state, &operator, &0, options, &mut session).unwrap(),
+                ));
+            }
+            for (route, result) in results {
+                let case = format!("seed {seed}, rtol {rtol:e}, {route}");
+                let error = result.axpby(1.0, &exact, -1.0).unwrap().norm().unwrap() / norm;
+                assert!(error < 100.0 * rtol, "{case}: relative error {error:e}");
+                let orthogonality = orthogonality_error(&result, parents);
+                assert!(orthogonality < 1e-13, "{case}: {orthogonality:e}");
+                let growth = result.clone().norm().unwrap() / norm - 1.0;
+                assert!(growth < 1e-12, "{case}: norm grows by {growth:e}");
+            }
+        }
     }
 }
 
@@ -115,13 +129,15 @@ fn adaptive_src_reaches_its_tolerance_on_a_long_chain() {
     // column-relative threshold; the other seeds and defects are covered by
     // the SRC unit tests added with #1968.
     let parents: Vec<usize> = (0..100_usize).map(|node| node.saturating_sub(1)).collect();
-    check(&parents, 5, &[9], |re, _| re);
-    check(&parents, 5, &[9], Complex64::new);
+    check(&parents, 5, &[9], &[1e-10], false, |re, _| re);
+    check(&parents, 5, &[9], &[1e-10], false, Complex64::new);
 }
 
 #[test]
 fn adaptive_src_reaches_its_tolerance_on_long_arms() {
-    // Three arms of 30 nodes that meet in node 0.
+    // Three arms of 30 nodes that meet in node 0. The looser tolerance and the
+    // explicit session route stay here; the long chain above only needs the
+    // strict tolerance, where the dropped-column threshold shows up.
     let parents: Vec<usize> = (0..91_usize).map(|node| node.saturating_sub(3)).collect();
-    check(&parents, 4, &[3, 8, 11], |re, _| re);
+    check(&parents, 4, &[3, 8, 11], &[1e-6, 1e-10], true, |re, _| re);
 }

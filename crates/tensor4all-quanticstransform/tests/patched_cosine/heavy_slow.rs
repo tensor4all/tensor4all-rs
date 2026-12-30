@@ -11,64 +11,7 @@ fn patched_cosine_matches_patched_fourier_and_dense_dft_on_even_input() {
         ("two unequal axes", EvenChain::new(&[2, 3], 0, 37)),
     ];
     for (label, case) in &cases {
-        let real_state = partition(&case.real_tree(), &case.prefixes());
-        let complex_state = partition(&case.complex_tree(), &case.prefixes());
-        for normalize in [true, false] {
-            let oracle = case.dense_dft(normalize);
-            let scale = oracle.maxabs().unwrap().max(1.0);
-            for axis_order in [AxisOrder::Fused, AxisOrder::Sequential] {
-                for layout in [OutputLayout::Uniform, OutputLayout::Graded] {
-                    let context =
-                        format!("{label}, normalize={normalize}, {axis_order:?}, {layout:?}");
-                    let uniform = uniform_options(case, axis_order, layout);
-                    let cosine = patched_cosine_transform_uniform_on_lanes(
-                        &mut serial_lanes(1),
-                        &real_state,
-                        &0,
-                        &case.axes,
-                        CosineOptions {
-                            normalize,
-                            ..CosineOptions::default()
-                        },
-                        &uniform,
-                        None,
-                    )
-                    .unwrap_or_else(|err| panic!("{context}: cosine failed: {err}"));
-                    let fourier = patched_fourier_transform_uniform_on_lanes(
-                        &mut serial_lanes(1),
-                        &complex_state,
-                        &0,
-                        &case.axes,
-                        FourierOptions {
-                            normalize,
-                            ..FourierOptions::forward()
-                        },
-                        &uniform,
-                        None,
-                    )
-                    .unwrap_or_else(|err| panic!("{context}: Fourier failed: {err}"));
-
-                    assert_every_term_f64(&cosine);
-                    assert_eq!(
-                        cosine.report().region_count,
-                        fourier.report().region_count,
-                        "{context}: region counts differ"
-                    );
-                    let cosine_dense = complex_lift(&result_dense(&cosine), &case.sites);
-                    let fourier_dense = result_dense(&fourier);
-                    let parity = cosine_dense.sub(&fourier_dense).unwrap().maxabs().unwrap();
-                    assert!(
-                        parity <= ROUND_OFF * scale,
-                        "{context}: cosine vs Fourier max error {parity:e}"
-                    );
-                    let exact = cosine_dense.sub(&oracle).unwrap().maxabs().unwrap();
-                    assert!(
-                        exact <= ROUND_OFF * scale,
-                        "{context}: cosine vs dense DFT max error {exact:e}"
-                    );
-                }
-            }
-        }
+        assert_matches_patched_fourier_and_dense_dft(label, case);
     }
 }
 

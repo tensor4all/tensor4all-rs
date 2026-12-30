@@ -641,13 +641,13 @@ one host; the naive column was measured before the change):
   both stay, as both naive images did. The test therefore asserts what holds
   on every platform: nothing is charged, at most the two terms stay, and their
   sum is zero to roundoff.
-- Heavy: `heavy_gaussian_2d_interleaved_r10` in
+- Heavy: `heavy_gaussian_2d_interleaved_exact` in
   `tensor4all-quanticstransform/tests/heavy_patched_fourier.rs`. It runs the
-  front end only, one schedule (about 14 minutes here with one thread, 332 s
-  with four in the `ci` profile), not the separately timed direct schedule as
-  well, since the whole nightly heavy job has 60 minutes, 25 of them spent
-  building. It runs under the 8 GiB ceiling above; with the ceiling lowered to
-  2 GiB it fails with the backend's allocation error.
+  front end only, one schedule, at R = 6 with the exact image by zip-up without
+  certified truncation (#1279, #1285), and keeps the sampled-spectrum check.
+  Its address-space ceiling is the R = 10 8 GiB ceiling scaled by
+  `2^R / 2^10`, 512 MiB; the measured peak RSS is 0.06 GiB. The certified R = 20
+  case `heavy_gaussian_2d_interleaved_r20_certified` keeps the 8 GiB ceiling.
 
 **Out of scope.** R = 20 interleaved (40 sites): there the physical bound
 exceeds the product bond over the middle of the chain, so an exact image can

@@ -163,8 +163,9 @@ fn refused_stop_at_a_saturated_edge_keeps_sweeping() -> g0::TestResult<()> {
 
 // The r=9 sibling witness was removed by #1977: its per-edge rank-stability
 // failure is covered by `schedule::tests::smaller_cut_growth_blocks_convergence_
-// even_when_the_maximum_does_not_grow`, and its tolerance-boundary cycling by the
-// pivot-retention tests in `local_update::tests::reuse` and `matrix_luci`.
+// even_when_the_maximum_does_not_grow`, and its tolerance-boundary cycling by
+// `rank_hysteresis::tests`, `local_update::tests::hysteresis`, and
+// `refused_stop_at_a_saturated_edge_keeps_sweeping`.
 
 /// With pivot retention on (#1273), the G0 runs still converge and meet the
 /// same dense error bound as without it.
