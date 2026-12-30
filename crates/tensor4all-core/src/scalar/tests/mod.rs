@@ -46,6 +46,71 @@ fn test_scalar_c32() {
 }
 
 #[test]
+fn scalar_c64_magnitude_comparisons_handle_unequal_subnormal_square_keys() {
+    let c64_large = Complex64::new(1.4e-162, 1.4e-162);
+    let c64_small = Complex64::new(1.7e-162, 0.0);
+    let c64_large_sq = c64_large.abs_sq();
+    let c64_small_sq = c64_small.abs_sq();
+    assert!(c64_large_sq < c64_small_sq);
+    assert!(c64_large.abs_sq_is_greater(c64_large_sq, c64_small, c64_small_sq));
+    assert!(!c64_small.abs_sq_is_greater(c64_small_sq, c64_large, c64_large_sq));
+    assert!(c64_large.abs_val_is_greater(
+        c64_large_sq,
+        c64_large_sq.sqrt(),
+        c64_small,
+        c64_small_sq,
+        c64_small_sq.sqrt(),
+    ));
+    assert!(!c64_small.abs_val_is_greater(
+        c64_small_sq,
+        c64_small_sq.sqrt(),
+        c64_large,
+        c64_large_sq,
+        c64_large_sq.sqrt(),
+    ));
+}
+
+#[test]
+fn scalar_c32_magnitude_comparisons_handle_unequal_subnormal_square_keys() {
+    let c32_large = Complex32::new(2.3e-23, 2.3e-23);
+    let c32_small = Complex32::new(2.8e-23, 0.0);
+    let c32_large_sq = c32_large.abs_sq();
+    let c32_small_sq = c32_small.abs_sq();
+    assert!(c32_large_sq < c32_small_sq);
+    assert!(c32_large.abs_sq_is_greater(c32_large_sq, c32_small, c32_small_sq));
+    assert!(!c32_small.abs_sq_is_greater(c32_small_sq, c32_large, c32_large_sq));
+    assert!(c32_large.abs_val_is_greater(
+        c32_large_sq,
+        c32_large_sq.sqrt(),
+        c32_small,
+        c32_small_sq,
+        c32_small_sq.sqrt(),
+    ));
+    assert!(!c32_small.abs_val_is_greater(
+        c32_small_sq,
+        c32_small_sq.sqrt(),
+        c32_large,
+        c32_large_sq,
+        c32_large_sq.sqrt(),
+    ));
+}
+
+#[test]
+fn scalar_magnitude_comparisons_keep_nan_and_infinity_ordering() {
+    let nan = f64::NAN;
+    assert!(!1.0_f64.abs_sq_is_greater(1.0, nan, nan));
+    assert!(!nan.abs_sq_is_greater(nan, 1.0, 1.0));
+
+    let infinity = f64::INFINITY;
+    let finite_overflow = 1.0e200_f64;
+    assert!(infinity.abs_sq_is_greater(
+        infinity.abs_sq(),
+        finite_overflow,
+        finite_overflow.abs_sq(),
+    ));
+}
+
+#[test]
 fn test_abs_and_abs_val_f64() {
     let x: f64 = -3.5;
     // abs returns the absolute value

@@ -160,6 +160,109 @@ fn test_matrixaca_add_best_pivot_covers_empty_incremental_and_full_rank_paths() 
 }
 
 #[test]
+fn matrixaca_find_new_pivot_handles_nonmonotonic_complex_subnormal_squares() {
+    use num_complex::{Complex32, Complex64};
+
+    let aca64 = MatrixACA::<Complex64>::new(1, 2);
+    let cases64 = [
+        (
+            [
+                Complex64::new(1.6e-162, 1.6e-162),
+                Complex64::new(2.5e-162, 0.0),
+            ],
+            1,
+        ),
+        (
+            [
+                Complex64::new(2.5e-162, 0.0),
+                Complex64::new(1.6e-162, 1.6e-162),
+            ],
+            0,
+        ),
+        (
+            [
+                Complex64::new(2.0e-162, 0.0),
+                Complex64::new(1.5e-162, 1.5e-162),
+            ],
+            1,
+        ),
+        (
+            [
+                Complex64::new(1.5e-162, 1.5e-162),
+                Complex64::new(2.0e-162, 0.0),
+            ],
+            0,
+        ),
+        (
+            [
+                Complex64::new(1.4e-162, 1.4e-162),
+                Complex64::new(1.7e-162, 0.0),
+            ],
+            0,
+        ),
+        (
+            [
+                Complex64::new(1.7e-162, 0.0),
+                Complex64::new(1.4e-162, 1.4e-162),
+            ],
+            1,
+        ),
+    ];
+    let actual64: Vec<_> = cases64
+        .iter()
+        .map(|(values, _)| {
+            let matrix = from_vec2d(vec![values.to_vec()]);
+            let ((_, col), _) = aca64.find_new_pivot(&matrix).unwrap();
+            col
+        })
+        .collect();
+    let expected64: Vec<_> = cases64.iter().map(|(_, expected)| *expected).collect();
+    assert_eq!(actual64, expected64);
+
+    let aca32 = MatrixACA::<Complex32>::new(1, 2);
+    let cases32 = [
+        (
+            [
+                Complex32::new(2.3e-23, 2.3e-23),
+                Complex32::new(2.8e-23, 0.0),
+            ],
+            0,
+        ),
+        (
+            [
+                Complex32::new(2.8e-23, 0.0),
+                Complex32::new(2.3e-23, 2.3e-23),
+            ],
+            1,
+        ),
+        (
+            [
+                Complex32::new(2.7e-23, 2.7e-23),
+                Complex32::new(4.5e-23, 0.0),
+            ],
+            1,
+        ),
+        (
+            [
+                Complex32::new(4.5e-23, 0.0),
+                Complex32::new(2.7e-23, 2.7e-23),
+            ],
+            0,
+        ),
+    ];
+    let actual32: Vec<_> = cases32
+        .iter()
+        .map(|(values, _)| {
+            let matrix = from_vec2d(vec![values.to_vec()]);
+            let ((_, col), _) = aca32.find_new_pivot(&matrix).unwrap();
+            col
+        })
+        .collect();
+    let expected32: Vec<_> = cases32.iter().map(|(_, expected)| *expected).collect();
+    assert_eq!(actual32, expected32);
+}
+
+#[test]
 fn test_matrixaca_set_rows_and_cols_permute_and_fill_new_entries() {
     let m = from_vec2d(vec![vec![1.0_f64, 2.0], vec![3.0, 4.0]]);
     let mut aca = MatrixACA::from_matrix_with_pivot(&m, (0, 0)).unwrap();

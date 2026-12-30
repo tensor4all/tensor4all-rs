@@ -2054,9 +2054,8 @@ pub trait MatrixScalar:
             .unwrap_or(Ordering::Equal)
     }
 
-    /// Whether this value is greater under the existing squared-magnitude
-    /// ordering, using robust magnitudes when the squared keys tie outside
-    /// their normal range.
+    /// Whether this value is greater under squared-magnitude ordering in the
+    /// normal range, using a robust comparison when either key is exceptional.
     #[doc(hidden)]
     #[inline]
     fn matrix_abs_sq_is_greater(
@@ -2066,15 +2065,23 @@ pub trait MatrixScalar:
         other_sq: f64,
         min_positive: f64,
     ) -> bool {
-        self_sq > other_sq
-            || (self_sq == other_sq
-                && (!self_sq.is_finite() || self_sq < min_positive)
-                && self.matrix_abs_cmp(other).is_gt())
+        if self_sq.is_nan() || other_sq.is_nan() {
+            return false;
+        }
+        if self_sq.is_finite()
+            && self_sq >= min_positive
+            && other_sq.is_finite()
+            && other_sq >= min_positive
+        {
+            self_sq > other_sq
+        } else {
+            stable_matrix_abs_cmp(self, other).is_gt()
+        }
     }
 
-    /// Whether this value is greater under the historical square-rooted
-    /// squared-magnitude ordering, resolving exceptional ties by comparing
-    /// stable magnitudes.
+    /// Whether this value is greater under square-rooted squared-magnitude
+    /// ordering in the normal range, using a robust comparison when either
+    /// squared key is exceptional.
     #[doc(hidden)]
     #[inline]
     fn matrix_abs_val_is_greater(
@@ -2086,11 +2093,18 @@ pub trait MatrixScalar:
         other_abs: f64,
         min_positive: f64,
     ) -> bool {
-        self_abs > other_abs
-            || (self_abs == other_abs
-                && (!(self_sq.is_finite() && self_sq >= min_positive)
-                    || !(other_sq.is_finite() && other_sq >= min_positive))
-                && self.matrix_abs_cmp(other).is_gt())
+        if self_sq.is_nan() || other_sq.is_nan() {
+            return false;
+        }
+        if self_sq.is_finite()
+            && self_sq >= min_positive
+            && other_sq.is_finite()
+            && other_sq >= min_positive
+        {
+            self_abs > other_abs
+        } else {
+            stable_matrix_abs_cmp(self, other).is_gt()
+        }
     }
 
     /// Return the historical square-rooted squared magnitude in its normal
@@ -2104,6 +2118,12 @@ pub trait MatrixScalar:
             self.matrix_abs_val()
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn stable_matrix_abs_cmp<T: MatrixScalar>(a: T, b: T) -> Ordering {
+    a.matrix_abs_cmp(b)
 }
 
 impl MatrixScalar for f64 {

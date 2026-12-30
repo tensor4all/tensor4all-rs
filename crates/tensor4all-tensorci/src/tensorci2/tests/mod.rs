@@ -1894,3 +1894,23 @@ fn test_cleanup_error_describes_returned_tensor_1259() {
     // result does not shift `errors` against `ranks`.
     assert_eq!(result.errors.len(), result.ranks.len());
 }
+
+#[test]
+fn tensorci2_abs_val_call_sites_handle_complex_subnormal_samples() {
+    use num_complex::Complex32;
+
+    let value = Complex32::new(2.3e-23, 2.3e-23);
+    let expected = (value.re as f64).hypot(value.im as f64);
+    let i_set = vec![vec![vec![]]];
+    let j_set = vec![vec![vec![]]];
+    let f = |_idx: &MultiIndex| value;
+
+    assert_eq!(
+        max_sample_over_index_sets::<Complex32, _>(&[1], &i_set, &j_set, &f),
+        expected
+    );
+
+    let mut tci = TensorCI2::<Complex32>::new(vec![2, 2]).unwrap();
+    update_max_sample_value(&mut tci, value);
+    assert_eq!(tci.max_sample_value, expected);
+}

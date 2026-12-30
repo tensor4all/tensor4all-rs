@@ -123,10 +123,114 @@ fn find_new_pivot_in_handles_extreme_finite_errors() {
     for values in [
         [1.5e154, 2.0e154, 1.0e100, 1.0e-162],
         [1.0e-162, 1.5e-162, 1.0e-200, 1.0e-300],
+        [0.0, 1.0e-300, 0.0, 0.0],
     ] {
         let matrix = from_vec2d(vec![values.to_vec()]);
         let ((row, col), error) = ci.find_new_pivot_in(&matrix, &[0], &[0, 1, 2, 3]).unwrap();
         assert_eq!((row, col), (0, 1));
         assert_eq!(error, values[1]);
     }
+}
+
+#[test]
+fn find_new_pivot_in_handles_nonmonotonic_complex_subnormal_squares() {
+    use num_complex::{Complex32, Complex64};
+
+    let ci64 = crate::MatrixACA::<Complex64>::new(1, 2);
+    let cases64 = [
+        (
+            [
+                Complex64::new(1.6e-162, 1.6e-162),
+                Complex64::new(2.5e-162, 0.0),
+            ],
+            1,
+        ),
+        (
+            [
+                Complex64::new(2.5e-162, 0.0),
+                Complex64::new(1.6e-162, 1.6e-162),
+            ],
+            0,
+        ),
+        (
+            [
+                Complex64::new(2.0e-162, 0.0),
+                Complex64::new(1.5e-162, 1.5e-162),
+            ],
+            1,
+        ),
+        (
+            [
+                Complex64::new(1.5e-162, 1.5e-162),
+                Complex64::new(2.0e-162, 0.0),
+            ],
+            0,
+        ),
+        (
+            [
+                Complex64::new(1.4e-162, 1.4e-162),
+                Complex64::new(1.7e-162, 0.0),
+            ],
+            0,
+        ),
+        (
+            [
+                Complex64::new(1.7e-162, 0.0),
+                Complex64::new(1.4e-162, 1.4e-162),
+            ],
+            1,
+        ),
+    ];
+    let actual64: Vec<_> = cases64
+        .iter()
+        .map(|(values, _)| {
+            let matrix = from_vec2d(vec![values.to_vec()]);
+            let ((_, col), _) = ci64.find_new_pivot_in(&matrix, &[0], &[0, 1]).unwrap();
+            col
+        })
+        .collect();
+    let expected64: Vec<_> = cases64.iter().map(|(_, expected)| *expected).collect();
+    assert_eq!(actual64, expected64);
+
+    let ci32 = crate::MatrixACA::<Complex32>::new(1, 2);
+    let cases32 = [
+        (
+            [
+                Complex32::new(2.3e-23, 2.3e-23),
+                Complex32::new(2.8e-23, 0.0),
+            ],
+            0,
+        ),
+        (
+            [
+                Complex32::new(2.8e-23, 0.0),
+                Complex32::new(2.3e-23, 2.3e-23),
+            ],
+            1,
+        ),
+        (
+            [
+                Complex32::new(2.7e-23, 2.7e-23),
+                Complex32::new(4.5e-23, 0.0),
+            ],
+            1,
+        ),
+        (
+            [
+                Complex32::new(4.5e-23, 0.0),
+                Complex32::new(2.7e-23, 2.7e-23),
+            ],
+            0,
+        ),
+    ];
+    let actual32: Vec<_> = cases32
+        .iter()
+        .map(|(values, _)| {
+            let matrix = from_vec2d(vec![values.to_vec()]);
+            let ((_, col), _) = ci32.find_new_pivot_in(&matrix, &[0], &[0, 1]).unwrap();
+            col
+        })
+        .collect();
+    let expected32: Vec<_> = cases32.iter().map(|(_, expected)| *expected).collect();
+    assert_eq!(actual32, expected32);
 }

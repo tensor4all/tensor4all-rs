@@ -514,10 +514,18 @@ fn test_submatrix_argmax() {
     assert_eq!((r, c), (2, 2));
 }
 
-fn assert_submatrix_argmax_col<T: MatrixScalar>(values: &[T], expected_col: usize) {
+fn submatrix_argmax_result<T: MatrixScalar>(values: &[T]) -> (usize, usize, T) {
     let matrix = from_vec2d(vec![values.to_vec()]);
-    let (row, col, _) = submatrix_argmax(&matrix, 0..1, 0..values.len());
+    submatrix_argmax(&matrix, 0..1, 0..values.len())
+}
+
+fn assert_submatrix_argmax_col<T>(values: &[T], expected_col: usize)
+where
+    T: MatrixScalar + PartialEq + std::fmt::Debug,
+{
+    let (row, col, selected_value) = submatrix_argmax_result(values);
     assert_eq!((row, col), (0, expected_col));
+    assert_eq!(selected_value, values[expected_col]);
 }
 
 #[test]
@@ -576,6 +584,50 @@ fn submatrix_argmax_keeps_order_for_normal_values_and_handles_extreme_finite_val
     ] {
         assert_submatrix_argmax_col(&values, 1);
     }
+}
+
+#[test]
+fn submatrix_argmax_orders_complex_subnormal_keys_by_stable_magnitude() {
+    use Complex64 as C64;
+
+    let cases = [
+        (
+            vec![C64::new(1.6e-162, 1.6e-162), C64::new(2.5e-162, 0.0)],
+            1,
+        ),
+        (
+            vec![C64::new(2.5e-162, 0.0), C64::new(1.6e-162, 1.6e-162)],
+            0,
+        ),
+        (
+            vec![C64::new(2.0e-162, 0.0), C64::new(1.5e-162, 1.5e-162)],
+            1,
+        ),
+        (
+            vec![C64::new(1.5e-162, 1.5e-162), C64::new(2.0e-162, 0.0)],
+            0,
+        ),
+        (
+            vec![C64::new(1.4e-162, 1.4e-162), C64::new(1.7e-162, 0.0)],
+            0,
+        ),
+        (
+            vec![C64::new(1.7e-162, 0.0), C64::new(1.4e-162, 1.4e-162)],
+            1,
+        ),
+    ];
+    let actual: Vec<_> = cases
+        .iter()
+        .map(|(values, expected)| {
+            let (row, col, value) = submatrix_argmax_result(values);
+            (row, col, value == values[*expected])
+        })
+        .collect();
+    let expected: Vec<_> = cases
+        .iter()
+        .map(|(_, expected_col)| (0, *expected_col, true))
+        .collect();
+    assert_eq!(actual, expected);
 }
 
 #[test]

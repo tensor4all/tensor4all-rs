@@ -991,3 +991,22 @@ fn test_rebuild_aca_rejects_unequal_row_and_col_index_sets() {
     assert!(error.to_string().contains("row indices but"));
     assert!(error.to_string().contains("column indices"));
 }
+
+#[test]
+fn tensorci1_build_pi_tracks_complex_subnormal_samples_with_stable_magnitude() {
+    use num_complex::Complex32;
+
+    let value = Complex32::new(2.3e-23, 2.3e-23);
+    let mut tci = TensorCI1::<Complex32>::new(vec![2, 2]).unwrap();
+    tci.pi_i_set[0] = IndexSet::from_vec(vec![vec![0]]);
+    tci.pi_j_set[1] = IndexSet::from_vec(vec![vec![0]]);
+    let f = |_idx: &MultiIndex| value;
+
+    let pi = tci.build_pi(0, &f).unwrap();
+
+    assert_eq!(pi[[0, 0]], value);
+    assert_eq!(
+        tci.max_sample_value,
+        (value.re as f64).hypot(value.im as f64)
+    );
+}

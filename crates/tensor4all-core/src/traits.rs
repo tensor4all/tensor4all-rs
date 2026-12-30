@@ -408,8 +408,8 @@ pub trait AbstractMatrixCI<T: Scalar>: Sized {
 
         let errors = self.local_error(a, rows, cols);
 
-        // Compare by squared magnitude in range, resolving exceptional ties
-        // with the shared stable magnitude comparison.
+        // Compare squared magnitudes in range, using the shared stable
+        // comparison whenever either key is outside its normal range.
         let mut max_value = errors[[0, 0]];
         let mut max_val_sq: f64 = max_value.abs_sq();
         let mut max_i = 0;

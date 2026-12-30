@@ -52,10 +52,29 @@ where
     let mut pivot = first_pivot.to_vec();
     let min_positive = T::min_positive();
     let min_abs = min_positive.sqrt();
-    let mut val_f = Scalar::abs_sq(f(&pivot)).sqrt();
+    let mut best_value = f(&pivot);
+    let mut best_sq = Scalar::abs_sq(best_value);
+    let mut val_f = best_sq.sqrt();
 
-    for _ in 0..max_sweep {
-        let prev_val = val_f;
+    if !val_f.is_finite() || val_f < min_abs {
+        return opt_first_pivot_cold(
+            f,
+            local_dims,
+            pivot,
+            best_value,
+            best_sq,
+            Scalar::abs_val_from_sq(best_value, best_sq),
+            max_sweep,
+            0,
+            0,
+            0,
+            false,
+            None,
+        );
+    }
+
+    for sweep in 0..max_sweep {
+        let mut improved = false;
         for i in 0..n {
             for d in 0..local_dims[i] {
                 let bak = pivot[i];
@@ -64,31 +83,42 @@ where
                 let value_sq = Scalar::abs_sq(value);
                 let value_abs = value_sq.sqrt();
                 if value_abs > val_f {
-                    val_f = value_abs;
-                } else if value_abs == val_f {
-                    let value_is_abnormal = !value_sq.is_finite() || value_sq < min_positive;
-                    let best_may_be_abnormal = !val_f.is_finite() || val_f <= min_abs;
-                    let use_stable_comparison = value_is_abnormal || best_may_be_abnormal;
-                    let improves = if use_stable_comparison {
+                    if !value_abs.is_finite() {
+                        let stable_abs = Scalar::abs_val_from_sq(value, value_sq);
                         pivot[i] = bak;
-                        let best_value = f(&pivot);
-                        let best_sq = Scalar::abs_sq(best_value);
-                        stable_abs_improves(value, value_sq, value_abs, best_value, best_sq, val_f)
-                    } else {
-                        false
-                    };
-                    if improves {
-                        pivot[i] = d;
-                        val_f = value_abs;
-                    } else {
-                        pivot[i] = bak;
+                        return opt_first_pivot_cold(
+                            f,
+                            local_dims,
+                            pivot,
+                            best_value,
+                            best_sq,
+                            val_f,
+                            max_sweep,
+                            sweep,
+                            i,
+                            d + 1,
+                            improved,
+                            Some(PendingPivot {
+                                axis: i,
+                                coordinate: d,
+                                previous_coordinate: bak,
+                                value,
+                                value_sq,
+                                value_abs: stable_abs,
+                            }),
+                        );
                     }
+                    val_f = value_abs;
+                    best_value = value;
+                    best_sq = value_sq;
+                    pivot[i] = d;
+                    improved = true;
                 } else {
                     pivot[i] = bak;
                 }
             }
         }
-        if prev_val == val_f {
+        if !improved {
             break;
         }
     }
@@ -96,17 +126,92 @@ where
     pivot
 }
 
-#[cold]
-#[inline(never)]
-fn stable_abs_improves<T: Scalar>(
+struct PendingPivot<T> {
+    axis: usize,
+    coordinate: usize,
+    previous_coordinate: usize,
     value: T,
     value_sq: f64,
     value_abs: f64,
-    best_value: T,
-    best_sq: f64,
-    best_abs: f64,
-) -> bool {
-    value.abs_val_is_greater(value_sq, value_abs, best_value, best_sq, best_abs)
+}
+
+#[cold]
+#[inline(never)]
+fn opt_first_pivot_cold<T, F>(
+    f: &F,
+    local_dims: &[usize],
+    mut pivot: MultiIndex,
+    mut best_value: T,
+    mut best_sq: f64,
+    mut best_abs: f64,
+    max_sweep: usize,
+    start_sweep: usize,
+    start_axis: usize,
+    start_coordinate: usize,
+    sweep_improved: bool,
+    mut pending: Option<PendingPivot<T>>,
+) -> MultiIndex
+where
+    T: Scalar + TTScalar,
+    F: Fn(&MultiIndex) -> T,
+{
+    for sweep in start_sweep..max_sweep {
+        let first_axis = if sweep == start_sweep { start_axis } else { 0 };
+        let mut improved = if sweep == start_sweep {
+            sweep_improved
+        } else {
+            false
+        };
+
+        if sweep == start_sweep {
+            if let Some(candidate) = pending.take() {
+                if candidate.value.abs_val_is_greater(
+                    candidate.value_sq,
+                    candidate.value_abs,
+                    best_value,
+                    best_sq,
+                    best_abs,
+                ) {
+                    pivot[candidate.axis] = candidate.coordinate;
+                    best_value = candidate.value;
+                    best_sq = candidate.value_sq;
+                    best_abs = candidate.value_abs;
+                    improved = true;
+                } else {
+                    pivot[candidate.axis] = candidate.previous_coordinate;
+                }
+            }
+        }
+
+        for axis in first_axis..local_dims.len() {
+            let first_coordinate = if sweep == start_sweep && axis == start_axis {
+                start_coordinate
+            } else {
+                0
+            };
+            for coordinate in first_coordinate..local_dims[axis] {
+                let previous_coordinate = pivot[axis];
+                pivot[axis] = coordinate;
+                let value = f(&pivot);
+                let value_sq = Scalar::abs_sq(value);
+                let value_abs = Scalar::abs_val_from_sq(value, value_sq);
+                if value.abs_val_is_greater(value_sq, value_abs, best_value, best_sq, best_abs) {
+                    best_value = value;
+                    best_sq = value_sq;
+                    best_abs = value_abs;
+                    improved = true;
+                } else {
+                    pivot[axis] = previous_coordinate;
+                }
+            }
+        }
+
+        if !improved {
+            break;
+        }
+    }
+
+    pivot
 }
 
 #[cfg(test)]

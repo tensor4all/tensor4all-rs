@@ -71,8 +71,8 @@ pub trait Scalar:
     }
 
     /// Compare squared-magnitude keys while preserving the existing ordering
-    /// in the normal range and resolving zero, subnormal, and infinite ties by
-    /// the stable magnitude comparison shared with the backend scalar types.
+    /// in the normal range and using the stable magnitude comparison whenever
+    /// either key is zero, subnormal, or non-finite.
     #[doc(hidden)]
     #[inline]
     fn abs_sq_is_greater(self, self_sq: f64, other: Self, other_sq: f64) -> bool {
