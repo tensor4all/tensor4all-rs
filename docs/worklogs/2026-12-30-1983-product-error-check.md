@@ -35,8 +35,10 @@
   measured with a 15-node, bond-8 tree: the checked call took 1.308 s versus
   4.698 ms unchecked (278.35x total runtime). This exposed the generic
   Cartesian node cost `O(d chi^6)` for two inputs and degree three; sequential
-  child/core contraction would be `O(d chi^4)` but is a larger change to the
-  shared checker, so it remains a follow-up optimization.
+  child/core contraction would be `O(d chi^4)`. At the #1983 review point it
+  remained a follow-up; issue #2014 later implemented this path in the shared
+  checker and remeasured it. See
+  [`../experiments/issue-2014-product-error-check/README.md`](../experiments/issue-2014-product-error-check/README.md).
 - The updated clean isolated benchmark measured 2.90% on the chain and 2.27%
   on the bond-2 branching tree (the confidence intervals overlap), and 278.35x
   total runtime on the bond-8 tree. See
