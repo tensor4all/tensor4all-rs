@@ -1543,28 +1543,23 @@ impl IdxTensor {
         Ok(())
     }
 
-    fn einsum_subscripts_from_usize_ids(
+    pub(super) fn einsum_subscripts_from_usize_ids(
         inputs: &[Vec<usize>],
         output: &[usize],
     ) -> Result<EinsumSubscripts> {
+        let convert_labels = |ids: &[usize]| {
+            ids.iter()
+                .map(|&id| {
+                    u32::try_from(id)
+                        .map_err(|_| anyhow::anyhow!("einsum label {id} exceeds u32 range"))
+                })
+                .collect::<Result<Vec<_>>>()
+        };
         let input_labels = inputs
             .iter()
-            .map(|ids| {
-                ids.iter()
-                    .map(|&id| {
-                        u32::try_from(id)
-                            .map_err(|_| anyhow::anyhow!("einsum label {id} exceeds u32 range"))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
+            .map(|ids| convert_labels(ids))
             .collect::<Result<Vec<_>>>()?;
-        let output_labels = output
-            .iter()
-            .map(|&id| {
-                u32::try_from(id)
-                    .map_err(|_| anyhow::anyhow!("einsum label {id} exceeds u32 range"))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let output_labels = convert_labels(output)?;
         let input_refs = input_labels.iter().map(Vec::as_slice).collect::<Vec<_>>();
         Ok(EinsumSubscripts::new(&input_refs, &output_labels))
     }
