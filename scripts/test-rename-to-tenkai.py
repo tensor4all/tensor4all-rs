@@ -299,6 +299,7 @@ class Behaviour(Repo):
         "crates/tensor4all-core/Cargo.toml": MANIFEST,
         "crates/tensor4all-core/src/lib.rs": "//! tensor4all-core of tensor4all/tensor4all-rs\r\n",
         "crates/tensor4all-capi/include/tensor4all_capi.h": "t4a_x tensor4all_capi\n",
+        "CHANGELOG.md": "# Changelog\n\n## v0.3.0\n\ntensor4all-core\n",
         "docs/plans/x.md": "tensor4all-rs\n",
         "image.png": b"\x89PNG\0\xff",
     }
@@ -323,6 +324,7 @@ class Behaviour(Repo):
         self.assertEqual(self.run_script()[0], 0)
         first = self.tree()
         self.assertEqual(sorted(first), [
+            "CHANGELOG.md",
             "crates/tenkai-capi/include/tenkai_capi.h", "crates/tenkai-core/Cargo.toml",
             "crates/tenkai-core/src/lib.rs", "docs/plans/x.md", "image.png",
         ])
