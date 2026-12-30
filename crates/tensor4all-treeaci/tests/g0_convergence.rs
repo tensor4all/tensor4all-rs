@@ -161,8 +161,10 @@ fn refused_stop_at_a_saturated_edge_keeps_sweeping() -> g0::TestResult<()> {
     Ok(())
 }
 
-// The r=9 sibling witness was removed by #1977: its per-edge rank-stability
-// failure is covered by `schedule::tests::smaller_cut_growth_blocks_convergence_
+// The r=9 sibling witness was removed by #1977. It used `g0::options()` without
+// `retain_pivots`, so the opt-in pivot retention is covered by
+// `low_temperature_g0_with_retained_pivots`; its per-edge rank-stability failure
+// is covered by `schedule::tests::smaller_cut_growth_blocks_convergence_
 // even_when_the_maximum_does_not_grow`, and its tolerance-boundary cycling by
 // `rank_hysteresis::tests`, `local_update::tests::hysteresis`, and
 // `refused_stop_at_a_saturated_edge_keeps_sweeping`.

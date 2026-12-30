@@ -17,8 +17,9 @@ SUITE_SUMMARY = re.compile(r"\s*Summary \[\s*([0-9.]+)s\]")
 # One nextest result line, e.g.
 # "        PASS [   0.341s] (2/2) tensor4all-treetn::integration test_name".
 TEST_RESULT = re.compile(
-    r"^\s*(?:PASS|FAIL|LEAK|SLOW|RETRY|TIMEOUT|ABORT)\s+\[\s*([0-9.]+)s\]"
-    r"\s+(?:\(\s*\d+\s*/\s*\d+\s*\)\s+)?(.+?)\s*$")
+    r"^\s*(?:(?:TRY\s+\d+\s+)?(?:PASS|FAIL|LEAK|LEAK-FAIL|SLOW|RETRY|TIMEOUT|ABORT)"
+    r"|FLAKY\s+\d+/\d+)\s+\[\s*([0-9.]+)s\]"
+    r"\s+(?:\(\s*[^()]*\s*\)\s+)?(.+?)\s*$")
 
 
 def main():

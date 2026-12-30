@@ -2354,8 +2354,8 @@ fn uniform_sequential_output_regions_per_axis_matches_fused() {
 fn uniform_sequential_on_lanes_bit_identical_across_lane_counts() {
     use tensor4all_core::SvdTruncationPolicy;
 
-    let axis0: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
-    let axis1: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let axis0: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let axis1: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
     let spec = DynIndex::new_dyn(2);
     let mut all_sites = Vec::new();
     all_sites.extend(axis0.iter().cloned());

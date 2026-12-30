@@ -24,7 +24,7 @@ Small documentation and typo fixes may go directly to a pull request. For nontri
 ### CI time budget and heavy tests
 
 The standard pipeline (`CI_rs`) is declared to stay fast, and it carries one total
-budget instead of per-test or per-job caps:
+budget plus per-test limits:
 
 - **40 minutes for the whole workflow.** The required `rollup-rs` gate measures the
   span from the run's first job start to its last job completion and fails above it,

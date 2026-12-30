@@ -113,6 +113,26 @@ class BuildDiagnosticsTests(unittest.TestCase):
             self.assertEqual(summary["slow_test_reasons"],
                              {"pkg::integration slow_ok": "needs a large fixture"})
 
+    def test_test_limit_reads_retry_flaky_and_leak_fail_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
+                       "--test-limit-seconds", "2", "probe", "--",
+                       sys.executable, "-c",
+                       "print('  TRY 1 FAIL [   0.500s] (───) pkg::integration flaky_case'); "
+                       "print('  TRY 2 PASS [   0.600s] (1/3) pkg::integration flaky_case'); "
+                       "print('   FLAKY 2/3 [   0.600s] (1/3) pkg::integration flaky_case'); "
+                       "print('        LEAK-FAIL [   1.500s] (2/3) pkg::integration leaked_case'); "
+                       "print('        PASS [   0.100s] (3/3) pkg::integration fast')"]
+            result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads((Path(directory) / "probe.json").read_text())
+            self.assertEqual(
+                summary["slowest_tests"],
+                [{"test": "pkg::integration leaked_case", "seconds": 1.5},
+                 {"test": "pkg::integration flaky_case", "seconds": 0.6},
+                 {"test": "pkg::integration fast", "seconds": 0.1}])
+
     def test_test_limit_fails_above_twice_the_limit_and_without_a_reason(self):
         with tempfile.TemporaryDirectory() as directory:
             command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
