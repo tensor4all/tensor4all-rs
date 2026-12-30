@@ -28,22 +28,25 @@ costs `O(d chi^n)`. At the root, the costs are `O(d chi^q)` for one input,
 are schedule-specific leading operation counts, not lower bounds over all
 contraction orders. Different orders can change the exponent and workspace.
 
-The test-only three-input/degree-three prototype measured `0.87160 ms` at
-`chi=4` and `156.61 ms` at `chi=8`, about `180x` (`chi^7.5`), while its leading
-operation formula predicts a `chi^6` ratio of `64x`. This measured wall-time
-ratio includes prototype per-output coordinate-vector allocations and
-finite-size/cache effects; it is not an inherent lower bound. The production
-kernel reuses coordinate buffers. A better contraction order may reduce the
-exponent, but the prototype's timings do not prove an optimality result.
+The paired production benchmark measured three inputs and two child messages
+at `145.395 µs` for `chi=4` and `6.972 ms` for `chi=8`, a `47.96x` increase
+(about `chi^5.58`). The prototype measured `872.650 µs` and `156.615 ms`, a
+`179.5x` increase (about `chi^7.49`). The formula predicts a `chi^6` work
+ratio of `64x`. Prototype per-output coordinate-vector allocations likely
+contributed to its higher timing ratio; the production kernel reuses
+coordinate buffers. These timings do not separate that allocation effect from
+other implementation and cache differences.
 
-The old three-input `chi=8` contraction was not run. `16.318 s` is an
-**estimate** from the `chi=4` mean (`31.872 ms`) scaled by `512`, the old
-`chi^9` loop-count ratio. Scaling the `chi=4` Criterion interval gives
-`16.271–16.356 s`, not a `chi=8` measured interval. The corresponding `104.2x`
-comparison is an estimate as well.
+The old three-input `chi=8` path was not timed. The earlier `16.318 s` value
+is an **estimate** from an earlier `chi=4` mean of `31.872 ms` scaled by 512;
+its `16.271–16.356 s` range is not a measured confidence interval. In the
+paired production run, the old path's `chi=4` mean was `30.999 ms`, giving an
+updated `15.872 s` estimate and a scaled `15.838–15.907 s` range. The old
+`chi=8` case remains unmeasured.
 
-The protocol, clean-run report, full timing table, and raw Criterion output are
-in [`../experiments/issue-2014-product-error-check-general/README.md`](../experiments/issue-2014-product-error-check-general/README.md).
+The timing table and per-case mean, 95% interval, and sample count are in
+[`../experiments/issue-2014-product-error-check-general/README.md`](../experiments/issue-2014-product-error-check-general/README.md)
+and [`results.csv`](../experiments/issue-2014-product-error-check-general/results.csv).
 
 ## Verification
 

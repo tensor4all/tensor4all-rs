@@ -619,8 +619,8 @@ fn uniform_case(input_count: usize, child_count: usize, chi: usize) -> UniformCa
 }
 
 #[test]
-#[ignore = "manual local-kernel performance probe; run under ai-run measure"]
-fn sequential_contraction_prototype_benchmarks() {
+#[ignore = "manual local contraction benchmark; run on an isolated CPU set"]
+fn checked_product_contraction_production_benchmarks() {
     let mut criterion = Criterion::default()
         .sample_size(15)
         .warm_up_time(Duration::from_secs(1))
@@ -642,10 +642,10 @@ fn sequential_contraction_prototype_benchmarks() {
                 )
             });
         });
-        criterion.bench_function(&format!("n2_q3_sequential_chi{chi}"), |bencher| {
+        criterion.bench_function(&format!("n2_q3_production_chi{chi}"), |bencher| {
             bencher.iter(|| {
                 black_box(
-                    contract_sequential(
+                    contract_local(
                         &case.node,
                         Some(&0),
                         &case.children,
@@ -677,10 +677,10 @@ fn sequential_contraction_prototype_benchmarks() {
     }
     for chi in [2, 4, 8] {
         let case = uniform_case(3, 2, chi);
-        criterion.bench_function(&format!("n3_q2_sequential_chi{chi}"), |bencher| {
+        criterion.bench_function(&format!("n3_q2_production_chi{chi}"), |bencher| {
             bencher.iter(|| {
                 black_box(
-                    contract_sequential(
+                    contract_local(
                         &case.node,
                         Some(&0),
                         &case.children,
@@ -712,7 +712,7 @@ fn sequential_contraction_prototype_benchmarks() {
         criterion.bench_function(&format!("n2_q2_sequential_chi{chi}"), |bencher| {
             bencher.iter(|| {
                 black_box(
-                    contract_sequential(
+                    contract_local_sequential(
                         &case.node,
                         Some(&0),
                         &case.children,

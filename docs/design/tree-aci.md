@@ -448,26 +448,30 @@ and accounts for the old and new intermediate arrays that coexist during a
 step. Messages and copied input cores are accounted separately. The
 two-input/two-child specialization and chain fast path remain in place.
 
-The evaluation measured the test-only sequential prototype at 15 samples per
-case. For the three-input degree-three node, runtime grew from `0.87160 ms` at
-`chi=4` to `156.61 ms` at `chi=8`, about `180x` (`chi^7.5`). The leading work
-formula for this shape predicts a `chi^6` operation-count ratio of `64x`; the
-larger measured prototype ratio includes its per-output coordinate-vector
-allocations and finite-size/cache effects. The production kernel reuses
-coordinate buffers. This schedule's exponent can still be improved by a
-different contraction order; determining an optimal order needs shape-specific
-cost and workspace analysis rather than treating the prototype's wall-time
-ratio as a lower bound.
+The evaluation measured both the sequential prototype and production dispatch
+at 15 samples per case. For the three-input degree-three node, production
+runtime grew from `145.395 μs` at `chi=4` to `6.972 ms` at `chi=8`, about
+`47.96x` (`chi^5.58`). The prototype grew from `872.650 μs` to `156.615 ms`,
+about `179.5x` (`chi^7.49`). The leading work formula predicts a `chi^6`
+operation-count ratio of `64x`. The prototype allocated a coordinate vector
+for each output, while production reuses coordinate buffers; that difference
+likely explains part of the prototype's excess growth. These timings do not
+isolate allocation cost from other implementation and cache effects. A
+different contraction order may lower the exponent, so the fixed-order formula
+is not an optimality claim or a lower bound.
 
-The old generic `chi=8` runtime for this three-input case was not run. Its
-`16.318 s` value is an **estimate**, obtained by scaling the measured `chi=4`
-mean (`31.872 ms`) by `512 = 2^9`, the old loop's `chi^9` growth. It is not a
-measurement. The scaled range from the `chi=4` Criterion interval is
-`16.271–16.356 s`; it is not an interval measured at `chi=8`. The sequential
-prototype at `chi=8` measured `156.61 ms`, so the speedup against the old path
-at this point is also an estimate. Full measurements and raw Criterion data
-are in
-[`../experiments/issue-2014-product-error-check-general/README.md`](../experiments/issue-2014-product-error-check-general/README.md).
+The old generic `chi=8` runtime for this three-input case was not run. The
+earlier `16.318 s` value is an **estimate**, obtained by scaling a prior
+measured `chi=4` mean (`31.872 ms`) by `512 = 2^9`, the old loop's `chi^9`
+growth. The paired production run measured a `30.999 ms` `chi=4` mean, which
+gives an updated `15.872 s` estimate for `chi=8`; neither value is a measured
+runtime. The scaled `15.838–15.907 s` range is not a confidence interval
+measured at `chi=8`. The production `chi=8` sequential time is measured at
+`6.972 ms`, so its speedup against the old generic path is also an estimate.
+Per-case means, intervals, and sample counts are in
+[`../experiments/issue-2014-product-error-check-general/results.csv`](../experiments/issue-2014-product-error-check-general/results.csv);
+the full setup and interpretation are in the experiment's
+[`summary`](../experiments/issue-2014-product-error-check-general/summary.md).
 
 On the 15-node two-input binary-tree benchmark, the checked mean for bond 8
 fell from 1,321.8 ms to 10.096 ms across 10 probes. The unchecked mean was
