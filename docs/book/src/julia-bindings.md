@@ -3,9 +3,9 @@
 > **Paused (tensor4all-rs#1994).** The C API (`tensor4all-capi`) that
 > Tensor4all.jl wraps is excluded from the workspace, is not built or tested,
 > and may not compile with the current crates. The last commit where it was
-> built and tested is `077dc248f500b1b225cc462a9a935e486f1e0344`
-> (`fix(treetn): give SRC probe vectors a fixed length per site (#1870) (#1871)`,
-> 2026-12-23). To take it up again, move `crates/tensor4all-capi` from
+> built and tested is `c57606dfae62ef2b36ac757c05c38e1ecaa5335b`
+> (`Merge pull request #1987 from tensor4all/ci/1985-part1-pr-profile`,
+> 2026-12-30). To take it up again, move `crates/tensor4all-capi` from
 > `exclude` back to `members` in the root `Cargo.toml`, repair it against the
 > current crates, and run `./scripts/check-capi-header.sh` and the crate tests.
 

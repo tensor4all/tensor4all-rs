@@ -6,7 +6,7 @@ tensor4all-rs is a Rust implementation of tensor network algorithms, focused on:
 - **Quantics Tensor Train (QTT)** — representation of functions in exponentially fine grids
 - **Tree Tensor Networks (TreeTN)** — tensor networks with arbitrary tree topology
 
-The library is structured as a workspace of independent crates under `crates/`, designed for modular use and AI-agentic development workflows. Language bindings for Julia are provided through the C API layer.
+The library is structured as a workspace of independent crates under `crates/`, designed for modular use and AI-agentic development workflows. The C API (`tensor4all-capi`) and the Julia bindings through it are paused (tensor4all-rs#1994).
 
 Source code and issue tracker: [github.com/tensor4all/tensor4all-rs](https://github.com/tensor4all/tensor4all-rs)
 
