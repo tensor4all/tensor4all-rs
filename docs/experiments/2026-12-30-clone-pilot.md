@@ -19,23 +19,24 @@ Thirteen recent first-parent merge commits on `main` (2026-12-30 tip
 
 | PR | Commit | Focus | Wall time | Findings (test / prod) |
 |---|---|---|---:|---|
-| #2009 | `3d994f44` | shared session ops | 10.4 s | 1 (1 / 0) |
-| #2008 | `fad81ccd` | quanticstransform tests | 10.0 s | 0 |
-| #2006 | `78d6eacd` | tensorbackend fixtures | 6.2 s | 0 |
-| #1996 | `592fb14c` | treetci fixtures | 7.1 s | 0 |
-| #2005 | `ae213222` | shared einsum labels | 18.4 s | 0 |
-| #2002 | `01945ae3` | shared lower triangle | 6.1 s | 0 |
-| #1997 | `d9f4549b` | shared QR helpers | 6.4 s | 4 (3 / 1) |
+| #2009 | `3d994f44` | shared session ops | 10.0 s | 1 (1 / 0) |
+| #2008 | `fad81ccd` | quanticstransform tests | 9.6 s | 0 |
+| #2006 | `78d6eacd` | tensorbackend fixtures | 5.9 s | 0 |
+| #1996 | `592fb14c` | treetci fixtures | 7.0 s | 0 |
+| #2005 | `ae213222` | shared einsum labels | 17.7 s | 0 |
+| #2002 | `01945ae3` | shared lower triangle | 6.7 s | 0 |
+| #1997 | `d9f4549b` | shared QR helpers | 6.8 s | 4 (3 / 1) |
 | #1995 | `b9972051` | canonical lane runner | 10.2 s | 3 (2 / 1) |
-| #1993 | `85cd17ba` | lane fixtures | 9.4 s | 8 (8 / 0) |
-| #1982 | `6c7a65f3` | SRC estimator cleanup | 6.4 s | 1 (0 / 1) |
-| #1955 | `a00e299d` | discarded norm report | 12.0 s | 6 (3 / 3) |
-| #1949 | `e541d271` | QR NaN rows | 6.2 s | 4 (4 / 0) |
-| #1964 | `1bf526f2` | error.rs coverage | 6.1 s | 0 |
+| #1993 | `85cd17ba` | lane fixtures | 9.6 s | 8 (8 / 0) |
+| #1982 | `6c7a65f3` | SRC estimator cleanup | 6.8 s | 1 (0 / 1) |
+| #1955 | `a00e299d` | discarded norm report | 11.8 s | 6 (3 / 3) |
+| #1949 | `e541d271` | QR NaN rows | 6.6 s | 4 (4 / 0) |
+| #1964 | `1bf526f2` | error.rs coverage | 6.3 s | 0 |
 
-Total: 27 findings in 7/13 PRs (21 test, 6 production); runtime 6.1–18.4 s
-(median 7.1 s) including tokenizing both trees. The tree is about 4.03M tokens
-and 1.34k Rust files.
+Total: 27 findings in 7/13 PRs (21 test, 6 production); runtime 5.9–17.7 s
+(median 7.0 s) including tokenizing both trees. The tree is about 4.03M tokens
+and 1.34k Rust files. Re-running after the review fixes left all counts and
+match lengths unchanged.
 
 ## False-positive review
 
@@ -51,10 +52,11 @@ tokens) and #1997 (57 tokens), and repeated signature/`impl` headers in #1955
 comment-only or formatting-only edits, generated files, or comment syntax in
 literals; the fixture suite covers each of those cases.
 
-Raising the threshold on the six PRs with findings reduces noise but also drops
-useful test duplicates: at 50 tokens those six PRs report 26 findings, at 80
-tokens 10 (including one 84-token signature false positive), and at 100 tokens
-6 (zero declaration false positives, and all #1949 test duplication lost).
+Raising the threshold across all seven PRs with findings reduces noise but also
+drops useful test duplicates: 27 findings at 50 tokens, 10 at 80 (including one
+84-token signature false positive; the 56-token #2009 finding and all #1949
+findings drop out), and 6 at 100 (zero declaration false positives, and all
+#1949 test duplication lost).
 
 ## Recommendation
 

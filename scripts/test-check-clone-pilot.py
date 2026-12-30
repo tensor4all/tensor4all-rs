@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from array import array
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("check-clone-pilot.py")
@@ -71,6 +72,45 @@ def analyze_fixture(name: str, min_tokens: int = 20):
         return MODULE.analyze(repo, base, head, min_tokens)
 
 
+def analyze_sources(
+    base_files: dict[str, str], head_files: dict[str, str], min_tokens: int = 20
+):
+    with tempfile.TemporaryDirectory(prefix="clone-pilot-src-") as tmp:
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q")
+
+        def commit_sources(files: dict[str, str], message: str) -> str:
+            for item in repo.iterdir():
+                if item.name == ".git":
+                    continue
+                if item.is_dir():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+            for relative, text in files.items():
+                path = repo / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            git(repo, "add", "-A")
+            git(
+                repo,
+                "-c",
+                "user.name=clone-pilot-test",
+                "-c",
+                "user.email=clone-pilot-test@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            )
+            return git(repo, "rev-parse", "HEAD")
+
+        base = commit_sources(base_files, "base")
+        head = commit_sources(head_files, "head")
+        return MODULE.analyze(repo, base, head, min_tokens)
+
+
 class TokenizerTests(unittest.TestCase):
     def test_comments_ignored_and_comment_syntax_in_literals_preserved(self) -> None:
         source = (
@@ -101,6 +141,106 @@ class TokenizerTests(unittest.TestCase):
         ids_a, _, _ = MODULE.tokenize(first, interner)
         ids_b, _, _ = MODULE.tokenize(second, interner)
         self.assertEqual(list(ids_a), list(ids_b))
+
+
+class ExtensionTests(unittest.TestCase):
+    def _files(self, lengths: list[int]):
+        starts: list[int] = []
+        files: list[MODULE.FileSpan] = []
+        total = 0
+        for index, length in enumerate(lengths):
+            starts.append(total)
+            files.append(
+                MODULE.FileSpan(f"f{index}.rs", "", total, total + length, False)
+            )
+            total += length
+        return starts, files
+
+    def test_extend_pair_left_and_right_from_middle_and_end_seeds(self) -> None:
+        starts, files = self._files([10, 10])
+        tokens = array("I", list(range(10)) + list(range(10)))
+        self.assertEqual(
+            MODULE.extend_pair(tokens, starts, files, 1, 11, 3), (0, 10, 10)
+        )
+        self.assertEqual(
+            MODULE.extend_pair(tokens, starts, files, 7, 17, 3), (0, 10, 10)
+        )
+
+    def test_extend_pair_stops_at_mismatch_after_seed(self) -> None:
+        starts, files = self._files([7, 7])
+        tokens = array("I", [0, 1, 2, 3, 88, 5, 6, 0, 1, 2, 3, 99, 5, 6])
+        self.assertEqual(
+            MODULE.extend_pair(tokens, starts, files, 1, 8, 3), (0, 7, 4)
+        )
+
+    def test_analyze_extends_to_full_31_token_match(self) -> None:
+        block = (
+            "fn f() {\n"
+            "    let a0 = 0;\n"
+            "    let a1 = 1;\n"
+            "    let a2 = 2;\n"
+            "    let a3 = 3;\n"
+            "    let a4 = 4;\n"
+            "}\n"
+        )
+        result = analyze_sources(
+            {"crates/demo/src/a.rs": block},
+            {"crates/demo/src/a.rs": block, "crates/demo/src/b.rs": block},
+            min_tokens=30,
+        )
+        self.assertEqual(len(result.findings), 1)
+        finding = result.findings[0]
+        self.assertEqual(finding.length, 31)
+        self.assertEqual((finding.base_count, finding.head_count), (1, 2))
+
+    def test_collapse_rechecks_added_run_and_updates_head_count(self) -> None:
+        x = " ".join(f"x{index}" for index in range(10))
+        y = " ".join(f"y{index}" for index in range(10))
+        base = {
+            "crates/demo/src/a.rs": x,
+            "crates/demo/src/b.rs": x,
+            "crates/demo/src/d.rs": f"{x} {y}",
+        }
+        head = dict(base)
+        head["crates/demo/src/c.rs"] = f"{x} {y}"
+        result = analyze_sources(base, head, min_tokens=10)
+        self.assertEqual(len(result.findings), 1)
+        finding = result.findings[0]
+        self.assertEqual(finding.length, 20)
+        self.assertEqual((finding.base_count, finding.head_count), (1, 2))
+        locations = [
+            result.tree.location(pos, finding.length) for pos in finding.head_locs
+        ]
+        self.assertEqual(
+            locations,
+            [
+                "`crates/demo/src/c.rs:1` (production)",
+                "`crates/demo/src/d.rs:1` (production)",
+            ],
+        )
+
+    def test_periodic_block_uses_non_overlapping_counts_on_both_sides(self) -> None:
+        period = "x += 1; "
+        base = {"crates/demo/src/a.rs": period * 6}
+        head = {
+            "crates/demo/src/a.rs": period * 6,
+            "crates/demo/src/b.rs": period * 4,
+        }
+        result = analyze_sources(base, head, min_tokens=20)
+        self.assertEqual(len(result.findings), 1)
+        finding = result.findings[0]
+        self.assertEqual(finding.length, 20)
+        self.assertEqual((finding.base_count, finding.head_count), (1, 2))
+        locations = [
+            result.tree.location(pos, finding.length) for pos in finding.head_locs
+        ]
+        self.assertEqual(
+            locations,
+            [
+                "`crates/demo/src/a.rs:1` (production)",
+                "`crates/demo/src/b.rs:1` (production)",
+            ],
+        )
 
 
 class FixtureTests(unittest.TestCase):

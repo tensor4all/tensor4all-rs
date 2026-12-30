@@ -406,21 +406,24 @@ def extend_pair(
 ) -> tuple[int, int, int]:
     fp = files[bisect.bisect_right(starts, p) - 1]
     fq = files[bisect.bisect_right(starts, q) - 1]
-    max_len = min(fp.end - p, fq.end - q)
-    if fp is fq:
-        max_len = min(max_len, q - p)
+    same_file = fp is fq
+    max_left = min(p - fp.start, q - fq.start)
+    max_right = min(fp.end - p, fq.end - q)
     left = 0
     while (
-        left < max_len - k
-        and p - left - 1 >= fp.start
-        and q - left - 1 >= fq.start
+        left < max_left
         and tokens[p - left - 1] == tokens[q - left - 1]
+        and (not same_file or p + k < q - left)
     ):
         left += 1
-    length = k + left
-    while length < max_len and tokens[p + length] == tokens[q + length]:
-        length += 1
-    return p - left, q - left, length
+    right = k
+    while (
+        right < max_right
+        and tokens[p + right] == tokens[q + right]
+        and (not same_file or p + right < q - left)
+    ):
+        right += 1
+    return p - left, q - left, left + right
 
 
 def find_matches(tree: TreeIndex, k: int) -> set[tuple[int, int, int]]:
@@ -531,7 +534,12 @@ class Finding:
     head_count: int
 
 
-def collapse_findings(tree: TreeIndex, findings: list[Finding]) -> list[Finding]:
+def collapse_findings(
+    tree: TreeIndex,
+    findings: list[Finding],
+    added_ranges: dict[int, list[tuple[int, int]]],
+    min_tokens: int,
+) -> list[Finding]:
     findings.sort(key=lambda f: (-f.length, f.head_locs[0]))
     kept: list[Finding] = []
     kept_intervals: dict[int, list[tuple[int, int]]] = {}
@@ -546,6 +554,10 @@ def collapse_findings(tree: TreeIndex, findings: list[Finding]) -> list[Finding]
             remaining.append(pos)
         if len(remaining) < 2:
             continue
+        if not has_significant_added_run(
+            tree, remaining, finding.length, added_ranges, min_tokens
+        ):
+            continue
         for pos in remaining:
             fi = tree.file_index(pos)
             kept_intervals.setdefault(fi, []).append((pos, pos + finding.length))
@@ -555,7 +567,7 @@ def collapse_findings(tree: TreeIndex, findings: list[Finding]) -> list[Finding]
                 seq_bytes=finding.seq_bytes,
                 head_locs=remaining,
                 base_count=finding.base_count,
-                head_count=finding.head_count,
+                head_count=len(remaining),
             )
         )
     return kept
@@ -629,15 +641,16 @@ def analyze(
         base_positions = collect_positions(base, min_tokens, needed)
         for seq_bytes, (length, rep_pos) in sequences.items():
             h = hash_window(head.tokens, rep_pos, min_tokens)
-            head_locs = exact_occurrences(
-                head, head_positions.get(h, []), seq_bytes, length
+            head_locs = non_overlapping(
+                exact_occurrences(head, head_positions.get(h, []), seq_bytes, length),
+                length,
             )
-            base_locs = exact_occurrences(
-                base, base_positions.get(h, []), seq_bytes, length
+            base_locs = non_overlapping(
+                exact_occurrences(base, base_positions.get(h, []), seq_bytes, length),
+                length,
             )
             if len(head_locs) <= len(base_locs):
                 continue
-            head_locs = non_overlapping(head_locs, length)
             if len(head_locs) < 2:
                 continue
             if not has_significant_added_run(
@@ -653,7 +666,7 @@ def analyze(
                     head_count=len(head_locs),
                 )
             )
-    findings = collapse_findings(head, findings)
+    findings = collapse_findings(head, findings, added_ranges, min_tokens)
     elapsed = time.perf_counter() - started
     return Result(
         base_ref=base_ref,
