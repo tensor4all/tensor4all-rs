@@ -67,21 +67,23 @@ pub fn src_error_estimate_rank_deficient_in<T>(
 where
     T: MatrixSolveScalar + ComplexFloat,
 {
-    let (stacked, scale) = with_dropped_rows(factor, rows)?;
+    let (stacked, scale, weights, norm) = with_dropped_rows(factor, rows)?;
     let shape = vec![stacked.nrows(), stacked.ncols()];
     let stacked = T::into_tensor(shape, stacked.into_col_major_vec())
         .map_err(|error| anyhow!("SRC estimator QR input failed: {error}"))?;
     let (_, square) = qr_backend_in::<T>(session, stacked)?;
-    estimate_square(square, scale, |a, b| {
+    estimate_square(square, scale, &weights, norm, |a, b| {
         T::solve_matrix_in_impl(session, a, b).map_err(BackendLinalgError::from)
     })
 }
 
-/// `[R; sqrt(d) diag(t)]` divided by the largest entry of `R`, and that entry.
+/// `[R; sqrt(d) diag(t)]` with every column scaled to unit norm, divided by the
+/// largest entry of `R`; also returns that entry, the column weights and the
+/// RMS norm of the factor.
 fn with_dropped_rows<T>(
     factor: &Matrix<T>,
     rows: usize,
-) -> std::result::Result<(Matrix<T>, f64), BackendLinalgError>
+) -> std::result::Result<(Matrix<T>, f64, Vec<f64>, f64), BackendLinalgError>
 where
     T: MatrixSolveScalar + ComplexFloat,
 {
@@ -165,26 +167,60 @@ where
         };
         norms.push(norm);
     }
+    let norm = scale * (norms.iter().map(|norm| norm * norm).sum::<f64>() / width as f64).sqrt();
     let largest = norms.iter().copied().fold(0.0, f64::max);
     let factor = src_rank_tolerance(rows, width) * ((width - rank) as f64).sqrt();
-    // Keep the inverse of every threshold representable in T. A column much
-    // smaller than the largest would otherwise make the inverse-adjoint solve
-    // overflow, or its threshold underflow to a zero dropped row.
-    let threshold_floor = largest * T::MIN_POSITIVE;
+    let threshold = <T as num_traits::NumCast>::from(factor)
+        .ok_or_else(|| anyhow!("SRC rank threshold is not representable"))?;
+    let mut weights = Vec::with_capacity(width);
     for (column, norm) in norms.into_iter().enumerate() {
         // Any positive bound does for a zero column.
         let norm = if norm == 0.0 { largest } else { norm };
-        let threshold = (factor * norm).max(threshold_floor);
-        stacked[[rank + column, column]] = <T as num_traits::NumCast>::from(threshold)
-            .ok_or_else(|| anyhow!("SRC rank threshold is not representable"))?;
+        let reciprocal = norm.recip();
+        let unit = reciprocal
+            .is_finite()
+            .then(|| <T as num_traits::NumCast>::from(reciprocal))
+            .flatten()
+            .filter(|unit| {
+                let (real, imaginary) = scalar_components(*unit);
+                real.is_finite() && imaginary.is_finite()
+            });
+        let root_unit = if unit.is_none() {
+            let root = norm.sqrt().recip();
+            <T as num_traits::NumCast>::from(root)
+                .filter(|_| root.is_finite())
+                .filter(|root_unit| {
+                    let (real, imaginary) = scalar_components(*root_unit);
+                    real.is_finite() && imaginary.is_finite()
+                })
+        } else {
+            None
+        };
+        if unit.is_none() && root_unit.is_none() {
+            return Err(anyhow!("SRC column norm cannot be represented").into());
+        }
+        for row in 0..rank {
+            let value = stacked[[row, column]];
+            stacked[[row, column]] = if let Some(unit) = unit {
+                value * unit
+            } else if let Some(root_unit) = root_unit {
+                value * root_unit * root_unit
+            } else {
+                return Err(anyhow!("SRC column norm cannot be represented").into());
+            };
+        }
+        stacked[[rank + column, column]] = threshold;
+        weights.push(norm);
     }
-    Ok((stacked, scale))
+    Ok((stacked, scale, weights, norm))
 }
 
 /// The estimate from the square QR factor of [`with_dropped_rows`].
 fn estimate_square<T>(
     square: TypedTensor<T>,
     scale: f64,
+    weights: &[f64],
+    norm: f64,
     solve: impl FnOnce(&Matrix<T>, &Matrix<T>) -> std::result::Result<Matrix<T>, BackendLinalgError>,
 ) -> std::result::Result<SrcErrorEstimate, BackendLinalgError>
 where
@@ -192,10 +228,10 @@ where
 {
     let square = Matrix::try_from_typed_tensor(square)
         .map_err(|error| anyhow!("SRC estimator QR conversion failed: {error}"))?;
-    let (estimate, _) = src_error_estimate_general_with(&square, solve)?;
+    let (estimate, _) = src_error_estimate_general_with(&square, Some(weights), solve)?;
     Ok(SrcErrorEstimate {
         error: scale * estimate.error,
-        norm: scale * estimate.norm,
+        norm,
     })
 }
 
@@ -225,9 +261,11 @@ pub fn src_error_estimate_rank_deficient<T>(
 where
     T: MatrixSolveScalar + ComplexFloat,
 {
-    let (stacked, scale) = with_dropped_rows(factor, rows)?;
+    let (stacked, scale, weights, norm) = with_dropped_rows(factor, rows)?;
     let (_, square) = super::qr_backend(stacked.into_typed_tensor())?;
-    estimate_square(square, scale, |a, b| super::solve_matrix(a, b))
+    estimate_square(square, scale, &weights, norm, |a, b| {
+        super::solve_matrix(a, b)
+    })
 }
 
 #[cfg(test)]

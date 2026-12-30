@@ -99,27 +99,163 @@ fn implicit_and_explicit_rank_deficient_paths_agree_on_tiny_scale() {
     assert!(explicit.error.is_finite() && implicit.error.is_finite());
 }
 
-fn assert_tiny_column_accepted<T>(one: T, tiny: T)
+/// Closed form of the rank-one estimator, returned as `(error, norm)`.
+fn rank_one_closed_form<T>(values: &[T], rows: usize) -> (f64, f64)
 where
     T: MatrixSolveScalar + ComplexFloat,
 {
-    let factor = Matrix::from_col_major_vec(1, 2, vec![one, tiny]);
-    let estimate = src_error_estimate_rank_deficient_in(&mut CpuEngine::serial(), &factor, 8)
-        .expect("a finite tiny second column must be accepted");
-    assert!(estimate.error.is_finite() && estimate.error >= 0.0);
-    assert_relative(estimate.norm, 0.5_f64.sqrt(), 1e-12);
+    let width = values.len();
+    let factor = src_rank_tolerance(rows, width) * ((width - 1) as f64).sqrt();
+    let norms: Vec<f64> = values
+        .iter()
+        .map(|value| {
+            let (real, imaginary) = scalar_components(*value);
+            real.hypot(imaginary)
+        })
+        .collect();
+    let largest = norms.iter().copied().fold(0.0, f64::max);
+    let unit_norms: Vec<f64> = norms.iter().map(|norm| norm / largest).collect();
+    let effective: Vec<f64> = unit_norms
+        .iter()
+        .map(|&norm| if norm == 0.0 { 1.0 } else { norm })
+        .collect();
+    let nonzero = unit_norms.iter().filter(|&&norm| norm != 0.0).count();
+    let mut distance_sq_sum = 0.0;
+    for j in 0..width {
+        let others = nonzero - usize::from(unit_norms[j] != 0.0);
+        let denominator = 1.0 + others as f64 / (factor * factor);
+        let threshold_sq = (factor * effective[j]).powi(2);
+        let column_sq = unit_norms[j] * unit_norms[j];
+        distance_sq_sum += threshold_sq + column_sq / denominator;
+    }
+    let norm_sq_sum: f64 = unit_norms.iter().map(|norm| norm * norm).sum();
+    (
+        largest * (distance_sq_sum / width as f64).sqrt(),
+        largest * (norm_sq_sum / width as f64).sqrt(),
+    )
+}
+
+fn assert_rank_one_closed_form<T>(values: &[T], rows: usize, tolerance: f64)
+where
+    T: MatrixSolveScalar + ComplexFloat,
+{
+    let factor = Matrix::from_col_major_vec(1, values.len(), values.to_vec());
+    let label = format!(
+        "{} {:?}",
+        std::any::type_name::<T>(),
+        values
+            .iter()
+            .map(|value| {
+                let (real, imaginary) = scalar_components(*value);
+                (real, imaginary)
+            })
+            .collect::<Vec<_>>()
+    );
+    let estimate = src_error_estimate_rank_deficient_in(&mut CpuEngine::serial(), &factor, rows)
+        .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+    let (expected_error, expected_norm) = rank_one_closed_form(values, rows);
+    assert_relative(estimate.error, expected_error, tolerance);
+    assert_relative(estimate.norm, expected_norm, tolerance);
+}
+
+fn assert_tiny_column_accepted<T>(one: T, tiny: T, tolerance: f64)
+where
+    T: MatrixSolveScalar + ComplexFloat,
+{
+    assert_rank_one_closed_form(&[one, tiny], 8, tolerance);
 }
 
 #[test]
 fn rank_deficient_estimator_accepts_columns_of_different_scales() {
-    assert_tiny_column_accepted(1.0_f32, 1.0e-26_f32);
-    assert_tiny_column_accepted(1.0_f32, 1.0e-30_f32);
-    assert_tiny_column_accepted(1.0_f32, 1.0e-35_f32);
-    assert_tiny_column_accepted(1.0_f64, 1.0e-300_f64);
-    assert_tiny_column_accepted(1.0_f64, 1.0e-310_f64);
-    assert_tiny_column_accepted(Complex32::new(1.0, 0.0), Complex32::new(1.0e-26, 0.0));
-    assert_tiny_column_accepted(Complex32::new(1.0, 0.0), Complex32::new(1.0e-30, 0.0));
-    assert_tiny_column_accepted(Complex32::new(1.0, 0.0), Complex32::new(1.0e-35, 0.0));
-    assert_tiny_column_accepted(Complex64::new(1.0, 0.0), Complex64::new(1.0e-300, 0.0));
-    assert_tiny_column_accepted(Complex64::new(1.0, 0.0), Complex64::new(1.0e-310, 0.0));
+    assert_tiny_column_accepted(1.0_f32, 1.0e-26_f32, 1e-2);
+    assert_tiny_column_accepted(1.0_f32, 1.0e-30_f32, 1e-2);
+    assert_tiny_column_accepted(1.0_f32, 1.0e-35_f32, 1e-2);
+    assert_tiny_column_accepted(1.0_f64, 1.0e-300_f64, 1e-9);
+    assert_tiny_column_accepted(1.0_f64, 1.0e-310_f64, 1e-9);
+    assert_tiny_column_accepted(Complex32::new(1.0, 0.0), Complex32::new(1.0e-26, 0.0), 1e-2);
+    assert_tiny_column_accepted(Complex32::new(1.0, 0.0), Complex32::new(1.0e-30, 0.0), 1e-2);
+    assert_tiny_column_accepted(Complex32::new(1.0, 0.0), Complex32::new(1.0e-35, 0.0), 1e-2);
+    assert_tiny_column_accepted(
+        Complex64::new(1.0, 0.0),
+        Complex64::new(1.0e-300, 0.0),
+        1e-9,
+    );
+    assert_tiny_column_accepted(
+        Complex64::new(1.0, 0.0),
+        Complex64::new(1.0e-310, 0.0),
+        1e-9,
+    );
+}
+
+#[test]
+fn rank_deficient_estimator_handles_wide_graded_columns() {
+    assert_rank_one_closed_form(&[1.0e-44_f32, 1.0e-29, 1.0], 8, 1e-2);
+    assert_rank_one_closed_form(&[1.0e-35_f32, 1.0e-3, 1.0], 8, 1e-2);
+    assert_rank_one_closed_form(&[4.45e-285_f64, 7.5e-141, 1.7e-283, 2.8e-34, 1.0], 8, 1e-9);
+    assert_rank_one_closed_form(
+        &[
+            Complex32::new(1.0e-44, 0.0),
+            Complex32::new(1.0e-29, 0.0),
+            Complex32::new(1.0, 0.0),
+        ],
+        8,
+        1e-2,
+    );
+    assert_rank_one_closed_form(
+        &[
+            Complex32::new(1.0e-35, 0.0),
+            Complex32::new(1.0e-3, 0.0),
+            Complex32::new(1.0, 0.0),
+        ],
+        8,
+        1e-2,
+    );
+    assert_rank_one_closed_form(
+        &[
+            Complex64::new(4.45e-285, 0.0),
+            Complex64::new(7.5e-141, 0.0),
+            Complex64::new(1.7e-283, 0.0),
+            Complex64::new(2.8e-34, 0.0),
+            Complex64::new(1.0, 0.0),
+        ],
+        8,
+        1e-9,
+    );
+    assert_rank_one_closed_form(
+        &[
+            1.0e-300_f64,
+            1.0e-250,
+            1.0e-200,
+            1.0e-150,
+            1.0e-100,
+            1.0e-50,
+            1.0,
+        ],
+        8,
+        1e-9,
+    );
+}
+
+#[test]
+fn rank_deficient_estimator_accepts_multi_row_graded_f32_columns() {
+    let factor = Matrix::from_col_major_vec(
+        2,
+        5,
+        vec![
+            1.0e-35_f32,
+            0.0, // column 0
+            0.0,
+            1.0, // column 1
+            1.0,
+            1.0, // column 2
+            1.0e-3,
+            1.0e-30, // column 3
+            1.0e-20,
+            1.0e-20, // column 4
+        ],
+    );
+    let estimate = src_error_estimate_rank_deficient_in(&mut CpuEngine::serial(), &factor, 8)
+        .expect("a finite graded multi-row factor must be accepted");
+    assert!(estimate.error.is_finite() && estimate.error >= 0.0);
+    assert!(estimate.norm.is_finite() && estimate.norm > 0.0);
 }

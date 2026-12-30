@@ -201,6 +201,8 @@ impl ScaledSumSquares {
         if other.scale == 0.0 {
             return false;
         }
+        // Compares `log2_norm()` values, with the rounding loss fixed in
+        // `ratio_to`; harmless because the caller clamps the ratio to 1.
         self.log2_norm() < other.log2_norm()
     }
 

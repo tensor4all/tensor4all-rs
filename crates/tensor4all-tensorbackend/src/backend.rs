@@ -464,10 +464,6 @@ impl<T: TensorScalar> BackendLinalgScalar for T {}
 /// assert!((x[[0, 0]] - 2.0 / 3.0).abs() < 1.0e-6);
 /// ```
 pub trait MatrixSolveScalar: BackendLinalgScalar + crate::matrix::MatrixScalar {
-    /// Smallest positive normal value of the underlying real scalar.
-    #[doc(hidden)]
-    const MIN_POSITIVE: f64;
-
     #[doc(hidden)]
     #[cfg(feature = "global-defaults")]
     fn solve_matrix_impl(a: &Matrix<Self>, b: &Matrix<Self>) -> Result<Matrix<Self>>;
@@ -687,7 +683,8 @@ pub fn src_error_estimate_general<T>(
 where
     T: MatrixSolveScalar + ComplexFloat,
 {
-    src_error_estimate_general_with(factor, |a, b| solve_matrix(a, b)).map(|(estimate, _)| estimate)
+    src_error_estimate_general_with(factor, None, |a, b| solve_matrix(a, b))
+        .map(|(estimate, _)| estimate)
 }
 
 /// [`src_error_estimate_general`] on an engine the caller already holds.
@@ -721,7 +718,7 @@ pub fn src_error_estimate_general_in<T>(
 where
     T: MatrixSolveScalar + ComplexFloat,
 {
-    src_error_estimate_general_with(factor, |a, b| {
+    src_error_estimate_general_with(factor, None, |a, b| {
         T::solve_matrix_in_impl(session, a, b).map_err(BackendLinalgError::from)
     })
     .map(|(estimate, _)| estimate)
@@ -731,6 +728,7 @@ where
 /// Returns `G` with the estimate.
 fn src_error_estimate_general_with<T>(
     factor: &Matrix<T>,
+    column_weights: Option<&[f64]>,
     solve: impl FnOnce(&Matrix<T>, &Matrix<T>) -> std::result::Result<Matrix<T>, BackendLinalgError>,
 ) -> std::result::Result<(SrcErrorEstimate, Matrix<T>), BackendLinalgError>
 where
@@ -767,7 +765,8 @@ where
     let inverse_adjoint = solve(&adjoint, &identity).map_err(|error| {
         BackendLinalgError::from(anyhow!("SRC inverse-adjoint general solve failed: {error}"))
     })?;
-    let estimate = src_error_estimate_from_inverse_adjoint(factor, &inverse_adjoint)?;
+    let estimate =
+        src_error_estimate_from_inverse_adjoint_weighted(factor, &inverse_adjoint, column_weights)?;
     Ok((estimate, inverse_adjoint))
 }
 
@@ -852,6 +851,19 @@ pub(crate) fn src_error_estimate_from_inverse_adjoint<T>(
 where
     T: crate::matrix::MatrixScalar + ComplexFloat,
 {
+    src_error_estimate_from_inverse_adjoint_weighted(r, inverse_adjoint, None)
+}
+
+/// [`src_error_estimate_from_inverse_adjoint`] with an optional weight per
+/// column of `r`. A weight multiplies that column's distance `1 / |g_j|`.
+pub(crate) fn src_error_estimate_from_inverse_adjoint_weighted<T>(
+    r: &Matrix<T>,
+    inverse_adjoint: &Matrix<T>,
+    column_weights: Option<&[f64]>,
+) -> std::result::Result<SrcErrorEstimate, BackendLinalgError>
+where
+    T: crate::matrix::MatrixScalar + ComplexFloat,
+{
     let nrows = r.nrows();
     let ncols = r.ncols();
     if nrows != ncols || inverse_adjoint.nrows() != nrows || inverse_adjoint.ncols() != ncols {
@@ -881,7 +893,9 @@ where
             columns_are_safe = false;
             continue;
         }
-        inverse_column_error_sq += 1.0 / column_norm_sq;
+        let weight = column_weights.map_or(1.0, |weights| weights[col]);
+        let weighted = weight / column_norm_sq.sqrt();
+        inverse_column_error_sq += weighted * weighted;
         columns_are_safe &= inverse_column_error_sq.is_finite();
     }
 
@@ -894,7 +908,7 @@ where
         }
     }
 
-    scale_safe_src_error_estimate(r, inverse_adjoint)
+    scale_safe_src_error_estimate(r, inverse_adjoint, column_weights)
 }
 
 /// Real and imaginary components widened to `f64` for finite checks and norm
@@ -915,6 +929,7 @@ fn unscaled_sumsq_is_safe(squared: f64, len: usize) -> bool {
 fn scale_safe_src_error_estimate<T>(
     r: &Matrix<T>,
     inverse_adjoint: &Matrix<T>,
+    column_weights: Option<&[f64]>,
 ) -> std::result::Result<SrcErrorEstimate, BackendLinalgError>
 where
     T: crate::matrix::MatrixScalar + ComplexFloat,
@@ -957,9 +972,11 @@ where
         }
     }
     let mut relative_inverse_squares = CompensatedSum::default();
-    for column in &column_squares {
+    for (col, column) in column_squares.iter().enumerate() {
         let ratio = smallest_column.ratio_to(column).min(1.0);
-        relative_inverse_squares.add(ratio * ratio);
+        let weight = column_weights.map_or(1.0, |weights| weights[col]);
+        let weighted_ratio = ratio * weight;
+        relative_inverse_squares.add(weighted_ratio * weighted_ratio);
     }
 
     let width = r.ncols() as f64;
@@ -1315,8 +1332,6 @@ where
 }
 
 impl MatrixSolveScalar for f64 {
-    const MIN_POSITIVE: f64 = f64::MIN_POSITIVE;
-
     #[cfg(feature = "global-defaults")]
     fn solve_matrix_impl(a: &Matrix<Self>, b: &Matrix<Self>) -> Result<Matrix<Self>> {
         solve_matrix_direct(a, b)
@@ -1383,8 +1398,6 @@ impl MatrixTriangularSolveScalar for f64 {
 }
 
 impl MatrixSolveScalar for Complex64 {
-    const MIN_POSITIVE: f64 = f64::MIN_POSITIVE;
-
     #[cfg(feature = "global-defaults")]
     fn solve_matrix_impl(a: &Matrix<Self>, b: &Matrix<Self>) -> Result<Matrix<Self>> {
         solve_matrix_direct(a, b)
@@ -1451,8 +1464,6 @@ impl MatrixTriangularSolveScalar for Complex64 {
 }
 
 impl MatrixSolveScalar for f32 {
-    const MIN_POSITIVE: f64 = f32::MIN_POSITIVE as f64;
-
     #[cfg(feature = "global-defaults")]
     fn solve_matrix_impl(a: &Matrix<Self>, b: &Matrix<Self>) -> Result<Matrix<Self>> {
         let a64 = Matrix::from_col_major_vec(
@@ -1552,8 +1563,6 @@ impl MatrixTriangularSolveScalar for f32 {
 }
 
 impl MatrixSolveScalar for Complex32 {
-    const MIN_POSITIVE: f64 = f32::MIN_POSITIVE as f64;
-
     #[cfg(feature = "global-defaults")]
     fn solve_matrix_impl(a: &Matrix<Self>, b: &Matrix<Self>) -> Result<Matrix<Self>> {
         let a64 = Matrix::from_col_major_vec(
