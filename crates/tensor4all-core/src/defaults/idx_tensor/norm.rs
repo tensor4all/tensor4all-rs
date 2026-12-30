@@ -17,36 +17,32 @@ pub(super) type Lassq = ScaledSumSquares;
 /// `docs/experiments/2026-12-29-1973-norm-summation.md`.
 const BLOCK_COMPONENTS: usize = 64;
 
-/// `sum |factor * value|^2` in `f64`: plain sums over short blocks, added with
+/// `sum |value|^2` in `f64`: plain sums over short blocks, added with
 /// compensation. NaN if an element is NaN, infinite if a square overflows.
 #[inline(always)]
-fn sum_of_squares<T: StorageScalar>(values: &[T], factor: f64) -> f64 {
+fn sum_of_squares<T: StorageScalar>(values: &[T]) -> f64 {
     let block_len = if T::IS_COMPLEX {
         BLOCK_COMPONENTS / 2
     } else {
         BLOCK_COMPONENTS
     };
     if values.len() <= block_len {
-        return block_sum_of_squares(values, factor);
+        return block_sum_of_squares(values);
     }
     let mut total = CompensatedSum::default();
     for block in values.chunks(block_len) {
-        total.add(block_sum_of_squares(block, factor));
+        total.add(block_sum_of_squares(block));
     }
     total.value()
 }
 
 /// The plain sum of one block, in eight lanes that the compiler can vectorize.
 #[inline(always)]
-fn block_sum_of_squares<T: StorageScalar>(block: &[T], factor: f64) -> f64 {
-    let scaled = |value: T| {
-        let (re, im) = value.widened_parts();
-        (factor * re, factor * im)
-    };
+fn block_sum_of_squares<T: StorageScalar>(block: &[T]) -> f64 {
     // Too short for the lanes to pay off.
     if block.len() < 8 {
         return block.iter().fold(0.0, |sum, value| {
-            let (re, im) = scaled(*value);
+            let (re, im) = value.widened_parts();
             sum + (re * re + im * im)
         });
     }
@@ -56,25 +52,25 @@ fn block_sum_of_squares<T: StorageScalar>(block: &[T], factor: f64) -> f64 {
         let (chunks, remainder) = block.as_chunks::<4>();
         for chunk in chunks {
             for (pair, value) in lanes.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
-                let (re, im) = scaled(*value);
+                let (re, im) = value.widened_parts();
                 pair[0] += re * re;
                 pair[1] += im * im;
             }
         }
         for value in remainder {
-            let (re, im) = scaled(*value);
+            let (re, im) = value.widened_parts();
             rest += re * re + im * im;
         }
     } else {
         let (chunks, remainder) = block.as_chunks::<8>();
         for chunk in chunks {
             for (lane, value) in lanes.iter_mut().zip(chunk) {
-                let (re, _) = scaled(*value);
+                let (re, _) = value.widened_parts();
                 *lane += re * re;
             }
         }
         for value in remainder {
-            let (re, _) = scaled(*value);
+            let (re, _) = value.widened_parts();
             rest += re * re;
         }
     }
@@ -105,7 +101,7 @@ fn finish<const SQUARED: bool>(norm: f64) -> f64 {
 /// A direct sum of squares is sufficient for ordinary magnitudes; otherwise the
 /// values are scaled by a power of two first. `None` means a NaN was observed.
 pub(crate) fn dense_norm<const SQUARED: bool>(values: &[impl StorageScalar]) -> Option<f64> {
-    let squared = sum_of_squares(values, 1.0);
+    let squared = sum_of_squares(values);
     if squared.is_nan() {
         return None;
     }

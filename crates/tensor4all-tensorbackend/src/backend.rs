@@ -464,6 +464,10 @@ impl<T: TensorScalar> BackendLinalgScalar for T {}
 /// assert!((x[[0, 0]] - 2.0 / 3.0).abs() < 1.0e-6);
 /// ```
 pub trait MatrixSolveScalar: BackendLinalgScalar + crate::matrix::MatrixScalar {
+    /// Smallest positive normal value of the underlying real scalar.
+    #[doc(hidden)]
+    const MIN_POSITIVE: f64;
+
     #[doc(hidden)]
     #[cfg(feature = "global-defaults")]
     fn solve_matrix_impl(a: &Matrix<Self>, b: &Matrix<Self>) -> Result<Matrix<Self>>;
@@ -1311,6 +1315,8 @@ where
 }
 
 impl MatrixSolveScalar for f64 {
+    const MIN_POSITIVE: f64 = f64::MIN_POSITIVE;
+
     #[cfg(feature = "global-defaults")]
     fn solve_matrix_impl(a: &Matrix<Self>, b: &Matrix<Self>) -> Result<Matrix<Self>> {
         solve_matrix_direct(a, b)
@@ -1377,6 +1383,8 @@ impl MatrixTriangularSolveScalar for f64 {
 }
 
 impl MatrixSolveScalar for Complex64 {
+    const MIN_POSITIVE: f64 = f64::MIN_POSITIVE;
+
     #[cfg(feature = "global-defaults")]
     fn solve_matrix_impl(a: &Matrix<Self>, b: &Matrix<Self>) -> Result<Matrix<Self>> {
         solve_matrix_direct(a, b)
@@ -1443,6 +1451,8 @@ impl MatrixTriangularSolveScalar for Complex64 {
 }
 
 impl MatrixSolveScalar for f32 {
+    const MIN_POSITIVE: f64 = f32::MIN_POSITIVE as f64;
+
     #[cfg(feature = "global-defaults")]
     fn solve_matrix_impl(a: &Matrix<Self>, b: &Matrix<Self>) -> Result<Matrix<Self>> {
         let a64 = Matrix::from_col_major_vec(
@@ -1542,6 +1552,8 @@ impl MatrixTriangularSolveScalar for f32 {
 }
 
 impl MatrixSolveScalar for Complex32 {
+    const MIN_POSITIVE: f64 = f32::MIN_POSITIVE as f64;
+
     #[cfg(feature = "global-defaults")]
     fn solve_matrix_impl(a: &Matrix<Self>, b: &Matrix<Self>) -> Result<Matrix<Self>> {
         let a64 = Matrix::from_col_major_vec(

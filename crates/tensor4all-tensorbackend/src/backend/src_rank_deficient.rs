@@ -167,10 +167,15 @@ where
     }
     let largest = norms.iter().copied().fold(0.0, f64::max);
     let factor = src_rank_tolerance(rows, width) * ((width - rank) as f64).sqrt();
+    // Keep the inverse of every threshold representable in T. A column much
+    // smaller than the largest would otherwise make the inverse-adjoint solve
+    // overflow, or its threshold underflow to a zero dropped row.
+    let threshold_floor = largest * T::MIN_POSITIVE;
     for (column, norm) in norms.into_iter().enumerate() {
         // Any positive bound does for a zero column.
         let norm = if norm == 0.0 { largest } else { norm };
-        stacked[[rank + column, column]] = <T as num_traits::NumCast>::from(factor * norm)
+        let threshold = (factor * norm).max(threshold_floor);
+        stacked[[rank + column, column]] = <T as num_traits::NumCast>::from(threshold)
             .ok_or_else(|| anyhow!("SRC rank threshold is not representable"))?;
     }
     Ok((stacked, scale))

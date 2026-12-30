@@ -98,3 +98,28 @@ fn implicit_and_explicit_rank_deficient_paths_agree_on_tiny_scale() {
     assert_relative(explicit.norm, implicit.norm, 2e-6);
     assert!(explicit.error.is_finite() && implicit.error.is_finite());
 }
+
+fn assert_tiny_column_accepted<T>(one: T, tiny: T)
+where
+    T: MatrixSolveScalar + ComplexFloat,
+{
+    let factor = Matrix::from_col_major_vec(1, 2, vec![one, tiny]);
+    let estimate = src_error_estimate_rank_deficient_in(&mut CpuEngine::serial(), &factor, 8)
+        .expect("a finite tiny second column must be accepted");
+    assert!(estimate.error.is_finite() && estimate.error >= 0.0);
+    assert_relative(estimate.norm, 0.5_f64.sqrt(), 1e-12);
+}
+
+#[test]
+fn rank_deficient_estimator_accepts_columns_of_different_scales() {
+    assert_tiny_column_accepted(1.0_f32, 1.0e-26_f32);
+    assert_tiny_column_accepted(1.0_f32, 1.0e-30_f32);
+    assert_tiny_column_accepted(1.0_f32, 1.0e-35_f32);
+    assert_tiny_column_accepted(1.0_f64, 1.0e-300_f64);
+    assert_tiny_column_accepted(1.0_f64, 1.0e-310_f64);
+    assert_tiny_column_accepted(Complex32::new(1.0, 0.0), Complex32::new(1.0e-26, 0.0));
+    assert_tiny_column_accepted(Complex32::new(1.0, 0.0), Complex32::new(1.0e-30, 0.0));
+    assert_tiny_column_accepted(Complex32::new(1.0, 0.0), Complex32::new(1.0e-35, 0.0));
+    assert_tiny_column_accepted(Complex64::new(1.0, 0.0), Complex64::new(1.0e-300, 0.0));
+    assert_tiny_column_accepted(Complex64::new(1.0, 0.0), Complex64::new(1.0e-310, 0.0));
+}

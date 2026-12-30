@@ -222,8 +222,9 @@ impl ScaledSumSquares {
         if other.scale == 0.0 {
             return f64::INFINITY;
         }
-        let exponent = self.log2_norm() - other.log2_norm();
-        2.0_f64.powf(exponent)
+        let scale_ratio = self.scale / other.scale;
+        let sumsq_ratio = self.sumsq.value() / other.sumsq.value();
+        scale_ratio * sumsq_ratio.sqrt()
     }
 
     /// Whether this finite, nonzero norm is at most `bound`, for `bound > 0`.
@@ -254,3 +255,6 @@ impl ScaledSumSquares {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
