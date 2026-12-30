@@ -1,5 +1,14 @@
 # Julia Bindings
 
+> **Paused (tensor4all-rs#1994).** The C API (`tensor4all-capi`) that
+> Tensor4all.jl wraps is excluded from the workspace, is not built or tested,
+> and may not compile with the current crates. The last commit where it was
+> built and tested is `c57606dfae62ef2b36ac757c05c38e1ecaa5335b`
+> (`Merge pull request #1987 from tensor4all/ci/1985-part1-pr-profile`,
+> 2026-12-30). To take it up again, move `crates/tensor4all-capi` from
+> `exclude` back to `members` in the root `Cargo.toml`, repair it against the
+> current crates, and run `./scripts/check-capi-header.sh` and the crate tests.
+
 The Julia bindings for tensor4all-rs are maintained in a separate repository: **[Tensor4all.jl](https://github.com/tensor4all/Tensor4all.jl)**.
 
 ## Installation

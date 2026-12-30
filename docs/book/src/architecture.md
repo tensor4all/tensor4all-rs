@@ -12,7 +12,8 @@ interface: **`TreeTN` is the unified tensor-network type**, and the positional
 `SimpleTensorTrain` stack is being retired. TCI, parts of quantics TCI and
 non-Fourier quantics transforms still produce or consume
 `SimpleTensorTrain`. Each Rust crate can be used on its own.
-`tensor4all-capi` provides the C FFI layer.
+`tensor4all-capi` provides the C FFI layer; it is paused and excluded from the
+workspace (see [Julia Bindings](julia-bindings.md)).
 
 ```text
                         tensor4all-core (Index, Tensor, contraction, SVD/QR)
@@ -34,7 +35,7 @@ non-Fourier quantics transforms still produce or consume
    tensor4all-quanticstci        (treetci + treetn + simplett)
    tensor4all-quanticstransform  (with the default simplett-transforms feature)
 
-   tensor4all-capi  (C FFI for language bindings; depends on both stacks)
+   tensor4all-capi  (paused; C FFI for language bindings, not a workspace member)
    tensor4all-hdf5  (MPS serialization, ITensors.jl-compatible)
 ```
 
@@ -98,7 +99,7 @@ what keeps the public API stable while the kernels underneath are replaced.
 
 | Layer | Repositories and crates | Entry point from this workspace |
 | --- | --- | --- |
-| Frontends | [`Tensor4all.jl`](https://github.com/tensor4all/Tensor4all.jl); the `tensor4all-capi` (C FFI) and `tensor4all-py` crates in this workspace | this workspace is what they build on |
+| Frontends | [`Tensor4all.jl`](https://github.com/tensor4all/Tensor4all.jl) (paused, along with the `tensor4all-capi` C FFI crate, which is not a workspace member); `tensor4all-py` (not a workspace member) | this workspace is what they build on |
 | Algorithms | this repository; [`quanticsgrids-rs`](https://github.com/tensor4all/quanticsgrids-rs); [`hataori-rs`](https://github.com/tensor4all/hataori-rs) | `quanticsgrids` through `tensor4all-quanticstci`, `tensor4all-quanticstransform`, `tensor4all-treetci` and `tensor4all-interpolativeqtt`; `hataori` / `hataori-tenferro` through `tensor4all-partitionedtreetn` and the optional `parallel` / MPI features of `tensor4all-interpolativeqtt` |
 | Tensor runtime | [`tenferro-rs`](https://github.com/tensor4all/tenferro-rs) (caller-owned engines); [`computegraph-rs`](https://github.com/tensor4all/computegraph-rs) | `tensor4all-tensorbackend` |
 | Kernel providers | [`cpueinsum-rs`](https://github.com/tensor4all/cpueinsum-rs), [`tcontract-rs`](https://github.com/tensor4all/tcontract-rs), [`tlinalg-rs`](https://github.com/tensor4all/tlinalg-rs) | none: reached inside tenferro-rs |
@@ -254,7 +255,7 @@ requirements onto unrelated generic code.
 | Crate | Description |
 |-------|-------------|
 | **hdf5** | HDF5 serialization compatible with ITensors.jl/ITensorMPS.jl file formats. |
-| **capi** | C FFI for language bindings (Julia, C, C++). Out of scope for this guide; see [Julia Bindings](julia-bindings.md). |
+| **capi** | C FFI for language bindings (Julia, C, C++). Paused and not a workspace member; out of scope for this guide, see [Julia Bindings](julia-bindings.md). |
 | **tensor4all-py** | PyO3 bindings for Python (prototype). Not a workspace member; see its `README.md`. |
 
 ## Which crate should I use?

@@ -4,9 +4,8 @@
 
 tensor4all-rs is a Rust workspace for tensor network methods: dynamic-rank tensors
 (`tensor4all-core`), tree tensor networks (`tensor4all-treetn`), tensor cross
-interpolation (`tensor4all-tensorci`, `tensor4all-quanticstci`), quantics
-transforms (`tensor4all-quanticstransform`), and a C FFI layer
-(`tensor4all-capi`) used by language bindings.
+interpolation (`tensor4all-tensorci`, `tensor4all-quanticstci`), and quantics
+transforms (`tensor4all-quanticstransform`).
 
 ## Key documentation
 
@@ -19,8 +18,6 @@ transforms (`tensor4all-quanticstransform`), and a C FFI layer
 - [Partitioned TreeTN guide](docs/book/src/guides/partitioned-treetn.md): eager subdomain masking, strict partition algebra, adaptive patching, adaptive patched interpolation of a function on a named tree through any `TreeInterpolator` engine (for example TreeTCI) with a driver-measured L2 error (certified where exhaustive, up to a calibrated, not proven, rounding model; estimated otherwise with the selected `L2Estimator` - the default residual TT, which starts from the patch corners and edges, or uniform Monte Carlo - and audited, otherwise acceptance-only) or the engine's sampled max-norm criterion, with an optional minimum patch size and capped-patch bound in generalized bits, reconstruction with a fixed global L2 tolerance, and level-coupled merge-refine QFT scheduling.
 - [QFT guide](docs/book/src/guides/qft.md): explicit multi-axis Fourier layouts and lazy patched Fourier transforms on a selected tree path (`tensor4all-quanticstransform`, optional `partitioned` feature); inverse calls reverse each axis; reconstruction bounds exclude operator construction error.
 - [Quantics TCI guide](docs/book/src/guides/quantics.md) and [TCI guide](docs/book/src/guides/tci.md).
-- [Julia bindings](docs/book/src/julia-bindings.md).
-- [C API design](docs/CAPI_DESIGN.md).
 - [Repository rules](AGENTS.md) and [contributing](CONTRIBUTING.md).
 - [Downstream usage skill](skills/use-tensor4all-rs/SKILL.md): crate selection, imports, layout, and first-try fixes.
 - [faer usage skill](https://github.com/tensor4all/faer/blob/main/skills/faer-usage/SKILL.md): the dense matrix library `colmat` (crate name, formerly `t4a-faer`; the library is a `faer` fork) behind `tensor4all-tensorbackend` on every platform: tenferro has one faer-backed CPU backend. tenferro's linear algebra and `tlinalg` call its gemm, LU, QR, SVD and eigendecomposition kernels. Read it when a matrix routine is needed directly instead of through the tensor wrappers, or before writing a kernel by hand. No version is pinned here; `Cargo.lock` is authoritative.

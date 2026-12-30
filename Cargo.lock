@@ -2498,20 +2498,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tensor4all-capi"
-version = "0.3.0"
-dependencies = [
- "libc",
- "num-complex 0.4.6",
- "num-rational",
- "paste",
- "tensor4all-core",
- "tensor4all-quanticstransform",
- "tensor4all-tensorbackend",
- "tensor4all-treetn",
-]
-
-[[package]]
 name = "tensor4all-core"
 version = "0.3.0"
 dependencies = [

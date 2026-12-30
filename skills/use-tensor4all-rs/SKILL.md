@@ -68,7 +68,6 @@ Match the goal to the crate. This is the leading decision — the rest follows.
 | Adaptive patched interpolation of a function on a named tree | `tensor4all-partitionedtreetn::adaptive_interpolation` + an engine (`tensor4all-treetci::TreeTciInterpolator`) |
 | Core Index / Tensor / contraction / SVD-QR-LU | `tensor4all-core` |
 | HDF5 I/O compatible with ITensors.jl | `tensor4all-hdf5` |
-| C FFI for language bindings | `tensor4all-capi` |
 
 For each crate's key types and entry points, read [`references/crates.md`](references/crates.md).
 
@@ -86,7 +85,7 @@ Only read source when the API doc is insufficient. For concrete task patterns (b
 
 These apply across crates and fail silently when ignored. Check them against every data-handling path.
 
-**Dense layout is column-major (Fortran order).** `IdxTensor::from_dense(indices, data)` and all flat buffers, `reshape`, the C API, and HDF5 use column-major: the **first listed index varies fastest**. Matches Julia / ITensors.jl. When feeding NumPy data, use `order="F"`.
+**Dense layout is column-major (Fortran order).** `IdxTensor::from_dense(indices, data)` and all flat buffers, `reshape`, and HDF5 use column-major: the **first listed index varies fastest**. Matches Julia / ITensors.jl. When feeding NumPy data, use `order="F"`.
 
 **Indexing is 0-indexed everywhere.** Rust sites and grid indices are **0-indexed**, unlike ITensors.jl / QuanticsTCI.jl (1-indexed); QuanticsTCI.jl scripts must subtract 1 from grid indices at the call boundary. This includes `tensor4all-quanticstci` (its callback receives 0-indexed grid indices as `&[usize]`), the low-level `tensor4all-tensorci::crossinterpolate2` (`0..local_dim`), and `tensor4all-partitionedtreetn::adaptive_interpolation::patched_interpolate` (full-domain 0-indexed pivots and patch coordinates).
 
@@ -159,8 +158,7 @@ the MPS facade returns the swept state.
 - Generated API dump: `target/api-dump/` (from `cargo xtask api-dump`; do not edit or commit).
 - User guide: `docs/book/src/` (mdBook); online `https://tensor4all.org/tensor4all-rs/`.
 - In a repository checkout, the developer entry point is `AGENTS.md`; durable repo rules are in `REPOSITORY_RULES.md`; shared agent rules live in the `tensor4all-agent-rules` repo.
-- Julia bindings: https://github.com/tensor4all/Tensor4all.jl (wraps `tensor4all-capi`).
-- Repository paths: design docs `docs/design/index.md`; plans `docs/plans/`; C API design `docs/CAPI_DESIGN.md`; provenance/citation `docs/PROVENANCE_AND_CITATION_POLICY.md`.
+- Repository paths: design docs `docs/design/index.md`; plans `docs/plans/`; provenance/citation `docs/PROVENANCE_AND_CITATION_POLICY.md`.
 
 For MPI interpolative patches, select one of `hataori-mpi` or
 `hataori-mpi-rsmpi-rt` and call `interpolate_patched_nd_mpi` with the

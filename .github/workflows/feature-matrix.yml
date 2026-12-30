@@ -47,7 +47,7 @@ jobs:
             apt: libhdf5-dev
             audit: true
             check: |
-              -p tensor4all-core -p tensor4all-tensorbackend -p tensor4all-simplett -p tensor4all-aci -p tensor4all-treetn -p tensor4all-treeaci -p tensor4all-treersi -p tensor4all-treetci -p tensor4all-tensorci -p tensor4all-interpolativeqtt -p tensor4all-quanticstci -p tensor4all-quanticstransform -p tensor4all-itensorlike -p tensor4all-partitionedtreetn -p tensor4all-capi --no-default-features --features tensor4all-quanticstransform/partitioned,tensor4all-quanticstransform/simplett-transforms,tensor4all-treetn/simplett-bridge,tensor4all-treersi/global-defaults
+              -p tensor4all-core -p tensor4all-tensorbackend -p tensor4all-simplett -p tensor4all-aci -p tensor4all-treetn -p tensor4all-treeaci -p tensor4all-treersi -p tensor4all-treetci -p tensor4all-tensorci -p tensor4all-interpolativeqtt -p tensor4all-quanticstci -p tensor4all-quanticstransform -p tensor4all-itensorlike -p tensor4all-partitionedtreetn --no-default-features --features tensor4all-quanticstransform/partitioned,tensor4all-quanticstransform/simplett-transforms,tensor4all-treetn/simplett-bridge,tensor4all-treersi/global-defaults
               -p tensor4all-hdf5 --no-default-features --features link
           - name: fourier-without-simplett
             apt: ""
