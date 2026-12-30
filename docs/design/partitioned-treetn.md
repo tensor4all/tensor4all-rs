@@ -475,12 +475,28 @@ order. Multiple external indices on one node are supported.
 The scalar truncation surface follows the ITensorMPS convention: `cutoff`
 bounds the discarded singular-value **weight** (sum of squared singular
 values). It is best effort for the final whole-network norm error;
-`max_bond_dim` is a hard cap and takes precedence over `cutoff`. No API claims
-a global relative-error bound.
+`max_bond_dim` is a hard cap and takes precedence over `cutoff`. No option
+promises a global relative error in advance.
+
+`truncate_adaptive_with_report_on_lanes` and
+`truncate_adaptive_with_report_on_session` measure the error afterwards. They
+return the partition of the function without the report, and a
+`PartitionTruncationReport` with one `PatchTruncation` per input patch. The
+numbers come from the singular values of the truncation sweep and from the patch
+norms that the budgets need, so they cost no factorization:
+
+- One sweep step discards singular values of the whole patch across one bond.
+  Their norm is the distance that the step adds, and the part that the cutoff
+  would have kept is the share of `max_bond_dim`.
+- Within a patch the bound is the sum over the steps. The root of the sum of
+  squares is not a bound, because the steps of different branches and the return
+  visits act on overlapping parts of the tree.
+- Over the patches the squares of the bounds add up, because the patches have
+  disjoint supports. A patch that the budget drops counts with its whole norm.
 
 A patch that a `max_bond_dim` cap truncated looks like a patch whose exact rank
-equals the cap: both arrive with bonds of that dimension and no discarded weight
-is exposed. `add_with_patching_with_report` and
+equals the cap: both arrive with bonds of that dimension.
+`add_with_patching_with_report` and
 `contract_adaptive_with_report` therefore return the partition together with a
 `PatchingReport`, one `PatchCapRecord` per returned patch with the patch's bond
 dimensions and a `cap_truncated` flag. The flag is set when a returned bond sits
@@ -494,10 +510,9 @@ patch-level, from the largest bond dimension on each side, not per bond.
 Answering it costs one further truncation of each patch that keeps a bond
 exactly at the cap, with the same threshold and no cap; a patch below the cap
 cannot have been capped and pays nothing, and the functions without
-`_with_report` never pay it. The discarded weight is not reported:
-`TreeTN::truncate` returns no singular values, so recomputing it would need a
-separate decomposition of the patch. The functions without `_with_report` keep
-their signature and return no report, so existing callers are unaffected.
+`_with_report` never pay it. These two reports do not hold the discarded norm
+yet. The functions without `_with_report` keep their signature and return no
+report, so existing callers are unaffected.
 
 `cutoff` is a direct discarded-weight threshold, not a re-labelled relative
 tolerance. The default is `cutoff = 1e-24`, the exact square of the superseded

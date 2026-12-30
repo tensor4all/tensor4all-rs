@@ -18,6 +18,7 @@ use tensor4all_core::{
 use tensor4all_treetn::{
     contraction::{self, ContractionMethod, ContractionOptions, ContractionTopology},
     FitOptions, PerAddCutoff, SiteIndexNetwork, SumEngine, TreeTN, TruncationOptions,
+    TruncationReport,
 };
 
 /// A TreeTN together with the projector defining its subdomain.
@@ -1328,14 +1329,97 @@ where
             );
         }
 
-        let original = self.data.clone();
-        let mut data = original.clone();
+        let mut data = self.data.clone();
         data.truncate_mut([center.clone()], options)
             .map_err(PartitionedTreeTNError::from)?;
-        ensure_same_tree_structure(&original, &data)?;
-        validate_data(&data)?;
-        validate_projector_against_data(&data, &self.projector)?;
-        self.data = rebuild_masked_tree(&data, &self.projector)?;
+        self.store_truncated_data(&data, None)
+    }
+
+    /// [`Self::truncate`] that also reports the norm it discarded.
+    ///
+    /// The truncated subdomain is the one of [`Self::truncate`]. The report
+    /// describes the TreeTN truncation of the stored network; masking the result
+    /// again on the projected sites removes rounding residue only. See
+    /// [`TruncationReport`] for the meaning of the numbers.
+    ///
+    /// # Arguments
+    ///
+    /// * `center` - Existing node that the network is truncated towards.
+    /// * `options` - SVD policy and maximum bond dimension.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] for a
+    /// patch with implicit-identity nodes, whose norm is not defined without the
+    /// dimensions of the implicit sites, and the errors of [`Self::truncate`]
+    /// for every other patch. The receiver is unchanged on error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::SubDomainTreeTN;
+    /// use tensor4all_treetn::{TreeTN, TruncationOptions};
+    ///
+    /// // The matrix diag(4, 3) has norm 5; a cap of 1 drops the singular value 3.
+    /// let (s0, s1, bond) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let left = IdxTensor::from_dense(vec![s0, bond.clone()], vec![1.0, 0.0, 0.0, 1.0])?;
+    /// let right = IdxTensor::from_dense(vec![bond, s1], vec![4.0, 0.0, 0.0, 3.0])?;
+    /// let tree = TreeTN::from_tensors(vec![left, right], vec![0usize, 1])?;
+    /// let mut patch = SubDomainTreeTN::from_treetn(tree)?;
+    ///
+    /// let report =
+    ///     patch.truncate_with_report(&0, TruncationOptions::default().with_max_bond_dim(1))?;
+    /// assert_eq!(patch.max_bond_dim(), 1);
+    /// assert!((report.relative_error_bound().by_max_bond_dim - 0.6).abs() < 1e-14);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn truncate_with_report(
+        &mut self,
+        center: &V,
+        options: TruncationOptions,
+    ) -> Result<TruncationReport<V>> {
+        self.validate_reported_truncation(center, &options, "truncate_with_report")?;
+        let (data, report) = self
+            .data
+            .clone()
+            .truncate_with_report([center.clone()], options)?;
+        self.store_truncated_data(&data, None)?;
+        Ok(report)
+    }
+
+    /// Validate the input of a truncation that reports its discarded norm.
+    fn validate_reported_truncation(
+        &self,
+        center: &V,
+        options: &TruncationOptions,
+        operation: &'static str,
+    ) -> Result<()> {
+        validate_truncation_options(options)?;
+        self.validate_invariants()?;
+        ensure_center(&self.data, center)?;
+        if self.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation,
+                reason: "the discarded norm of an implicit-identity patch needs explicit site dimensions; truncate without a report",
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate the truncated network, mask it again and store it.
+    fn store_truncated_data(
+        &mut self,
+        data: &TreeTN<IdxTensor, V>,
+        session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
+    ) -> Result<()> {
+        ensure_same_tree_structure(&self.data, data)?;
+        validate_data(data)?;
+        validate_projector_against_data(data, &self.projector)?;
+        self.data = match session {
+            Some(session) => rebuild_masked_tree_on_session(data, &self.projector, session)?,
+            None => rebuild_masked_tree(data, &self.projector)?,
+        };
         Ok(())
     }
 
@@ -1419,15 +1503,69 @@ where
             );
         }
 
-        let original = self.data.clone();
-        let mut data = original.clone();
+        let mut data = self.data.clone();
         data.truncate_mut_on_session([center.clone()], options, session)
             .map_err(PartitionedTreeTNError::from)?;
-        ensure_same_tree_structure(&original, &data)?;
-        validate_data(&data)?;
-        validate_projector_against_data(&data, &self.projector)?;
-        self.data = rebuild_masked_tree_on_session(&data, &self.projector, session)?;
-        Ok(())
+        self.store_truncated_data(&data, Some(session))
+    }
+
+    /// [`Self::truncate_on_session`] that also reports the norm it discarded.
+    ///
+    /// The truncated subdomain is the one of [`Self::truncate_on_session`], bit
+    /// for bit, and the report is the one of
+    /// [`TreeTN::truncate_with_report_on_session`]; see [`TruncationReport`] for
+    /// the meaning of the numbers.
+    ///
+    /// # Arguments
+    ///
+    /// * `center` - Existing node that the network is truncated towards.
+    /// * `options` - SVD policy and maximum bond dimension.
+    /// * `session` - Explicit session the numerics run on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] for a
+    /// patch with implicit-identity nodes, and the errors of
+    /// [`Self::truncate_on_session`] for every other patch. The receiver is
+    /// unchanged on error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::SubDomainTreeTN;
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+    /// use tensor4all_treetn::{TreeTN, TruncationOptions};
+    ///
+    /// // The matrix diag(4, 3) has rank 2: a cap of 2 cuts nothing.
+    /// let (s0, s1, bond) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let left = IdxTensor::from_dense(vec![s0, bond.clone()], vec![1.0, 0.0, 0.0, 1.0])?;
+    /// let right = IdxTensor::from_dense(vec![bond, s1], vec![4.0, 0.0, 0.0, 3.0])?;
+    /// let tree = TreeTN::from_tensors(vec![left, right], vec![0usize, 1])?;
+    /// let mut patch = SubDomainTreeTN::from_treetn(tree)?;
+    ///
+    /// let mut backend = CpuBackend::with_threads(1)?;
+    /// let mut session = Session::new(backend.engine_mut());
+    /// let options = TruncationOptions::default().with_max_bond_dim(2);
+    /// let report = patch.truncate_with_report_on_session(&0, options, &mut session)?;
+    /// assert_eq!(patch.max_bond_dim(), 2);
+    /// assert_eq!(report.error_bound().by_max_bond_dim, 0.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn truncate_with_report_on_session(
+        &mut self,
+        center: &V,
+        options: TruncationOptions,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<TruncationReport<V>> {
+        self.validate_reported_truncation(center, &options, "truncate_with_report_on_session")?;
+        let (data, report) = self.data.clone().truncate_with_report_on_session(
+            [center.clone()],
+            options,
+            session,
+        )?;
+        self.store_truncated_data(&data, Some(session))?;
+        Ok(report)
     }
 
     /// Contract two compatible subdomains at an explicit TreeTN center.

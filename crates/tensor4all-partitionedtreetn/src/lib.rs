@@ -55,9 +55,10 @@ pub use partitioned_tree_tn::{
     patch_distances_borrowed, patch_distances_borrowed_on_lanes, truncate_adaptive_on_lanes,
     truncate_adaptive_on_session, truncate_adaptive_with_budget_sites_on_lanes,
     truncate_adaptive_with_budget_sites_on_session, truncate_adaptive_with_reference_on_lanes,
+    truncate_adaptive_with_report_on_lanes, truncate_adaptive_with_report_on_session,
     ApproximateGroupSum, DerivationKind, DerivedRegion, DerivedTag, GroupSum, KeySet,
-    PartitionedContractionOptions, PartitionedSumOptions, PartitionedTreeTN,
-    AUTOMATIC_REFINEMENT_LIMIT, DEFAULT_GROUP_SUM_LIMIT_BYTES,
+    PartitionTruncationReport, PartitionedContractionOptions, PartitionedSumOptions,
+    PartitionedTreeTN, PatchTruncation, AUTOMATIC_REFINEMENT_LIMIT, DEFAULT_GROUP_SUM_LIMIT_BYTES,
 };
 pub use patching::{
     add_with_patching, add_with_patching_with_report, contract_adaptive,

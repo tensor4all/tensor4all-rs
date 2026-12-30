@@ -1151,6 +1151,7 @@ where
             max_bond_dim,
             context_name,
             &mut session,
+            None,
         )
     }
 
@@ -1284,6 +1285,7 @@ where
             max_bond_dim,
             context_name,
             &mut session,
+            None,
         )
     }
 

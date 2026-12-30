@@ -21,6 +21,7 @@ mod patch_distances;
 mod restrict;
 mod sum;
 mod summaries;
+mod truncation_report;
 mod warm_start;
 
 pub use derived::{DerivationKind, DerivedRegion, DerivedTag};
@@ -31,10 +32,12 @@ pub use lanes_patch_distances::patch_distances_borrowed_on_lanes;
 pub use lanes_truncate::{
     truncate_adaptive_on_lanes, truncate_adaptive_on_session,
     truncate_adaptive_with_budget_sites_on_lanes, truncate_adaptive_with_budget_sites_on_session,
-    truncate_adaptive_with_reference_on_lanes,
+    truncate_adaptive_with_reference_on_lanes, truncate_adaptive_with_report_on_lanes,
+    truncate_adaptive_with_report_on_session,
 };
 pub use patch_distances::{patch_distances_borrowed, KeySet};
 pub use sum::PartitionedSumOptions;
+pub use truncation_report::{PartitionTruncationReport, PatchTruncation};
 
 pub(crate) use coverage::{
     canonicalize_coverage, derive_contraction_coverage, disjoint_cover, ensure_covered,

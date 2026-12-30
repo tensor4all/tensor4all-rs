@@ -218,6 +218,104 @@ fn test_factorize_svd_rank3() {
     assert_tensors_approx_equal(&tensor, &reconstructed, 1e-10);
 }
 
+/// The discarded norm names what the policy drops and what the cap drops on top,
+/// on the eager, the context and the session route.
+fn assert_discarded_norm<T: TensorElement>(data: Vec<T>) {
+    use std::sync::Arc;
+    use tensor4all_core::factorize_on_session;
+    use tensor4all_tensorbackend::{
+        explicit::Session, CpuBackend, CpuExecutionContext, ExecutionContext,
+    };
+
+    let context = ExecutionContext::Cpu(Arc::new(CpuExecutionContext::from_backend(
+        CpuBackend::with_threads(1).unwrap(),
+    )));
+    let indices = vec![DynIndex::new_dyn(4), DynIndex::new_dyn(4)];
+    let left = [indices[0].clone()];
+    let in_context = IdxTensor::from_dense_in(&context, indices.clone(), data.clone()).unwrap();
+    let tensor = IdxTensor::from_dense(indices, data).unwrap();
+
+    // The singular values are 1, 0.5, 0.1 and 1e-4.
+    let (keep_all, cutoff) = (
+        SvdTruncationPolicy::new(0.0),
+        SvdTruncationPolicy::new(1e-2),
+    );
+    let two_smallest = 0.1_f64.hypot(1e-4);
+    let three_smallest = 0.5_f64.hypot(two_smallest);
+    let cases = [
+        (keep_all, None, 0.0, 0.0),
+        (cutoff, None, 1e-4, 0.0),
+        // The rank of the cutoff equals the cap.
+        (cutoff, Some(3), 1e-4, 0.0),
+        (keep_all, Some(2), two_smallest, two_smallest),
+        (cutoff, Some(2), two_smallest, 0.1),
+        (cutoff, Some(1), three_smallest, 0.5_f64.hypot(0.1)),
+    ];
+    for (policy, max_bond_dim, total, by_max_bond_dim) in cases {
+        for canonical in [Canonical::Left, Canonical::Right] {
+            let mut options = FactorizeOptions::svd()
+                .with_canonical(canonical)
+                .with_svd_policy(policy);
+            if let Some(cap) = max_bond_dim {
+                options = options.with_max_bond_dim(cap);
+            }
+            let on_session = {
+                let mut backend = CpuBackend::with_threads(1).unwrap();
+                let mut session = Session::new(backend.engine_mut());
+                factorize_on_session(&mut session, &tensor, &left, &options).unwrap()
+            };
+            let eager = factorize(&tensor, &left, &options).unwrap();
+            let scoped = in_context.factorize_in(&left, &options, &context).unwrap();
+            for (route, result) in [
+                ("eager", &eager),
+                ("context", &scoped),
+                ("session", &on_session),
+            ] {
+                let discarded = result.discarded_norm.unwrap();
+                assert!(
+                    (discarded.total - total).abs() < 1e-14
+                        && (discarded.by_max_bond_dim - by_max_bond_dim).abs() < 1e-14,
+                    "{route}, {policy:?}, cap {max_bond_dim:?}: {discarded:?}"
+                );
+            }
+            let kept = eager.left.contract_pair(&eager.right).unwrap();
+            let distance = tensor.sub(&kept).unwrap().norm().unwrap();
+            assert!((total - distance).abs() < 1e-14, "distance {distance}");
+        }
+    }
+}
+
+#[test]
+fn truncated_svd_reports_the_discarded_norm_and_the_share_of_the_cap() {
+    let singular_values = [1.0, 0.5, 0.1, 1e-4];
+    let mut real = vec![0.0_f64; 16];
+    let mut complex = vec![Complex64::new(0.0, 0.0); 16];
+    for (k, value) in singular_values.into_iter().enumerate() {
+        real[5 * k] = value;
+        complex[5 * k] = Complex64::from_polar(value, 0.7 * (k + 1) as f64);
+    }
+    assert_discarded_norm(real);
+    assert_discarded_norm(complex);
+}
+
+/// Only a truncated SVD knows what it discarded.
+#[test]
+fn other_factorizations_report_no_discarded_norm() {
+    let tensor = create_test_matrix();
+    let left = [tensor.indices()[0].clone()];
+    for options in [
+        FactorizeOptions::qr(),
+        FactorizeOptions::lu(),
+        FactorizeOptions::ci(),
+        FactorizeOptions::rsvd(1),
+    ] {
+        let result = factorize(&tensor, &left, &options).unwrap();
+        assert!(result.discarded_norm.is_none(), "{:?}", options.alg);
+    }
+    let full = factorize_full_rank(&tensor, &left, FactorizeAlg::SVD, Canonical::Left).unwrap();
+    assert!(full.discarded_norm.is_none());
+}
+
 #[test]
 fn factorize_auto_matches_explicit_svd_for_all_policies_and_shapes() {
     let policies = [

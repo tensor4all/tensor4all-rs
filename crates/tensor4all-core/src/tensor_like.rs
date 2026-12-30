@@ -16,7 +16,7 @@ use crate::any_scalar::AnyScalar;
 use crate::index_like::IndexLike;
 use crate::tensor_index::{TensorErrorType, TensorIndex};
 use crate::truncation::{
-    validate_svd_truncation_options, SvdTruncationOptionsError, SvdTruncationPolicy,
+    validate_svd_truncation_options, DiscardedNorm, SvdTruncationOptionsError, SvdTruncationPolicy,
 };
 use crate::TensorElement;
 use std::collections::HashSet;
@@ -553,6 +553,13 @@ pub struct FactorizeResult<T: TensorIndex> {
     /// with a dimension-one bond and an exactly zero product. The selected
     /// canonical factor keeps its unit diagonal; the other factor is zero.
     pub rank: usize,
+    /// Norm that a truncated SVD discarded, from the singular values it dropped.
+    ///
+    /// `None` for every other algorithm, for a full-rank SVD, for a rank chosen
+    /// by the caller, and for the Gram-matrix route of
+    /// [`TensorFactorizationLike::factorize_auto`]: it takes square roots of
+    /// eigenvalues, so its small singular values are rounding noise.
+    pub discarded_norm: Option<DiscardedNorm>,
     #[cfg(feature = "global-defaults")]
     incremental_qr_state: Option<IncrementalQrState>,
 }
@@ -576,8 +583,9 @@ impl<T: TensorIndex> FactorizeResult<T> {
     /// * `rank` - Number of columns in the factorization.
     ///
     /// # Returns
-    /// A factorization result suitable for public factorization APIs. Native
-    /// incremental QR callers attach their private update state afterward.
+    /// A factorization result suitable for public factorization APIs, with
+    /// `discarded_norm` unset. Native incremental QR callers attach their
+    /// private update state afterward.
     ///
     /// # Examples
     ///
@@ -604,6 +612,7 @@ impl<T: TensorIndex> FactorizeResult<T> {
             bond_index,
             singular_values,
             rank,
+            discarded_norm: None,
             #[cfg(feature = "global-defaults")]
             incremental_qr_state: None,
         }

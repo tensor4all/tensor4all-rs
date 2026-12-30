@@ -57,5 +57,6 @@ mod tdvp;
 mod tensor_like;
 mod treetn_operation_error;
 mod truncate_validation;
+mod truncation_report;
 mod unfuse;
 mod vector_space;
