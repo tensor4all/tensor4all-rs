@@ -141,3 +141,39 @@ interval, the same validity gates, the same primary case and thresholds. The
 non-regression gate now covers the other 203 product cases, with the same 5 % floor for
 the new ones. The correctness gate applies to the new candidate and includes the new
 tests of single-point groups.
+
+## Result of the amended run
+
+**Decision: promoted.** All validity gates and all other gates pass. The run is
+complete: 120 processes, each with one record before and one after it, and 14400
+samples, nothing repeated or dropped. Full results:
+[`results.md`](../experiments/issue-1962-shared-prefixes/results.md), with the rows in
+[`results.csv`](../experiments/issue-1962-shared-prefixes/results.csv) and the raw log in
+[`run.log.gz`](../experiments/issue-1962-shared-prefixes/run.log.gz).
+
+**Primary result.** Binary tree, bond 128, 1 thread, flat, one batch: 1.88 times
+faster, 95 % interval 1.81–1.97 (required: lower end at least 1.3, width at most 20 %
+of the ratio; measured width 8 %).
+
+**Non-regression.** None of the other 203 product cases is slower beyond the 5 % floor.
+The 48 added cases have ratios of 0.98–1.04; the lowest upper end is 1.00.
+
+**Validity.** At most 0.17 CPU busy on cores 0–7 and a machine load of at most 3.13;
+governor and boost unchanged. Control ratios: geometric mean 0.99, range 0.96–1.02.
+Values agree to 2.9e-15 of max |f|.
+
+**Limitations.**
+
+- Default flat calls do not gain (ratios 1.00–1.02 on the comb and binary trees): their
+  internal batches are too small to share prefixes. Flat calls gain from about 256
+  points per batch, clearly from about 1000, and at bond 16 at most 2 % at any batch size.
+- Nine cases are not resolved and support no claim: the comb at bond 64 and the binary
+  tree at bond 16, both on 1 thread with one batch; the binary tree at bond 128 on 4
+  threads with 4, 16, 64 and 256 points per batch; the hub at bond 16 on 4 threads (both calls); and
+  one added case, dimension 64 at bond 64 on 1 thread with one batch (0.99, interval
+  0.89–1.15).
+- The four binary cases at bond 128 have ratios of 1.00–1.02 but intervals up to 2.3,
+  because two of the ten candidate processes ran small batches up to 3.6 times faster.
+  The reference evaluator was faster in the same two processes, so this is not a gain of
+  the change. Its cause is not known.
+- One machine, `Complex64` and one GEMM backend. Frequencies were not fixed.
