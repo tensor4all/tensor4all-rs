@@ -148,6 +148,37 @@ fn contract_treetn_to_vector(
     result
 }
 
+/// Apply a linear operator to the basis state `|x>` and return the output
+/// vector in big-endian site order.
+fn apply_basis_state(op: &LinearOperator<IdxTensor, usize>, r: usize, x: usize) -> Vec<Complex64> {
+    let mps = create_product_state_mps(x, r);
+    let (treetn, site_indices) = tensortrain_to_treetn(&mps);
+
+    let mut treetn_remapped = treetn;
+    for i in 0..r {
+        let op_input = op
+            .get_input_mapping(&i)
+            .expect("Missing input mapping")
+            .true_index
+            .clone();
+        treetn_remapped = treetn_remapped
+            .replaceind(&site_indices[i], &op_input)
+            .expect("Failed to replace index");
+    }
+
+    let result_treetn = apply_linear_operator(op, &treetn_remapped, ApplyOptions::naive())
+        .expect("Failed to apply operator");
+    let output_indices: Vec<DynIndex> = (0..r)
+        .map(|i| {
+            op.get_output_mapping(&i)
+                .expect("Missing output mapping")
+                .true_index
+                .clone()
+        })
+        .collect();
+    contract_treetn_to_vector(&result_treetn, &output_indices)
+}
+
 /// Evaluate a SimpleTensorTrain at all indices (brute force).
 ///
 /// Returns a vector of length 2^R representing f[x] for x = 0, 1, ..., 2^R - 1.
@@ -408,32 +439,7 @@ fn test_dense_matrix_helper_matches_basis_application_for_flip() {
     let matrix = apply_operator_to_dense_matrix(&op, r, r);
 
     for x in 0..n {
-        let mps = create_product_state_mps(x, r);
-        let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-        let mut treetn_remapped = treetn;
-        for i in 0..r {
-            let op_input = op
-                .get_input_mapping(&i)
-                .expect("Missing input mapping")
-                .true_index
-                .clone();
-            treetn_remapped = treetn_remapped
-                .replaceind(&site_indices[i], &op_input)
-                .expect("Failed to replace index");
-        }
-
-        let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-            .expect("Failed to apply operator");
-        let output_indices: Vec<DynIndex> = (0..r)
-            .map(|i| {
-                op.get_output_mapping(&i)
-                    .expect("Missing output mapping")
-                    .true_index
-                    .clone()
-            })
-            .collect();
-        let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+        let result_vec = apply_basis_state(&op, r, x);
 
         for y in 0..n {
             assert!(
@@ -628,38 +634,7 @@ fn test_shift_numerical_correctness() {
 
         // Test on a few product states
         for x in [0usize, 1, 5, 15] {
-            let mps = create_product_state_mps(x, r);
-            let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-            // Remap site indices
-            let mut treetn_remapped = treetn;
-            for i in 0..r {
-                let op_input = op
-                    .get_input_mapping(&i)
-                    .expect("Missing input mapping")
-                    .true_index
-                    .clone();
-                treetn_remapped = treetn_remapped
-                    .replaceind(&site_indices[i], &op_input)
-                    .expect("Failed to replace index");
-            }
-
-            // Apply operator
-            let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-                .expect("Failed to apply operator");
-
-            // Get output indices
-            let output_indices: Vec<DynIndex> = (0..r)
-                .map(|i| {
-                    op.get_output_mapping(&i)
-                        .expect("Missing output mapping")
-                        .true_index
-                        .clone()
-                })
-                .collect();
-
-            // Contract result
-            let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+            let result_vec = apply_basis_state(&op, r, x);
 
             // Expected: shift_offset(x) maps |x⟩ to |x + offset mod n⟩
             // Since operator computes f(x) = g(x + offset), if input is δ_x,
@@ -705,38 +680,7 @@ fn test_fourier_numerical_correctness() {
     let expected_magnitude = 1.0 / ((1 << r) as f64).sqrt();
 
     // Test on |0⟩ state: F|0⟩ = (1/√N) Σ_k |k⟩ (uniform superposition)
-    let mps = create_product_state_mps(0, r);
-    let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-    // Remap site indices
-    let mut treetn_remapped = treetn;
-    for i in 0..r {
-        let op_input = op
-            .get_input_mapping(&i)
-            .expect("Missing input mapping")
-            .true_index
-            .clone();
-        treetn_remapped = treetn_remapped
-            .replaceind(&site_indices[i], &op_input)
-            .expect("Failed to replace index");
-    }
-
-    // Apply operator
-    let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-        .expect("Failed to apply operator");
-
-    // Get output indices
-    let output_indices: Vec<DynIndex> = (0..r)
-        .map(|i| {
-            op.get_output_mapping(&i)
-                .expect("Missing output mapping")
-                .true_index
-                .clone()
-        })
-        .collect();
-
-    // Contract result
-    let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+    let result_vec = apply_basis_state(&op, r, 0);
 
     // For |0⟩ input, all output components should have equal magnitude 1/√N
     let n = 1 << r;
@@ -811,38 +755,7 @@ fn test_flip_all_values() {
     let op = flip_operator(r, BoundaryCondition::Periodic).expect("Failed to create flip operator");
 
     for x in 0..n {
-        let mps = create_product_state_mps(x, r);
-        let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-        // Remap site indices
-        let mut treetn_remapped = treetn;
-        for i in 0..r {
-            let op_input = op
-                .get_input_mapping(&i)
-                .expect("Missing input mapping")
-                .true_index
-                .clone();
-            treetn_remapped = treetn_remapped
-                .replaceind(&site_indices[i], &op_input)
-                .expect("Failed to replace index");
-        }
-
-        // Apply operator
-        let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-            .expect("Failed to apply operator");
-
-        // Get output indices
-        let output_indices: Vec<DynIndex> = (0..r)
-            .map(|i| {
-                op.get_output_mapping(&i)
-                    .expect("Missing output mapping")
-                    .true_index
-                    .clone()
-            })
-            .collect();
-
-        // Contract result
-        let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+        let result_vec = apply_basis_state(&op, r, x);
 
         // Expected: flip(x) = 2^R - x mod 2^R
         // flip(0) = 0, flip(1) = 7, flip(2) = 6, ..., flip(7) = 1
@@ -894,38 +807,7 @@ fn test_shift_all_values() {
         eprintln!("Testing offset = {}", offset);
 
         for x in 0..n {
-            let mps = create_product_state_mps(x, r);
-            let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-            // Remap site indices
-            let mut treetn_remapped = treetn;
-            for i in 0..r {
-                let op_input = op
-                    .get_input_mapping(&i)
-                    .expect("Missing input mapping")
-                    .true_index
-                    .clone();
-                treetn_remapped = treetn_remapped
-                    .replaceind(&site_indices[i], &op_input)
-                    .expect("Failed to replace index");
-            }
-
-            // Apply operator
-            let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-                .expect("Failed to apply operator");
-
-            // Get output indices
-            let output_indices: Vec<DynIndex> = (0..r)
-                .map(|i| {
-                    op.get_output_mapping(&i)
-                        .expect("Missing output mapping")
-                        .true_index
-                        .clone()
-                })
-                .collect();
-
-            // Contract result
-            let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+            let result_vec = apply_basis_state(&op, r, x);
 
             // Expected: shift_offset(x) = x + offset mod n
             let expected_x = ((x as i64 + offset).rem_euclid(n as i64)) as usize;
@@ -978,38 +860,7 @@ fn test_fourier_unitarity_all_basis_states() {
     let expected_magnitude = 1.0 / (n as f64).sqrt();
 
     for x in 0..n {
-        let mps = create_product_state_mps(x, r);
-        let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-        // Remap site indices
-        let mut treetn_remapped = treetn;
-        for i in 0..r {
-            let op_input = op
-                .get_input_mapping(&i)
-                .expect("Missing input mapping")
-                .true_index
-                .clone();
-            treetn_remapped = treetn_remapped
-                .replaceind(&site_indices[i], &op_input)
-                .expect("Failed to replace index");
-        }
-
-        // Apply operator
-        let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-            .expect("Failed to apply operator");
-
-        // Get output indices
-        let output_indices: Vec<DynIndex> = (0..r)
-            .map(|i| {
-                op.get_output_mapping(&i)
-                    .expect("Missing output mapping")
-                    .true_index
-                    .clone()
-            })
-            .collect();
-
-        // Contract result
-        let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+        let result_vec = apply_basis_state(&op, r, x);
 
         eprintln!("F|{}⟩:", x);
 
@@ -1058,38 +909,7 @@ fn test_fourier_inverse_application() {
 
     // Test on |0⟩: F^{-1}|0⟩ should give uniform superposition (same as F|0⟩)
     let x = 0;
-    let mps = create_product_state_mps(x, r);
-    let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-    // Apply inverse Fourier
-    let mut treetn_inv = treetn;
-    for i in 0..r {
-        let op_input = inverse_op
-            .get_input_mapping(&i)
-            .expect("Missing input mapping")
-            .true_index
-            .clone();
-        treetn_inv = treetn_inv
-            .replaceind(&site_indices[i], &op_input)
-            .expect("Failed to replace index");
-    }
-
-    let result_inv = apply_linear_operator(&inverse_op, &treetn_inv, ApplyOptions::naive())
-        .expect("Failed to apply inverse Fourier");
-
-    // Get output indices
-    let output_indices: Vec<DynIndex> = (0..r)
-        .map(|i| {
-            inverse_op
-                .get_output_mapping(&i)
-                .expect("Missing output mapping")
-                .true_index
-                .clone()
-        })
-        .collect();
-
-    // Contract result
-    let result_vec = contract_treetn_to_vector(&result_inv, &output_indices);
+    let result_vec = apply_basis_state(&inverse_op, r, x);
 
     eprintln!("F^{{-1}}|0⟩:");
     let expected_magnitude = 1.0 / (n as f64).sqrt();
@@ -1285,38 +1105,7 @@ fn test_shift_open_boundary() {
         let op = shift_operator(r, offset, BoundaryCondition::Open)
             .expect("Failed to create shift operator");
 
-        let mps = create_product_state_mps(x, r);
-        let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-        // Remap site indices
-        let mut treetn_remapped = treetn;
-        for i in 0..r {
-            let op_input = op
-                .get_input_mapping(&i)
-                .expect("Missing input mapping")
-                .true_index
-                .clone();
-            treetn_remapped = treetn_remapped
-                .replaceind(&site_indices[i], &op_input)
-                .expect("Failed to replace index");
-        }
-
-        // Apply operator
-        let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-            .expect("Failed to apply operator");
-
-        // Get output indices
-        let output_indices: Vec<DynIndex> = (0..r)
-            .map(|i| {
-                op.get_output_mapping(&i)
-                    .expect("Missing output mapping")
-                    .true_index
-                    .clone()
-            })
-            .collect();
-
-        // Contract result
-        let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+        let result_vec = apply_basis_state(&op, r, x);
 
         match expected {
             Some(expected_x) => {
@@ -1399,38 +1188,7 @@ fn test_flip_open_boundary() {
     let op = flip_operator(r, BoundaryCondition::Open).expect("Failed to create flip operator");
 
     for x in 0..n {
-        let mps = create_product_state_mps(x, r);
-        let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-        // Remap site indices
-        let mut treetn_remapped = treetn;
-        for i in 0..r {
-            let op_input = op
-                .get_input_mapping(&i)
-                .expect("Missing input mapping")
-                .true_index
-                .clone();
-            treetn_remapped = treetn_remapped
-                .replaceind(&site_indices[i], &op_input)
-                .expect("Failed to replace index");
-        }
-
-        // Apply operator
-        let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-            .expect("Failed to apply operator");
-
-        // Get output indices
-        let output_indices: Vec<DynIndex> = (0..r)
-            .map(|i| {
-                op.get_output_mapping(&i)
-                    .expect("Missing output mapping")
-                    .true_index
-                    .clone()
-            })
-            .collect();
-
-        // Contract result
-        let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+        let result_vec = apply_basis_state(&op, r, x);
 
         // With Open BC:
         // - flip(0) = 2^R overflows -> zero vector (all coefficients zero)
@@ -1500,38 +1258,7 @@ fn test_phase_rotation_all_values() {
     let op = phase_rotation_operator(r, theta).expect("Failed to create phase rotation operator");
 
     for x in 0..n {
-        let mps = create_product_state_mps(x, r);
-        let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-        // Remap site indices
-        let mut treetn_remapped = treetn;
-        for i in 0..r {
-            let op_input = op
-                .get_input_mapping(&i)
-                .expect("Missing input mapping")
-                .true_index
-                .clone();
-            treetn_remapped = treetn_remapped
-                .replaceind(&site_indices[i], &op_input)
-                .expect("Failed to replace index");
-        }
-
-        // Apply operator
-        let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-            .expect("Failed to apply operator");
-
-        // Get output indices
-        let output_indices: Vec<DynIndex> = (0..r)
-            .map(|i| {
-                op.get_output_mapping(&i)
-                    .expect("Missing output mapping")
-                    .true_index
-                    .clone()
-            })
-            .collect();
-
-        // Contract result
-        let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+        let result_vec = apply_basis_state(&op, r, x);
 
         // Expected: |x⟩ -> exp(i*θ*x) * |x⟩
         let expected_phase = Complex64::new((theta * x as f64).cos(), (theta * x as f64).sin());
@@ -1581,38 +1308,7 @@ fn test_phase_rotation_zero_theta() {
     let op = phase_rotation_operator(r, theta).expect("Failed to create phase rotation operator");
 
     for x in 0..n {
-        let mps = create_product_state_mps(x, r);
-        let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-        // Remap site indices
-        let mut treetn_remapped = treetn;
-        for i in 0..r {
-            let op_input = op
-                .get_input_mapping(&i)
-                .expect("Missing input mapping")
-                .true_index
-                .clone();
-            treetn_remapped = treetn_remapped
-                .replaceind(&site_indices[i], &op_input)
-                .expect("Failed to replace index");
-        }
-
-        // Apply operator
-        let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-            .expect("Failed to apply operator");
-
-        // Get output indices
-        let output_indices: Vec<DynIndex> = (0..r)
-            .map(|i| {
-                op.get_output_mapping(&i)
-                    .expect("Missing output mapping")
-                    .true_index
-                    .clone()
-            })
-            .collect();
-
-        // Contract result
-        let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+        let result_vec = apply_basis_state(&op, r, x);
 
         // With θ=0, should be identity: |x⟩ -> |x⟩
         for y in 0..n {
@@ -1654,34 +1350,7 @@ fn test_phase_rotation_two_pi() {
     let op = phase_rotation_operator(r, theta).expect("Failed to create phase rotation operator");
 
     for x in 0..n {
-        let mps = create_product_state_mps(x, r);
-        let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-        let mut treetn_remapped = treetn;
-        for i in 0..r {
-            let op_input = op
-                .get_input_mapping(&i)
-                .expect("Missing input mapping")
-                .true_index
-                .clone();
-            treetn_remapped = treetn_remapped
-                .replaceind(&site_indices[i], &op_input)
-                .expect("Failed to replace index");
-        }
-
-        let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-            .expect("Failed to apply operator");
-
-        let output_indices: Vec<DynIndex> = (0..r)
-            .map(|i| {
-                op.get_output_mapping(&i)
-                    .expect("Missing output mapping")
-                    .true_index
-                    .clone()
-            })
-            .collect();
-
-        let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+        let result_vec = apply_basis_state(&op, r, x);
 
         // exp(i*2π*x) = 1 for all integer x
         for y in 0..n {
@@ -1748,38 +1417,7 @@ fn test_cumsum_all_values() {
     let op = cumsum_operator(r).expect("Failed to create cumsum operator");
 
     for x in 0..n {
-        let mps = create_product_state_mps(x, r);
-        let (treetn, site_indices) = tensortrain_to_treetn(&mps);
-
-        // Remap site indices
-        let mut treetn_remapped = treetn;
-        for i in 0..r {
-            let op_input = op
-                .get_input_mapping(&i)
-                .expect("Missing input mapping")
-                .true_index
-                .clone();
-            treetn_remapped = treetn_remapped
-                .replaceind(&site_indices[i], &op_input)
-                .expect("Failed to replace index");
-        }
-
-        // Apply operator
-        let result_treetn = apply_linear_operator(&op, &treetn_remapped, ApplyOptions::naive())
-            .expect("Failed to apply operator");
-
-        // Get output indices
-        let output_indices: Vec<DynIndex> = (0..r)
-            .map(|i| {
-                op.get_output_mapping(&i)
-                    .expect("Missing output mapping")
-                    .true_index
-                    .clone()
-            })
-            .collect();
-
-        // Contract result
-        let result_vec = contract_treetn_to_vector(&result_treetn, &output_indices);
+        let result_vec = apply_basis_state(&op, r, x);
 
         eprintln!("cumsum(|{}⟩):", x);
 

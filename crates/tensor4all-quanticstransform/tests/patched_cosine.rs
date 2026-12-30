@@ -3,10 +3,9 @@
 //! invariance and rejection of non-`f64` states.
 #[path = "patched_cosine/heavy_slow.rs"]
 mod heavy_slow;
-mod support;
 
+use crate::support::*;
 use num_complex::Complex64;
-use support::*;
 use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_quanticstransform::{
     patched_cosine_transform_uniform, patched_cosine_transform_uniform_on_lanes,

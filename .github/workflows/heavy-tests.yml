@@ -55,7 +55,7 @@ jobs:
         # The certified R = 20 interleaved case stays (18 s on CI, #1977 item 1).
         run: >-
           python3 scripts/ci-build-diagnostics.py --test-limit-seconds 30
-          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier heavy_slow::uniform_sequential_agrees_with_fused_two_and_three_axes_with_and_without_spectators=patched Fourier sequential-vs-fused parity on 2/3 axes and spectators (30.53 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-quanticstransform::integration patched_fourier::heavy_slow::uniform_sequential_agrees_with_fused_two_and_three_axes_with_and_without_spectators=patched Fourier sequential-vs-fused parity on 2/3 axes and spectators (30.53 s on EPYC 7763)'
           heavy --
           cargo nextest run --locked --cargo-profile ci --workspace
           --run-ignored ignored-only -E 'test(/(^|::)heavy_/)'

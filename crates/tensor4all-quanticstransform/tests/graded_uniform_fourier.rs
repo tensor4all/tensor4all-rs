@@ -4,7 +4,6 @@
 
 #[path = "graded_uniform_fourier/heavy_slow.rs"]
 mod heavy_slow;
-mod support;
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -24,7 +23,7 @@ use tensor4all_quanticstransform::{
 use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_treetn::{TreeTN, TruncationOptions};
 
-use support::graded_periodic_regions;
+use crate::support::graded_periodic_regions;
 
 fn uniform_regions(depth: usize) -> Vec<OutputRegion> {
     (0..(1usize << depth))
