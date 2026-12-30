@@ -96,3 +96,34 @@ the change is not promoted. It is promoted only if all gates pass.
 ## Result of the registered run
 
 The first run ([`superseded-run/`](../experiments/issue-1962-shared-prefixes/superseded-run/results.md)) is kept but is not evidence: its log has one load record per pair of processes, so the per-process gates are not evidenced for every process. A complete new run under the same registration supersedes it.
+
+**Decision: promoted.** In the new run all validity gates and all other gates pass. It is
+complete: 80 processes, each with one record before and one after it, and 11520 samples,
+nothing repeated or dropped. Full results:
+[`results.md`](../experiments/issue-1962-shared-prefixes/results.md), with the rows in
+[`results.csv`](../experiments/issue-1962-shared-prefixes/results.csv) and the raw log in
+[`run.log.gz`](../experiments/issue-1962-shared-prefixes/run.log.gz).
+
+**Primary result.** Binary tree, bond 128, 1 thread, flat, one batch: 1.85 times
+faster, 95 % interval 1.76–1.94 (required: lower end at least 1.3, width at most 20 %
+of the ratio; measured width 10 %).
+
+**Validity.** At most 0.73 CPU busy on cores 0–7 and a machine load of at most 5.53;
+governor and boost unchanged. Control ratios: geometric mean 1.01, range 0.98–1.06.
+Values agree to 2.9e-15 of max |f|. None of the other 155 product cases is slower
+beyond the 5 % floor.
+
+**Limitations.**
+
+- Other activity on the machine raised the load to 3.5–5.5 for about ten minutes in
+  rounds 4 and 5. This is within the registered limits, and those rounds are included.
+- Default flat calls do not gain (ratios 0.97–1.02 on the comb and binary trees): their
+  internal batches are too small to share prefixes. Flat calls gain from about 256
+  points per batch, clearly from about 1000, and at bond 16 at most 3 % at any batch size.
+- Six flat cases at default or small batches, five of them on the comb, have ratios of
+  0.98–0.99 with an interval entirely below 1.
+- Four cases are not resolved, among them the binary tree at bond 64 on 1 thread with
+  one batch (1.23, interval 1.07–1.35). They support no claim.
+- On the hub, where no prefix is shared, no cost is visible, but bond 16 on 4 threads
+  with default options is not resolved (1.00, interval 0.82–1.08).
+- One machine, `Complex64` and one GEMM backend. Frequencies were not fixed.
