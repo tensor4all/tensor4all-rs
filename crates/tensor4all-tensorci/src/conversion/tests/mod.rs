@@ -1,3 +1,4 @@
+use super::max_site_tensor_abs;
 use crate::{crossinterpolate2, TCI2Options, TensorCI2, TensorCI2FromTensorTrainOptions};
 use num_complex::Complex64;
 use tensor4all_core::MultiIndex;
@@ -265,4 +266,15 @@ fn test_converted_tensorci2_rebuilds_from_its_pivots() {
             "max_iter={max_iter}: max abs error {max_err}"
         );
     }
+}
+
+#[test]
+fn conversion_max_site_abs_uses_stable_complex_subnormal_value() {
+    use num_complex::Complex32;
+
+    let value = Complex32::new(2.3e-23, 2.3e-23);
+    let tensor = tensor3_from_data(vec![value], 1, 1, 1).unwrap();
+    let expected = (value.re as f64).hypot(value.im as f64);
+
+    assert_eq!(max_site_tensor_abs(&[tensor]), expected);
 }

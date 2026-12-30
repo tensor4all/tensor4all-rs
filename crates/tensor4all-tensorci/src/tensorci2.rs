@@ -1224,7 +1224,7 @@ where
                 full_idx.extend_from_slice(j_multi);
                 let val = f(&full_idx);
                 pi[[i, j]] = val;
-                let abs_val = f64::sqrt(Scalar::abs_sq(val));
+                let abs_val = val.abs_val_from_sq(Scalar::abs_sq(val));
                 if abs_val > self.max_sample_value {
                     self.max_sample_value = abs_val;
                 }
@@ -1723,7 +1723,8 @@ where
                     let mut full_idx = i_multi.clone();
                     full_idx.push(local);
                     full_idx.extend(j_multi.iter().copied());
-                    max_sample = max_sample.max(Scalar::abs_sq(f(&full_idx)).sqrt());
+                    let value = f(&full_idx);
+                    max_sample = max_sample.max(value.abs_val_from_sq(Scalar::abs_sq(value)));
                 }
             }
         }
@@ -2076,7 +2077,7 @@ where
     // Initialize max_sample_value
     for pivot in &pivots {
         let value = f(pivot);
-        let abs_val = f64::sqrt(Scalar::abs_sq(value));
+        let abs_val = value.abs_val_from_sq(Scalar::abs_sq(value));
         if abs_val > tci.max_sample_value {
             tci.max_sample_value = abs_val;
         }
@@ -2782,7 +2783,7 @@ fn seed_positions(
 }
 
 fn update_max_sample_value<T: Scalar + TTScalar>(tci: &mut TensorCI2<T>, value: T) {
-    let abs_val = f64::sqrt(Scalar::abs_sq(value));
+    let abs_val = value.abs_val_from_sq(Scalar::abs_sq(value));
     if abs_val > tci.max_sample_value {
         tci.max_sample_value = abs_val;
     }
@@ -2896,7 +2897,7 @@ where
             out[out_idx] = value;
             cache_ref.insert((row, col), value);
 
-            let abs_val = f64::sqrt(Scalar::abs_sq(value));
+            let abs_val = value.abs_val_from_sq(Scalar::abs_sq(value));
             if abs_val > self.sampled_max.get() {
                 self.sampled_max.set(abs_val);
             }

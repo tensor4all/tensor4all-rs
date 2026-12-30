@@ -22,6 +22,7 @@
 use anyhow::{ensure, Context, Result};
 use num_complex::{Complex32, Complex64};
 use num_traits::{One, Zero};
+use std::cmp::Ordering;
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
 use tenferro::{DType, Tensor, TensorScalar, TypedTensor};
@@ -1657,6 +1658,7 @@ fn transpose_blocked<T: Clone, const TRACK_DROPS: bool>(m: &Matrix<T>) -> Matrix
 /// assert_eq!(col, 1);
 /// assert_eq!(val, 9.0);
 /// ```
+#[inline]
 pub fn submatrix_argmax<T: MatrixScalar>(
     a: &Matrix<T>,
     rows: std::ops::Range<usize>,
@@ -1680,8 +1682,9 @@ pub fn submatrix_argmax<T: MatrixScalar>(
     let col_end = cols.end;
 
     for c in col_start..col_end {
-        let col_start_offset = row_start + a.nrows * c;
-        for (offset, r) in (col_start_offset..).zip(row_start..row_end) {
+        let col_offset = a.nrows * c;
+        for r in row_start..row_end {
+            let offset = col_offset + r;
             // SAFETY: row and column loops stay within the checked ranges.
             let value = unsafe { *data.get_unchecked(offset) };
             let val: f64 = value.matrix_abs_sq();
@@ -1693,9 +1696,47 @@ pub fn submatrix_argmax<T: MatrixScalar>(
         }
     }
 
+    if !max_val.is_finite() || max_val < f64::MIN_POSITIVE {
+        return submatrix_argmax_extreme(a, &rows, &cols);
+    }
+
     let max_offset = max_row + a.nrows * max_col;
     // SAFETY: max_row/max_col were selected from the checked ranges.
     (max_row, max_col, unsafe { *data.get_unchecked(max_offset) })
+}
+
+#[cold]
+#[inline(never)]
+fn submatrix_argmax_extreme<T: MatrixScalar>(
+    a: &Matrix<T>,
+    rows: &std::ops::Range<usize>,
+    cols: &std::ops::Range<usize>,
+) -> (usize, usize, T) {
+    let data = a.as_col_major_slice();
+    let first_offset = rows.start + a.nrows * cols.start;
+    // SAFETY: the public entry checked the non-empty ranges against the matrix.
+    let first = unsafe { *data.get_unchecked(first_offset) };
+    let mut stable_value = first;
+    let mut stable_sq = first.matrix_abs_sq();
+    let mut stable_row = rows.start;
+    let mut stable_col = cols.start;
+    for c in cols.start..cols.end {
+        let col_offset = a.nrows * c;
+        for r in rows.start..rows.end {
+            let offset = col_offset + r;
+            // SAFETY: the public entry checked these ranges against the matrix.
+            let value = unsafe { *data.get_unchecked(offset) };
+            let value_sq = value.matrix_abs_sq();
+            if value.matrix_abs_sq_is_greater(value_sq, stable_value, stable_sq, f64::MIN_POSITIVE)
+            {
+                stable_value = value;
+                stable_sq = value_sq;
+                stable_row = r;
+                stable_col = c;
+            }
+        }
+    }
+    (stable_row, stable_col, stable_value)
 }
 
 /// BLAS-backed matrix multiplication dispatch.
@@ -1995,32 +2036,218 @@ pub trait MatrixScalar:
 {
     /// Squared absolute value as `f64`.
     fn matrix_abs_sq(self) -> f64;
+
+    /// Absolute magnitude as `f64`.
+    #[doc(hidden)]
+    #[inline]
+    fn matrix_abs_val(self) -> f64 {
+        self.matrix_abs_sq().sqrt()
+    }
+
+    /// Compare absolute magnitudes. Built-in complex implementations use a
+    /// scaled comparison so finite component magnitudes do not overflow.
+    #[doc(hidden)]
+    #[inline]
+    fn matrix_abs_cmp(self, other: Self) -> Ordering {
+        self.matrix_abs_val()
+            .partial_cmp(&other.matrix_abs_val())
+            .unwrap_or(Ordering::Equal)
+    }
+
+    /// Whether this value is greater under squared-magnitude ordering in the
+    /// normal range, using a robust comparison when either key is exceptional.
+    #[doc(hidden)]
+    #[inline]
+    fn matrix_abs_sq_is_greater(
+        self,
+        self_sq: f64,
+        other: Self,
+        other_sq: f64,
+        min_positive: f64,
+    ) -> bool {
+        if self_sq.is_nan() || other_sq.is_nan() {
+            return false;
+        }
+        if self_sq.is_finite()
+            && self_sq >= min_positive
+            && other_sq.is_finite()
+            && other_sq >= min_positive
+        {
+            self_sq > other_sq
+        } else {
+            stable_matrix_abs_cmp(self, other).is_gt()
+        }
+    }
+
+    /// Whether this value is greater under square-rooted squared-magnitude
+    /// ordering in the normal range, using a robust comparison when either
+    /// squared key is exceptional.
+    #[doc(hidden)]
+    #[inline]
+    fn matrix_abs_val_is_greater(
+        self,
+        self_sq: f64,
+        self_abs: f64,
+        other: Self,
+        other_sq: f64,
+        other_abs: f64,
+        min_positive: f64,
+    ) -> bool {
+        if self_sq.is_nan() || other_sq.is_nan() {
+            return false;
+        }
+        if self_sq.is_finite()
+            && self_sq >= min_positive
+            && other_sq.is_finite()
+            && other_sq >= min_positive
+        {
+            self_abs > other_abs
+        } else {
+            stable_matrix_abs_cmp(self, other).is_gt()
+        }
+    }
+
+    /// Return the historical square-rooted squared magnitude in its normal
+    /// range, and a stable magnitude when squaring lost range information.
+    #[doc(hidden)]
+    #[inline]
+    fn matrix_abs_val_from_sq(self, squared: f64, min_positive: f64) -> f64 {
+        if squared.is_finite() && squared >= min_positive {
+            squared.sqrt()
+        } else {
+            self.matrix_abs_val()
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn stable_matrix_abs_cmp<T: MatrixScalar>(a: T, b: T) -> Ordering {
+    a.matrix_abs_cmp(b)
 }
 
 impl MatrixScalar for f64 {
+    #[inline]
     fn matrix_abs_sq(self) -> f64 {
         self * self
+    }
+
+    #[inline]
+    fn matrix_abs_val(self) -> f64 {
+        self.abs()
+    }
+
+    #[inline]
+    fn matrix_abs_cmp(self, other: Self) -> Ordering {
+        self.abs()
+            .partial_cmp(&other.abs())
+            .unwrap_or(Ordering::Equal)
     }
 }
 
 impl MatrixScalar for f32 {
+    #[inline]
     fn matrix_abs_sq(self) -> f64 {
         let value = self as f64;
         value * value
     }
+
+    #[inline]
+    fn matrix_abs_val(self) -> f64 {
+        self.abs() as f64
+    }
+
+    #[inline]
+    fn matrix_abs_cmp(self, other: Self) -> Ordering {
+        self.abs()
+            .partial_cmp(&other.abs())
+            .unwrap_or(Ordering::Equal)
+    }
 }
 
 impl MatrixScalar for Complex64 {
+    #[inline]
     fn matrix_abs_sq(self) -> f64 {
         self.norm_sqr()
+    }
+
+    #[inline]
+    fn matrix_abs_val(self) -> f64 {
+        self.re.hypot(self.im)
+    }
+
+    #[inline]
+    fn matrix_abs_cmp(self, other: Self) -> Ordering {
+        complex_abs_cmp(self.re, self.im, other.re, other.im)
     }
 }
 
 impl MatrixScalar for Complex32 {
+    #[inline]
     fn matrix_abs_sq(self) -> f64 {
         let real = self.re as f64;
         let imaginary = self.im as f64;
         real * real + imaginary * imaginary
+    }
+
+    #[inline]
+    fn matrix_abs_val(self) -> f64 {
+        (self.re as f64).hypot(self.im as f64)
+    }
+
+    #[inline]
+    fn matrix_abs_cmp(self, other: Self) -> Ordering {
+        complex_abs_cmp(
+            self.re as f64,
+            self.im as f64,
+            other.re as f64,
+            other.im as f64,
+        )
+    }
+}
+
+#[inline]
+fn complex_abs_cmp(a_re: f64, a_im: f64, b_re: f64, b_im: f64) -> Ordering {
+    let a_scale = a_re.abs().max(a_im.abs());
+    let b_scale = b_re.abs().max(b_im.abs());
+
+    match (a_scale.is_infinite(), b_scale.is_infinite()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+
+    let Some(scale_order) = a_scale.partial_cmp(&b_scale) else {
+        return Ordering::Equal;
+    };
+    if scale_order == Ordering::Equal {
+        if a_scale == 0.0 {
+            return Ordering::Equal;
+        }
+        let a_norm = (a_re / a_scale).hypot(a_im / a_scale);
+        let b_norm = (b_re / b_scale).hypot(b_im / b_scale);
+        return a_norm.partial_cmp(&b_norm).unwrap_or(Ordering::Equal);
+    }
+
+    if scale_order == Ordering::Greater {
+        if b_scale == 0.0 {
+            return Ordering::Greater;
+        }
+        let a_norm = (a_re / a_scale).hypot(a_im / a_scale);
+        let b_norm = (b_re / b_scale).hypot(b_im / b_scale);
+        a_norm
+            .partial_cmp(&((b_scale / a_scale) * b_norm))
+            .unwrap_or(Ordering::Equal)
+    } else {
+        if a_scale == 0.0 {
+            return Ordering::Less;
+        }
+        let a_norm = (a_re / a_scale).hypot(a_im / a_scale);
+        let b_norm = (b_re / b_scale).hypot(b_im / b_scale);
+        ((a_scale / b_scale) * a_norm)
+            .partial_cmp(&b_norm)
+            .unwrap_or(Ordering::Equal)
     }
 }
 

@@ -408,16 +408,20 @@ pub trait AbstractMatrixCI<T: Scalar>: Sized {
 
         let errors = self.local_error(a, rows, cols);
 
-        // Find maximum error position (comparing by abs_sq which returns f64)
-        let mut max_val_sq: f64 = errors[[0, 0]].abs_sq();
+        // Compare squared magnitudes in range, using the shared stable
+        // comparison whenever either key is outside its normal range.
+        let mut max_value = errors[[0, 0]];
+        let mut max_val_sq: f64 = max_value.abs_sq();
         let mut max_i = 0;
         let mut max_j = 0;
 
         for i in 0..rows.len() {
             for j in 0..cols.len() {
-                let val_sq: f64 = errors[[i, j]].abs_sq();
-                if val_sq > max_val_sq {
+                let value = errors[[i, j]];
+                let val_sq: f64 = value.abs_sq();
+                if value.abs_sq_is_greater(val_sq, max_value, max_val_sq) {
                     max_val_sq = val_sq;
+                    max_value = value;
                     max_i = i;
                     max_j = j;
                 }
