@@ -64,6 +64,23 @@ inherits = "release"
 incremental = false
 strip = "symbols"
 
+# PR CI's Test job compiles the workspace crates without optimization to keep
+# the test build short, while dependencies keep release optimization (the same
+# split as `coverage`, with the workspace crates at opt-level 0). Debug
+# assertions and overflow checks stay on for workspace code and off for
+# dependencies so the numerical kernels stay fast. Nightly runs keep `ci`.
+[profile.ci-pr]
+inherits = "ci"
+opt-level = 0
+debug-assertions = true
+overflow-checks = true
+
+[profile.ci-pr.package."*"]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+strip = "symbols"
+
 # Coverage builds every test binary with instrumentation, so workspace code uses
 # opt-level 1 to cut compile time while dependencies keep release optimization.
 [profile.coverage]

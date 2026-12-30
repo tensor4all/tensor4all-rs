@@ -1,0 +1,119 @@
+name: Linux nightly
+
+# Nightly full workspace suite on Linux x86-64 with full optimization
+# (`--cargo-profile ci`). PR CI's Test job compiles the workspace crates at
+# opt-level 0 (`ci-pr`), so this run keeps the release-optimized whole-suite
+# coverage on Linux, matching macos-nightly.yml on macOS.
+
+on:
+  schedule:
+    # 22:37 UTC = 07:37 JST, after CI_rs.yml (22:00) and the other nightlies.
+    - cron: "37 22 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: linux-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI_BUILD_DIAGNOSTICS: target/ci-build-diagnostics
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install HDF5
+        run: sudo apt-get update && sudo apt-get install -y libhdf5-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run workspace tests
+        # The same suite budget as the Linux PR test job (CONTRIBUTING.md, CI
+        # time budget). `--no-fail-fast` reports every failure in the optimized
+        # `ci` profile in one run: PR CI already runs on Linux at opt-level 0,
+        # so this nightly catches optimization/`ci`-profile failures. It keeps
+        # the optimized 2 s per-test limit (4 s hard fail); the reasons record
+        # the tests measured near or above 2 s in the optimized `ci` profile on
+        # the slow CI runners (EPYC 7763 / 9V74, up to 3.3 s).
+        run: >-
+          python3 scripts/ci-build-diagnostics.py --budget-seconds 300
+          --test-limit-seconds 2
+          --slow-test-reason 'tensor4all-core::integration thread_count_product_digest::thread_count_may_change_the_complex_product_bits_today=thread-count bit-digest check (2.33 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-core::integration thread_count_product_digest::a_fixed_thread_count_repeats_the_product_bits=thread-count bit-digest check (1.99 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-core::integration thread_count_factorization_digest::a_fixed_thread_count_repeats_the_factorization_bits=thread-count factorization digest check (1.70 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier lanes::adaptive_leaf_modes_and_axis_products_match_across_lanes=multi-lane Fourier parity check (3.31 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-quanticstransform::graded_uniform_fourier dense_2d_parity_graded_fused_and_sequential_r6=graded 2D parity check (2.78 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-interpolativeqtt tests::estimate_interpolation_error_n3=interpolative error estimate check (2.54 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-benchmarks::example/benchmark_treersi_sketch tests::small_matrix_emits_every_record_with_environment=benchmark record/environment smoke check (3.27 s on EPYC 9V74)'
+          --slow-test-reason 'tensor4all-partitionedtreetn reconstruction::schedule::uniform::tests::spectator_batches_are_sized_for_max_parallel_merges_without_changing_results=spectator batch sizing parity check (2.63 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-treetci::integration issue1433_leaf_side_enumeration::width_32_box_is_exact=leaf-side enumeration exactness check (1.87 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-partitionedtreetn::integration adaptive_l2::dense_engine_l2_runs_are_reproducible_on_fresh_threads_on_a_generic_path_tree=adaptive L2 reproducibility check (2.21 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-partitionedtreetn::integration uniform_max_parallel_merges::every_max_parallel_merges_gives_bit_identical_results=max-parallel-merges parity check (2.30 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier isometric::the_default_isometric_keeps_accepting_many_leaves_at_rtol_1e_4=isometric default acceptance check (2.10 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-partitionedtreetn::integration uniform_merge_budget_sites::per_cell_volume_budget_lanes_match_serial_for_any_item_sites=merge-budget lane parity check (2.15 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier isometric::the_explicit_path_charges_the_certified_defect_and_keeps_the_approximation_separate=isometric explicit-path accounting check (2.05 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-quanticstransform fourier::compression_bound::tests::compressed_bound_holds_against_dense_dft_default_options=compression-bound dense DFT check (2.17 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier patched_fourier_uniform_matches_exact_and_lanes_bit_identical=patched Fourier exact/lane parity check (1.92 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-partitionedtreetn::integration adaptive_l2_treetci::l2_runs_are_reproducible_on_fresh_threads_on_a_generic_path_tree=adaptive L2 treeci reproducibility check (1.63 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-interpolativeqtt tests::high_degree_single_scale_compression_does_not_fail_svd=high-degree single-scale compression check (1.44 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-interpolativeqtt tests::high_degree_chebyshev_basis_stays_finite=high-degree Chebyshev finiteness check (1.42 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-quanticstransform fourier::compression_bound::tests::certified_cores_are_the_production_cores=certified-core identity check (1.52 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier uniform_sequential_rejects_certified_and_accepts_valid_variants=uniform sequential option-validation check (2.01 s on EPYC 7763)'
+          --slow-test-reason 'tensor4all-treetn::integration src_dropped_columns::adaptive_src_reaches_its_tolerance_on_long_arms=adaptive SRC long-arms tolerance/session check (2.37 s on EPYC 7763)'
+          nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --no-fail-fast --timings -v
+
+      - name: Run rustdoc tests
+        run: cargo test --locked --doc --profile ci --workspace
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics-${{ github.job }}
+          path: |
+            target/ci-build-diagnostics
+            target/cargo-timings
+          retention-days: 7
+
+  # A separate job, so a run that dies before its last step still reports. One
+  # rolling issue, as macos-nightly.yml, feature-matrix.yml, coverage.yml and
+  # heavy-tests.yml do. Manual dispatches on a branch report in the run only.
+  report:
+    name: Report a failing night
+    needs: linux
+    if: ${{ always() && github.event_name == 'schedule' && (needs.linux.result == 'failure' || needs.linux.result == 'cancelled') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: File or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          label=ci-nightly
+          title="Scheduled Linux nightly is failing"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          printf -v body '%s\n\n%s\n' \
+            "The scheduled Linux x86-64 workspace tests failed in [run ${GITHUB_RUN_ID}](${run_url}) on \`${GITHUB_SHA:0:8}\`." \
+            "Reproduce locally: \`cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests\`"
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$label" --state open \
+            --search "in:title \"$title\"" --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label "$label" --title "$title" --body "$body"
+          fi

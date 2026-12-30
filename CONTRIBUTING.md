@@ -32,10 +32,15 @@ budget plus per-test limits:
   run, and the gate's own scheduling wait is not charged to the pipeline.
 - **5 minutes of suite execution** (`--budget-seconds 300`) in the test jobs, so a
   single test that makes the suite slower than that fails the job that ran it.
-- **2 s per test in the default suite and 30 s per heavy test** on the CI runner.
-  `scripts/ci-build-diagnostics.py --test-limit-seconds` prints the ten slowest
-  tests, requires a written `--slow-test-reason` next to the command for a test
-  above the limit, and fails a test above twice the limit.
+- **45 s per test in the PR `Test` job, 2 s per test in the optimized Linux
+  nightly suite, and 30 s per heavy test** on the CI runner. The PR job runs the
+  `ci-pr` profile (workspace crates at opt-level 0), so its limit is calibrated
+  from the ten slowest tests there (slowest 30.6 s on run 52736560537 and 16.5 s
+  on run 52731436078; runner CPU variance between AMD EPYC 9V45 and 7763,
+  measured in those runs); the optimized `linux-nightly` job keeps the 2 s limit.
+  `scripts/ci-build-diagnostics.py --test-limit-seconds` prints the
+  ten slowest tests, requires a written `--slow-test-reason` next to the command
+  for a test above the limit, and fails a test above twice the limit.
 
 Do not raise either number to accommodate a slow test. A test that needs more is a
 heavy test:
@@ -232,6 +237,7 @@ with their default features.
 |---|---|---|
 | default | Each crate's default features | PR CI Test, Doctests, and Lint (`cargo clippy --workspace --all-targets`); PR CI panic audit; nightly heavy-tests |
 | default on macOS | Each crate's default features | Nightly `.github/workflows/macos-nightly.yml`: workspace tests and doctests (dispatch it on a branch to check before merging) |
+| default on Linux x86-64 (optimized) | Each crate's default features | Nightly `.github/workflows/linux-nightly.yml`: workspace tests and doctests with `--cargo-profile ci` |
 | explicit-context | `-p tensor4all-tensorbackend --no-default-features --features explicit-context` | PR CI Lint (`Check explicit-context-only build`) |
 | opt-in-features | Every compute crate with `--no-default-features`, plus `partitioned` and `simplett-transforms` on quanticstransform, `simplett-bridge` on treetn, and `global-defaults` on treersi for their test targets. HDF5 uses `link`. | Nightly `.github/workflows/feature-matrix.yml`, including a panic audit |
 | fourier-without-simplett | An isolated downstream build of `tensor4all-quanticstransform` with defaults disabled and `partitioned` enabled | PR CI Maintenance scripts checks the dependency graph, including the fixture's test dependencies. Nightly CI runs the Fourier layout and partitioned regression suites and the small patched example via `./scripts/check-fourier-dependencies.sh --run`, then `cargo test --locked -p tensor4all-quanticstransform --no-default-features --features partitioned` for the crate's own tests with `simplett-transforms` off. |

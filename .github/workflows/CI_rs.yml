@@ -237,40 +237,26 @@ jobs:
         # `--lib --bins --tests` leaves out example and bench targets: they add
         # 0.0 s of test execution here but ~26% of the compile CPU, and
         # `cargo clippy --workspace --all-targets` plus the scheduled heavy-tests
-        # workflow keep them compiling. The diagnostics wrapper fails this job
-        # when the suite itself outgrows the default pipeline (CONTRIBUTING.md,
-        # CI time budget), prints the ten slowest tests, and enforces a 2 s
-        # per-test limit: a test above 2 s needs a written --slow-test-reason
-        # next to this command, and twice the limit (4 s) always fails. The
-        # reasons below cover tests measured near or above 2 s on the slow CI
-        # runners (EPYC 7763 / 9V74, up to 3.3 s) while leaving their coverage
-        # in the default suite; the seconds are the slow-runner maxima.
+        # workflow keep them compiling. The job runs the `ci-pr` profile:
+        # workspace crates compile at opt-level 0 (debug assertions and overflow
+        # checks on) while dependencies keep release optimization. Because the
+        # workspace code is unoptimized, the per-test limit here is 45 s (90 s
+        # hard fail), calibrated from the `ci-pr` runs on the two GitHub runner
+        # CPU classes: run 52731436078 (AMD EPYC 9V45, slowest test 16.509 s,
+        # ten slowest 7.1-16.5 s) and run 52736560537 (AMD EPYC 7763, slowest
+        # 30.601 s, second 25.283 s, ten slowest 12.1-30.6 s), a 1.85x runner
+        # spread. 45 s is above the slowest observed at `ci-pr` with margin; the
+        # optimized `linux-nightly` suite keeps the 2 s limit. No test at
+        # `ci-pr` currently exceeds 45 s, so no --slow-test-reason entries are
+        # needed here. The 300 s suite budget is unchanged. The diagnostics
+        # wrapper fails the job when the suite outgrows the budget
+        # (CONTRIBUTING.md, CI time budget), prints the ten slowest tests, and
+        # requires a written --slow-test-reason for a test between the soft and
+        # hard limits.
         run: >-
           python3 scripts/ci-build-diagnostics.py --budget-seconds 300
-          --test-limit-seconds 2
-          --slow-test-reason 'tensor4all-core::integration thread_count_product_digest::thread_count_may_change_the_complex_product_bits_today=thread-count bit-digest check (2.33 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-core::integration thread_count_product_digest::a_fixed_thread_count_repeats_the_product_bits=thread-count bit-digest check (1.99 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-core::integration thread_count_factorization_digest::a_fixed_thread_count_repeats_the_factorization_bits=thread-count factorization digest check (1.70 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier lanes::adaptive_leaf_modes_and_axis_products_match_across_lanes=multi-lane Fourier parity check (3.31 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-quanticstransform::graded_uniform_fourier dense_2d_parity_graded_fused_and_sequential_r6=graded 2D parity check (2.78 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-interpolativeqtt tests::estimate_interpolation_error_n3=interpolative error estimate check (2.54 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-benchmarks::example/benchmark_treersi_sketch tests::small_matrix_emits_every_record_with_environment=benchmark record/environment smoke check (3.27 s on EPYC 9V74)'
-          --slow-test-reason 'tensor4all-partitionedtreetn reconstruction::schedule::uniform::tests::spectator_batches_are_sized_for_max_parallel_merges_without_changing_results=spectator batch sizing parity check (2.63 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-treetci::integration issue1433_leaf_side_enumeration::width_32_box_is_exact=leaf-side enumeration exactness check (1.87 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-partitionedtreetn::integration adaptive_l2::dense_engine_l2_runs_are_reproducible_on_fresh_threads_on_a_generic_path_tree=adaptive L2 reproducibility check (2.21 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-partitionedtreetn::integration uniform_max_parallel_merges::every_max_parallel_merges_gives_bit_identical_results=max-parallel-merges parity check (2.30 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier isometric::the_default_isometric_keeps_accepting_many_leaves_at_rtol_1e_4=isometric default acceptance check (2.10 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-partitionedtreetn::integration uniform_merge_budget_sites::per_cell_volume_budget_lanes_match_serial_for_any_item_sites=merge-budget lane parity check (2.15 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier isometric::the_explicit_path_charges_the_certified_defect_and_keeps_the_approximation_separate=isometric explicit-path accounting check (2.05 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-quanticstransform fourier::compression_bound::tests::compressed_bound_holds_against_dense_dft_default_options=compression-bound dense DFT check (2.17 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier patched_fourier_uniform_matches_exact_and_lanes_bit_identical=patched Fourier exact/lane parity check (1.92 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-partitionedtreetn::integration adaptive_l2_treetci::l2_runs_are_reproducible_on_fresh_threads_on_a_generic_path_tree=adaptive L2 treeci reproducibility check (1.63 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-interpolativeqtt tests::high_degree_single_scale_compression_does_not_fail_svd=high-degree single-scale compression check (1.44 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-interpolativeqtt tests::high_degree_chebyshev_basis_stays_finite=high-degree Chebyshev finiteness check (1.42 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-quanticstransform fourier::compression_bound::tests::certified_cores_are_the_production_cores=certified-core identity check (1.52 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-quanticstransform::patched_fourier uniform_sequential_rejects_certified_and_accepts_valid_variants=uniform sequential option-validation check (2.01 s on EPYC 7763)'
-          --slow-test-reason 'tensor4all-treetn::integration src_dropped_columns::adaptive_src_reaches_its_tolerance_on_long_arms=adaptive SRC long-arms tolerance/session check (2.37 s on EPYC 7763)'
-          nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --timings -v
+          --test-limit-seconds 45
+          nextest -- cargo nextest run --locked --cargo-profile ci-pr --workspace --lib --bins --tests --timings -v
 
       - name: Save the kache store
         # Main only (#1486): the nightly safety-net run, not every merge, since
