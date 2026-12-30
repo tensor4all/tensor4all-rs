@@ -3,6 +3,19 @@ use num_complex::{Complex32, Complex64};
 use std::cell::Cell;
 use tensor4all_tensorbackend::StorageError;
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn einsum_subscripts_reject_label_overflow() {
+    let overflow = u32::MAX as usize + 1;
+    let input_error = IdxTensor::einsum_subscripts_from_usize_ids(&[vec![overflow]], &[])
+        .expect_err("input label should overflow");
+    let output_error = IdxTensor::einsum_subscripts_from_usize_ids(&[vec![0]], &[overflow])
+        .expect_err("output label should overflow");
+    let expected = "einsum label 4294967296 exceeds u32 range";
+    assert_eq!(input_error.to_string(), expected);
+    assert_eq!(output_error.to_string(), expected);
+}
+
 #[test]
 fn contraction_operand_indices_borrow_unless_conjugated() {
     let i = DynIndex::new_dyn(2);
