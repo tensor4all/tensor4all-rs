@@ -1,6 +1,25 @@
-//! Heavy integration tests for `tensor4all-quanticstransform`.
-//! Each heavy file is a module so its test names start with `heavy_`, which
-//! the scheduled heavy-tests workflow selects with `test(/(^|::)heavy_/)`. Ordinary
-//! integration tests are separate `[[test]]` targets in `Cargo.toml`.
+//! Integration tests for `tensor4all-quanticstransform` in one target.
+//! Each former test target is a module, so test names keep the file name as
+//! their prefix (filter with `<file>::`). The heavy test target stays separate
+//! in `tests/heavy.rs`.
 
-mod heavy_patched_fourier;
+mod support;
+
+mod cosine;
+#[cfg(feature = "partitioned")]
+mod graded_uniform_fourier;
+#[cfg(feature = "simplett-transforms")]
+mod integration_test;
+#[cfg(feature = "partitioned")]
+mod large_fourier_smoke;
+mod multiaxis_fourier;
+#[cfg(feature = "simplett-transforms")]
+mod operator_layout;
+#[cfg(feature = "partitioned")]
+mod patched_cosine;
+#[cfg(feature = "partitioned")]
+mod patched_fourier;
+#[cfg(feature = "simplett-transforms")]
+mod phase_rotation_precision;
+#[cfg(feature = "partitioned")]
+mod qft_reconstruction;

@@ -1,5 +1,4 @@
-mod support;
-use support::*;
+use crate::support::*;
 use tensor4all_core::DynIndex;
 use tensor4all_quanticstransform::{
     quantics_fourier_operator, quantics_fourier_operator_multiaxis, AxisBit, FourierOptions,

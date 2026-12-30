@@ -8,7 +8,7 @@ mod heavy_slow;
 mod isometric;
 #[path = "patched_fourier/lanes.rs"]
 mod lanes;
-mod support;
+use crate::support::*;
 use num_complex::Complex64;
 use std::{
     collections::{HashMap, HashSet},
@@ -16,7 +16,6 @@ use std::{
     thread,
     time::Duration,
 };
-use support::*;
 use tensor4all_core::{DynIndex, IdxTensor, TensorElement};
 use tensor4all_partitionedtreetn::{
     contract_adaptive,
