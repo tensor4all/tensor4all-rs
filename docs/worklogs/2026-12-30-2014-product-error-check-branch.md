@@ -13,12 +13,15 @@
 
 ## Verification conclusions and constraints
 
-- The complete `tensor4all-treeaci` suite passed with the additional
-  `Complex64` comparison: 298 unit tests passed and 10 were ignored; 64
+- The complete `tensor4all-treeaci` suite passed with the `Complex64`
+  comparison and branch workspace-boundary coverage: 299 unit tests passed and 10 were ignored; 64
   integration tests passed and 4 were ignored; all 28 doctests passed. The
   scalar-level comparison covers `f32`, `f64`, `Complex32`, and `Complex64`
-  with unequal child dimensions. The degree-four product-check integration
-  case matches a dense reference.
+  with unequal parent dimensions and unequal child-message lengths. The new
+  workspace test checks the branch temporary count, its inclusion in scratch
+  bytes, and exact below/at-budget behavior. The degree-four product-check
+  integration case matches a dense reference, and the public rustdoc now
+  describes the implemented specialization and generic fallbacks.
 - Both complete paired benchmark runs were clean. Every unchanged issue #2014
   acceptance threshold passed. The candidate added check means were 0.292 ms
   at input bond 2, 1.103 ms at bond 4, and 5.384 ms at bond 8. The extra time
