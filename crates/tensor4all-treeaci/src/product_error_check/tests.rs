@@ -93,4 +93,5 @@ fn two_core_branch_contraction_matches_the_general_path_for_supported_scalars() 
     assert_branch_matches_general(|real, imaginary| {
         num_complex::Complex32::new(real as f32, imaginary as f32)
     });
+    assert_branch_matches_general(num_complex::Complex64::new);
 }

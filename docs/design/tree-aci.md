@@ -424,7 +424,18 @@ reduces the per-probe node cost from the generic Cartesian `O(d chi^6)` to
 `O(d chi^4)`. The reusable branch temporaries are included in the
 `max_working_bytes` check. Other input counts and branch shapes, including a
 degree-four node with three children, retain the generic contraction and its
-higher cost.
+higher cost. For a non-root node with `n` input cores and `q` child messages,
+the generic loop visits `chi^n * d * (chi^n)^q = d chi^(n(q+1))` output/site/
+child-combination tuples when all bonds have dimension `chi`. Thus a
+two-input degree-four node (`q=3`) has `O(d chi^8)` work, while a three-input
+degree-three node (`q=2`) has `O(d chi^9)` work. At `d=2` and `chi=8`, these
+are 33,554,432 and 268,435,456 loop iterations per node and probe. These are
+counts from the generic loop, not measured latencies. A general sequential
+kernel must contract rank-`n` child messages and account for its intermediate
+tensors; this change only validates and specializes the two-input,
+two-child case. Further optimization belongs in the shared checker
+contraction path, where contraction order and workspace can be validated for
+all input counts.
 
 On the 15-node two-input binary-tree benchmark, the checked mean for bond 8
 fell from 1,321.8 ms to 10.096 ms across 10 probes. The unchecked mean was

@@ -61,9 +61,15 @@ The optimized two-input degree-three node path contracts each child message
 into its matching core slice before combining the slices. For equal bond
 dimension this changes the node work per probe from `O(d chi^6)` to
 `O(d chi^4)` and needs `O(chi^3)` reusable transformed-slice storage. Degree
-four and other input counts still use the general contraction; their
-correctness is covered, while further performance work belongs in that shared
-checker path.
+four and other input counts still use the generic Cartesian contraction. At
+a non-root node with `n` input cores and `q` children, that loop visits
+`d chi^(n(q+1))` output/site/child-combination tuples for uniform bond
+dimension `chi`. At `d=2, chi=8`, this is 33,554,432 tuples for a two-input
+degree-four node and 268,435,456 for a three-input degree-three node per node
+and probe. These are operation counts from the existing loop, not timings.
+The current benchmark validates only the two-input, two-child kernel. A
+general contraction-order plan for rank-`n` messages needs its own correctness,
+workspace, and shape-specific performance validation in the shared checker.
 
 The machine-readable measurements, commit IDs, diagnostics, and CLEAN run
 summaries are in [`measurement.json`](measurement.json).
