@@ -384,32 +384,50 @@ class Behaviour(Repo):
         self.assertEqual(status, 1)
         self.assertIn("crates/tenkai-core/a.rs: two files would have this path", err)
 
-    def test_an_open_branch_carried_over_merges_with_the_renamed_main(self):
+    def test_an_open_branch_carried_over_with_the_documented_commands(self):
         def git(*args):
             return rename.git(self.root, "-c", "user.name=t", "-c", "user.email=t@example.com", *args)
 
+        def commit(message):
+            git("add", "-A")
+            git("commit", "-qm", message)
+
+        lib = "crates/{}-core/src/lib.rs"
         body = "".join(f"line {i}\n" for i in range(20))
         self.repo({"crates/tensor4all-core/Cargo.toml": MANIFEST,
-                   "crates/tensor4all-core/src/lib.rs": "use tensor4all_core::A;\n" + body})
-        git("commit", "-qm", "base")
+                   lib.format("tensor4all"): "use tensor4all_core::A;\nold\n" + body})
+        commit("base")
         git("branch", "topic")
         self.assertEqual(self.run_script()[0], 0)
-        git("add", "-A")
-        git("commit", "-qm", "rename")
-        git("branch", "renamed")
+        commit("rename")
+        git("tag", "rename")
+        self.write({lib.format("tenkai"): "use tenkai_core::A;\nold\n" + body + "later on main\n"})
+        commit("later")
+        git("branch", "renamed-main")
+
         git("checkout", "-q", "topic")
-        self.write({"crates/tensor4all-core/src/lib.rs":
-                    "use tensor4all_core::A;\n" + body + "use tensor4all_core::B;\n",
+        # The changed line stands next to a renamed one.
+        self.write({lib.format("tensor4all"): "use tensor4all_core::A;\nnew tensor4all_core::B\n" + body,
                     "crates/tensor4all-core/src/new.rs": "use tensor4all_core::C;\n"})
-        git("commit", "-qm", "topic")
+        commit("topic")
+        git("merge", "-q", "--no-edit", "rename^")
         self.assertEqual(self.run_script()[0], 0)
-        git("add", "-A")
-        git("commit", "-qm", "carry over")
-        git("merge", "-q", "--no-edit", "renamed")
-        self.assertEqual((self.root / "crates/tenkai-core/src/lib.rs").read_text(),
-                         "use tenkai_core::A;\n" + body + "use tenkai_core::B;\n")
-        self.assertEqual((self.root / "crates/tenkai-core/src/new.rs").read_text(), "use tenkai_core::C;\n")
-        self.assertFalse((self.root / "crates/tensor4all-core").exists())
+        commit("carry over")
+        carried = git("rev-parse", "HEAD")
+
+        # The plain merge conflicts; the script still reads the tree in that state.
+        with self.assertRaises(subprocess.CalledProcessError):
+            git("merge", "-q", "--no-edit", "rename")
+        self.assertEqual(self.run_script("--check")[0], 0)
+        git("merge", "--abort")
+        self.assertEqual(git("rev-parse", "HEAD"), carried)
+
+        git("merge", "-q", "--no-edit", "-s", "ours", "rename")
+        git("merge", "-q", "--no-edit", "renamed-main")
+        self.assertEqual((self.root / lib.format("tenkai")).read_text(),
+                         "use tenkai_core::A;\nnew tenkai_core::B\n" + body + "later on main\n")
+        self.assertEqual(git("diff", "--name-only", "renamed-main").split(),
+                         [lib.format("tenkai"), "crates/tenkai-core/src/new.rs"])
 
     def test_tools_for_the_order_of_names(self):
         self.repo({"Cargo.lock": "", "Cargo.toml": "", "docs/experiments/x/Cargo.lock": "",

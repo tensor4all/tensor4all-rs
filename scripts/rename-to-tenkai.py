@@ -13,8 +13,16 @@ that no rule explains is an error (exit status 1), and then nothing is changed.
 The rules are tried in order and the first match wins, so a rule that keeps a
 name stands before the rule that would rename it.
 
-To carry an open pull request over the rename: merge the commit before the
-rename into the branch, run this script, commit everything, then merge `main`.
+To carry an open pull request over the rename (<rename> is its commit on `main`):
+
+  git merge <rename>^             the last commit with the old name
+  scripts/rename-to-tenkai.py
+  git add -A && git commit -m "rename to tenkai"
+  git merge -s ours <rename>      the branch has all of it already
+  git merge origin/main
+
+Without `-s ours`, git merges the rename a second time and stops with a conflict
+wherever the branch changed a line next to a renamed one.
 
 A second run changes nothing. Standard library only.
 """
@@ -117,7 +125,8 @@ def git(root, *args):
 
 
 def tracked(root):
-    return [p for p in git(root, "ls-files", "-z").split("\0") if p]
+    # During a merge, git lists a file with a conflict once per side.
+    return list(dict.fromkeys(p for p in git(root, "ls-files", "-z").split("\0") if p))
 
 
 def read_text(path):
