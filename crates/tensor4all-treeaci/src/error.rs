@@ -175,6 +175,29 @@ pub enum TreeAciError {
         context: &'static str,
     },
 
+    /// A random-probe check estimated the relative product error above its limit.
+    #[error(
+        "Hadamard product error check failed: estimated relative error {estimated_relative_error} exceeds tolerance {relative_tolerance} using {n_probes} probes"
+    )]
+    ProductErrorCheckFailed {
+        /// Estimated `||product - result|| / ||product||` from the probes.
+        estimated_relative_error: f64,
+        /// Maximum estimated relative error accepted by the caller.
+        relative_tolerance: f64,
+        /// Number of independent probes used for the estimate.
+        n_probes: usize,
+    },
+
+    /// The product norm estimate was zero or non-finite, so relative error
+    /// could not be normalized safely.
+    #[error(
+        "Hadamard product error check cannot normalize against estimated product norm {estimated_norm} (zero or non-finite)"
+    )]
+    ProductErrorCheckInvalidProductNorm {
+        /// Estimated product norm from the probes.
+        estimated_norm: f64,
+    },
+
     /// A tensor payload could not be decoded as the requested scalar type.
     #[error("tree ACI scalar payload mismatch: {message}")]
     ScalarKind {

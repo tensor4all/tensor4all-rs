@@ -131,6 +131,8 @@ pub use tensor_index::{TensorErrorType, TensorIndex};
 
 // Krylov subspace methods (GMRES, etc.)
 pub mod krylov;
+#[doc(hidden)]
+pub mod random_probe;
 pub mod randomized;
 pub use randomized::{
     randomized_range, randomized_range_in, randomized_range_on_session, randomized_svd,

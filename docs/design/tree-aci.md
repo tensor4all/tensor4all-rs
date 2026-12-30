@@ -391,6 +391,49 @@ guard performs bounded randomized coordinate searches with its configured
 acceptance margin. Independent validation remains necessary. Exhaustive
 checks belong only in small tests or explicit diagnostic programs.
 
+#### Optional product error check (#1983)
+
+`hadamard_many_with_error_check` opts into a separate post-run check for a
+Hadamard product. The general `tree_elementwise` callback does not expose this
+check because its operator need not be multilinear. The existing
+`hadamard_many` entry point remains unchecked. If the estimate exceeds the
+caller-supplied relative tolerance, the call returns an error containing both
+the estimate and its threshold; it does not retry the interpolation.
+
+For each probe, the checker draws independent Rademacher signs for the
+coordinates of each physical index and contracts
+`Z = sum_x omega(x) (P(x) - C(x))` and the corresponding probe of `P`, where
+`P` is the exact pointwise product and `C` is the returned tree. Since
+`E|Z|^2 = ||P-C||^2`, the ratio of the two probe root-mean-squares estimates
+`||P-C|| / ||P||`. The product norm is the denominator because it measures
+error relative to the target, including when the returned tree is small. A
+zero or non-finite product norm estimate is an error, never a pass. The probe
+stream uses the TreeACI seed through a separate deterministic RNG and runs
+serially, so probe values do not depend on execution thread count.
+
+The checker passes messages across the input trees one node at a time; it does
+not materialize the dense product or a product TreeTN. On a chain with two
+inputs, each probe costs `O(n d chi_A chi_B (chi_A + chi_B))`, plus a lower-rank
+contraction of the output. The workspace is checked against
+`TreeAciOptions::max_working_bytes`.
+
+Branching nodes use a generic Cartesian contraction. With two inputs, degree
+three, and equal bond dimension `chi`, one such node costs `O(d chi^6)` per
+probe; sequential child/core contraction would reduce this case to
+`O(d chi^4)`. The current checked path does not implement that optimization.
+The 15-node bond-8 benchmark measured 1.308 s with 10 probes versus 4.698 ms
+without the check in the same build (about 278x total runtime). This cost is
+specific to the checked path and grows steeply with branching bond dimension;
+the optimization belongs in the shared product-error checker so it benefits
+all checked-product callers. See the benchmark results for the setup and
+confidence intervals.
+
+This estimate is a check, not a bound or certificate. A localized missing peak
+contributes its exact error magnitude to each probe, but an error spread across
+many grid points can be underestimated by independent signs. The caller must
+choose the probe count and relative threshold for the problem. The cost of the
+check is paid only through the explicit checked-product API.
+
 The recorded error (`max_errors`, and the local criterion of the stop) is the
 per-edge LUCI residual of each edge's latest commit. Its contract is narrow.
 When every bond a commit reads is in the pivot basis, the output at every point

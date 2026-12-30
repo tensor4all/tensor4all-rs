@@ -67,6 +67,7 @@ mod options;
 mod path_cover;
 pub mod prelude;
 mod problem;
+mod product_error_check;
 mod rank_hysteresis;
 mod residual_refresh;
 mod result;
@@ -96,8 +97,10 @@ pub use elementwise::{
 };
 pub use error::{Result, TreeAciError};
 pub use hadamard::hadamard_many;
+pub use hadamard::hadamard_many_with_error_check;
 pub use interpolator::TreeAciInterpolator;
 pub use options::TreeAciOptions;
+pub use product_error_check::TreeAciProductErrorCheck;
 pub use result::{TreeAciDiagnostics, TreeAciResult, TreeAciTermination};
 pub use scalar::{TreeAciNode, TreeAciScalar};
 pub use traversal::TreeAciTraversalStrategy;
