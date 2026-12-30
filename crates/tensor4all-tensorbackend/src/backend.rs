@@ -894,8 +894,7 @@ where
             continue;
         }
         let weight = column_weights.map_or(1.0, |weights| weights[col]);
-        let weighted = weight / column_norm_sq.sqrt();
-        inverse_column_error_sq += weighted * weighted;
+        inverse_column_error_sq += weight * weight / column_norm_sq;
         columns_are_safe &= inverse_column_error_sq.is_finite();
     }
 

@@ -256,6 +256,27 @@ fn rank_deficient_estimator_accepts_multi_row_graded_f32_columns() {
     );
     let estimate = src_error_estimate_rank_deficient_in(&mut CpuEngine::serial(), &factor, 8)
         .expect("a finite graded multi-row factor must be accepted");
-    assert!(estimate.error.is_finite() && estimate.error >= 0.0);
-    assert!(estimate.norm.is_finite() && estimate.norm > 0.0);
+    assert_relative(estimate.error, 1.0191133656509488e-13, 1e-7);
+    assert_relative(estimate.norm, 0.7745967983409175, 1e-9);
+}
+
+#[test]
+fn rank_deficient_estimator_keeps_tiny_column_in_multi_row_factor() {
+    let f32_factor =
+        Matrix::from_col_major_vec(2, 3, vec![1.0e10_f32, 0.0, 1.0e10, 1.0e10, 0.0, 1.0e-37]);
+    let f32_estimate =
+        src_error_estimate_rank_deficient_in(&mut CpuEngine::serial(), &f32_factor, 8).unwrap();
+    let f64_factor =
+        Matrix::from_col_major_vec(2, 3, vec![1.0e10_f64, 0.0, 1.0e10, 1.0e10, 0.0, 1.0e-37]);
+    let f64_estimate =
+        src_error_estimate_rank_deficient_in(&mut CpuEngine::serial(), &f64_factor, 8).unwrap();
+    assert_relative(f32_estimate.error, f64_estimate.error, 1e-5);
+    assert_relative(f32_estimate.norm, f64_estimate.norm, 1e-5);
+
+    let extreme_factor =
+        Matrix::from_col_major_vec(2, 3, vec![1.0e300_f64, 0.0, 1.0e300, 1.0e300, 0.0, 1.0e-30]);
+    let extreme =
+        src_error_estimate_rank_deficient_in(&mut CpuEngine::serial(), &extreme_factor, 8).unwrap();
+    assert_relative(extreme.error, f64_estimate.error * 1.0e290, 1e-9);
+    assert_relative(extreme.norm, f64_estimate.norm * 1.0e290, 1e-9);
 }

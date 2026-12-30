@@ -77,9 +77,57 @@ where
     })
 }
 
-/// `[R; sqrt(d) diag(t)]` with every column scaled to unit norm, divided by the
-/// largest entry of `R`; also returns that entry, the column weights and the
-/// RMS norm of the factor.
+/// A scalar multiplier that normalizes a column by `norm`, using two
+/// square-root multiplications when `1 / norm` is not representable in `T`.
+enum Normalizer<T> {
+    Direct(T),
+    Root(T),
+}
+
+impl<T> Normalizer<T>
+where
+    T: MatrixSolveScalar + ComplexFloat,
+{
+    fn new(norm: f64, message: &'static str) -> std::result::Result<Self, BackendLinalgError> {
+        let reciprocal = norm.recip();
+        if let Some(unit) = reciprocal
+            .is_finite()
+            .then(|| <T as num_traits::NumCast>::from(reciprocal))
+            .flatten()
+            .filter(|unit| {
+                let (real, imaginary) = scalar_components(*unit);
+                real.is_finite() && imaginary.is_finite()
+            })
+        {
+            return Ok(Self::Direct(unit));
+        }
+        let root = norm.sqrt().recip();
+        if let Some(root_unit) = root
+            .is_finite()
+            .then(|| <T as num_traits::NumCast>::from(root))
+            .flatten()
+            .filter(|root_unit| {
+                let (real, imaginary) = scalar_components(*root_unit);
+                real.is_finite() && imaginary.is_finite()
+            })
+        {
+            return Ok(Self::Root(root_unit));
+        }
+        Err(anyhow!(message).into())
+    }
+
+    fn scale(&self, value: T) -> T {
+        match self {
+            Self::Direct(unit) => value * *unit,
+            Self::Root(root_unit) => value * *root_unit * *root_unit,
+        }
+    }
+}
+
+/// `[R; sqrt(d) diag(t)]` with every column scaled to unit norm and the
+/// scaled rank threshold on its dropped row; also returns the largest entry of
+/// `R`, the column weights (original column norms relative to that entry) and
+/// the RMS norm of the factor.
 fn with_dropped_rows<T>(
     factor: &Matrix<T>,
     rows: usize,
@@ -109,108 +157,59 @@ where
     if scale == 0.0 {
         return Err(anyhow!("SRC estimator requires a nonzero factor").into());
     }
-    // Keep the existing single multiply for ordinary scales. When its
-    // reciprocal is outside the scalar range, two square-root factors normalize
-    // without forming `1 / scale`.
-    let reciprocal = scale.recip();
-    let unit = reciprocal
-        .is_finite()
-        .then(|| <T as num_traits::NumCast>::from(reciprocal))
-        .flatten()
-        .filter(|unit| {
-            let (real, imaginary) = scalar_components(*unit);
-            real.is_finite() && imaginary.is_finite()
-        });
-    let root_unit = if unit.is_none() {
-        let root = scale.sqrt().recip();
-        <T as num_traits::NumCast>::from(root)
-            .filter(|_| root.is_finite())
-            .filter(|root_unit| {
-                let (real, imaginary) = scalar_components(*root_unit);
-                real.is_finite() && imaginary.is_finite()
-            })
-    } else {
-        None
-    };
-    if unit.is_none() && root_unit.is_none() {
-        return Err(anyhow!("SRC estimator scale cannot be represented").into());
+
+    let mut norms = Vec::with_capacity(width);
+    for values in entries.chunks_exact(rank) {
+        let norm_sq = values
+            .iter()
+            .map(|value| value.matrix_abs_sq())
+            .sum::<f64>();
+        let norm = if unscaled_sumsq_is_safe(norm_sq, rank) {
+            norm_sq.sqrt()
+        } else {
+            let mut squares = ScaledSumSquares::default();
+            for &value in values {
+                let (real, imaginary) = scalar_components(value);
+                squares.add_components(real, imaginary);
+            }
+            squares.norm()
+        };
+        norms.push(norm);
     }
+    let norm = scale
+        * (norms
+            .iter()
+            .map(|norm| {
+                let ratio = norm / scale;
+                ratio * ratio
+            })
+            .sum::<f64>()
+            / width as f64)
+            .sqrt();
+    let largest = norms.iter().copied().fold(0.0, f64::max);
+    let factor = src_rank_tolerance(rows, width) * ((width - rank) as f64).sqrt();
+    let threshold = <T as num_traits::NumCast>::from(factor)
+        .ok_or_else(|| anyhow!("SRC rank threshold is not representable"))?;
 
     let total = rank
         .checked_add(width)
         .ok_or_else(|| anyhow!("SRC estimator size overflows"))?;
     let mut stacked = Matrix::try_zeros(total, width)
         .map_err(|error| anyhow!("SRC estimator allocation failed: {error}"))?;
-    let mut norms = Vec::with_capacity(width);
-    for (column, values) in entries.chunks_exact(rank).enumerate() {
-        let mut norm_sq = 0.0;
-        for (row, &value) in values.iter().enumerate() {
-            let normalized = if let Some(unit) = unit {
-                value * unit
-            } else if let Some(root_unit) = root_unit {
-                value * root_unit * root_unit
-            } else {
-                return Err(anyhow!("SRC estimator scale cannot be represented").into());
-            };
-            stacked[[row, column]] = normalized;
-            norm_sq += normalized.matrix_abs_sq();
-        }
-        let norm = if unscaled_sumsq_is_safe(norm_sq, rank) {
-            norm_sq.sqrt()
-        } else {
-            let mut norm_squares = ScaledSumSquares::default();
-            for row in 0..rank {
-                let (real, imaginary) = scalar_components(stacked[[row, column]]);
-                norm_squares.add_components(real, imaginary);
-            }
-            norm_squares.norm()
-        };
-        norms.push(norm);
-    }
-    let norm = scale * (norms.iter().map(|norm| norm * norm).sum::<f64>() / width as f64).sqrt();
-    let largest = norms.iter().copied().fold(0.0, f64::max);
-    let factor = src_rank_tolerance(rows, width) * ((width - rank) as f64).sqrt();
-    let threshold = <T as num_traits::NumCast>::from(factor)
-        .ok_or_else(|| anyhow!("SRC rank threshold is not representable"))?;
     let mut weights = Vec::with_capacity(width);
-    for (column, norm) in norms.into_iter().enumerate() {
+    for (column, values) in entries.chunks_exact(rank).enumerate() {
         // Any positive bound does for a zero column.
-        let norm = if norm == 0.0 { largest } else { norm };
-        let reciprocal = norm.recip();
-        let unit = reciprocal
-            .is_finite()
-            .then(|| <T as num_traits::NumCast>::from(reciprocal))
-            .flatten()
-            .filter(|unit| {
-                let (real, imaginary) = scalar_components(*unit);
-                real.is_finite() && imaginary.is_finite()
-            });
-        let root_unit = if unit.is_none() {
-            let root = norm.sqrt().recip();
-            <T as num_traits::NumCast>::from(root)
-                .filter(|_| root.is_finite())
-                .filter(|root_unit| {
-                    let (real, imaginary) = scalar_components(*root_unit);
-                    real.is_finite() && imaginary.is_finite()
-                })
+        let norm = if norms[column] == 0.0 {
+            largest
         } else {
-            None
+            norms[column]
         };
-        if unit.is_none() && root_unit.is_none() {
-            return Err(anyhow!("SRC column norm cannot be represented").into());
-        }
-        for row in 0..rank {
-            let value = stacked[[row, column]];
-            stacked[[row, column]] = if let Some(unit) = unit {
-                value * unit
-            } else if let Some(root_unit) = root_unit {
-                value * root_unit * root_unit
-            } else {
-                return Err(anyhow!("SRC column norm cannot be represented").into());
-            };
+        let normalizer = Normalizer::<T>::new(norm, "SRC column norm cannot be represented")?;
+        for (row, &value) in values.iter().enumerate() {
+            stacked[[row, column]] = normalizer.scale(value);
         }
         stacked[[rank + column, column]] = threshold;
-        weights.push(norm);
+        weights.push(norm / scale);
     }
     Ok((stacked, scale, weights, norm))
 }
