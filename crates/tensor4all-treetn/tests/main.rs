@@ -6,6 +6,7 @@
 mod ad_treetn;
 mod basic;
 mod batch_parallelism;
+mod born_sampling;
 mod bug_swap_values;
 mod cached_evaluator_determinism;
 mod chain_cores;

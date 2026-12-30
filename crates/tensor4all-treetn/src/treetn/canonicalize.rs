@@ -598,6 +598,25 @@ where
         )
     }
 
+    /// Force a unitary sweep while allowing a common rescaling of each QR
+    /// transfer factor before it is absorbed into the next core.
+    pub(crate) fn canonicalize_with_scaled_qr_transfer_on_session(
+        mut self,
+        canonical_region: impl IntoIterator<Item = V>,
+        session: &mut Session<'_>,
+        rescale_transfer: impl FnMut(IdxTensor) -> Result<IdxTensor>,
+    ) -> std::result::Result<Self, TreeTNOperationError> {
+        self.canonicalize_impl_on_session_scoped_with_transfer(
+            canonical_region,
+            CanonicalForm::Unitary,
+            "canonicalize_with_scaled_qr_transfer_on_session",
+            session,
+            SweepScope::Full,
+            rescale_transfer,
+        )?;
+        Ok(self)
+    }
+
     pub(super) fn canonicalize_impl_on_session_scoped(
         &mut self,
         canonical_region: impl IntoIterator<Item = V>,
@@ -605,6 +624,25 @@ where
         context_name: &str,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
         scope: SweepScope,
+    ) -> Result<()> {
+        self.canonicalize_impl_on_session_scoped_with_transfer(
+            canonical_region,
+            form,
+            context_name,
+            session,
+            scope,
+            Ok,
+        )
+    }
+
+    fn canonicalize_impl_on_session_scoped_with_transfer(
+        &mut self,
+        canonical_region: impl IntoIterator<Item = V>,
+        form: CanonicalForm,
+        context_name: &str,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+        scope: SweepScope,
+        mut rescale_transfer: impl FnMut(IdxTensor) -> Result<IdxTensor>,
     ) -> Result<()> {
         let alg = match form {
             CanonicalForm::Unitary => FactorizeAlg::QR,
@@ -630,14 +668,15 @@ where
                 context_name,
                 session,
                 |session, tensor, left| {
-                    tensor4all_core::factorize_full_rank_on_session(
+                    let mut factors = tensor4all_core::factorize_full_rank_on_session(
                         session,
                         tensor,
                         left,
                         alg,
                         Canonical::Left,
-                    )
-                    .map_err(anyhow::Error::from)
+                    )?;
+                    factors.right = rescale_transfer(factors.right)?;
+                    Ok(factors)
                 },
             )?;
         }
