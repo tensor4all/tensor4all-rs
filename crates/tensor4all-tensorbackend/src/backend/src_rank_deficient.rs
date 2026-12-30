@@ -3,12 +3,9 @@
 use anyhow::anyhow;
 use num_complex::ComplexFloat;
 
-use super::{
-    qr_backend_in, scalar_components, src_error_estimate_general_with, unscaled_sumsq_is_safe,
-};
+use super::{qr_backend_in, scalar_components, src_error_estimate_general_with};
 use super::{BackendLinalgError, MatrixSolveScalar, SrcErrorEstimate};
 use crate::matrix::Matrix;
-use crate::ScaledSumSquares;
 use tenferro::TypedTensor;
 
 /// Relative rank threshold of the QR of a `rows x width` SRC sketch: a remainder
@@ -158,35 +155,25 @@ where
         return Err(anyhow!("SRC estimator requires a nonzero factor").into());
     }
 
+    // Column norms as `(largest component, norm / largest component)`: the norm
+    // itself can exceed `f64::MAX` for finite entries.
     let mut norms = Vec::with_capacity(width);
     for values in entries.chunks_exact(rank) {
-        let norm_sq = values
+        let peak = values.iter().map(size).fold(0.0, f64::max);
+        let relative_sq = values
             .iter()
-            .map(|value| value.matrix_abs_sq())
-            .sum::<f64>();
-        let norm = if unscaled_sumsq_is_safe(norm_sq, rank) {
-            norm_sq.sqrt()
-        } else {
-            let mut squares = ScaledSumSquares::default();
-            for &value in values {
-                let (real, imaginary) = scalar_components(value);
-                squares.add_components(real, imaginary);
-            }
-            squares.norm()
-        };
-        norms.push(norm);
-    }
-    let norm = scale
-        * (norms
-            .iter()
-            .map(|norm| {
-                let ratio = norm / scale;
-                ratio * ratio
+            .filter(|_| peak != 0.0)
+            .map(|value| {
+                let (real, imaginary) = scalar_components(*value);
+                (real / peak).powi(2) + (imaginary / peak).powi(2)
             })
-            .sum::<f64>()
-            / width as f64)
-            .sqrt();
-    let largest = norms.iter().copied().fold(0.0, f64::max);
+            .sum::<f64>();
+        norms.push((peak, relative_sq.sqrt()));
+    }
+    let relative = |&(peak, ratio): &(f64, f64)| peak / scale * ratio;
+    let norm = scale
+        * (norms.iter().map(|norm| relative(norm).powi(2)).sum::<f64>() / width as f64).sqrt();
+    let largest = norms.iter().map(relative).fold(0.0, f64::max);
     let factor = src_rank_tolerance(rows, width) * ((width - rank) as f64).sqrt();
     let threshold = <T as num_traits::NumCast>::from(factor)
         .ok_or_else(|| anyhow!("SRC rank threshold is not representable"))?;
@@ -198,18 +185,20 @@ where
         .map_err(|error| anyhow!("SRC estimator allocation failed: {error}"))?;
     let mut weights = Vec::with_capacity(width);
     for (column, values) in entries.chunks_exact(rank).enumerate() {
-        // Any positive bound does for a zero column.
-        let norm = if norms[column] == 0.0 {
-            largest
-        } else {
-            norms[column]
-        };
-        let normalizer = Normalizer::<T>::new(norm, "SRC column norm cannot be represented")?;
-        for (row, &value) in values.iter().enumerate() {
-            stacked[[row, column]] = normalizer.scale(value);
-        }
         stacked[[rank + column, column]] = threshold;
-        weights.push(norm / scale);
+        let (peak, ratio) = norms[column];
+        if peak == 0.0 {
+            // Any positive bound does for a zero column.
+            weights.push(largest);
+            continue;
+        }
+        let normalizer = Normalizer::<T>::new(peak, "SRC column norm cannot be represented")?;
+        let unit = <T as num_traits::NumCast>::from(ratio.recip())
+            .ok_or_else(|| anyhow!("SRC column norm cannot be represented"))?;
+        for (row, &value) in values.iter().enumerate() {
+            stacked[[row, column]] = normalizer.scale(value) * unit;
+        }
+        weights.push(relative(&norms[column]));
     }
     Ok((stacked, scale, weights, norm))
 }

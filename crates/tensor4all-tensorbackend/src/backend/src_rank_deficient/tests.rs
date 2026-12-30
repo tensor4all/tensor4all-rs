@@ -280,3 +280,29 @@ fn rank_deficient_estimator_keeps_tiny_column_in_multi_row_factor() {
     assert_relative(extreme.error, f64_estimate.error * 1.0e290, 1e-9);
     assert_relative(extreme.norm, f64_estimate.norm * 1.0e290, 1e-9);
 }
+
+#[test]
+fn rank_deficient_estimator_accepts_column_norm_above_f64_max() {
+    let factor =
+        Matrix::from_col_major_vec(2, 3, vec![1.7e308_f64, 1.7e308, 0.0, 1.0e300, 1.0e300, 0.0]);
+    let estimate = src_error_estimate_rank_deficient_in(&mut CpuEngine::serial(), &factor, 8)
+        .expect("a finite column whose 2-norm exceeds f64::MAX must be accepted");
+    assert_relative(estimate.error, 1.1158311481521694e295, 1e-12);
+    assert_relative(estimate.norm, 1.3880441875771346e308, 1e-12);
+}
+
+#[test]
+fn rank_deficient_estimator_accepts_complex_column_norm_above_f64_max() {
+    let factor = Matrix::from_col_major_vec(
+        1,
+        2,
+        vec![
+            Complex64::new(1.5e308, 1.5e308),
+            Complex64::new(1.0e308, 0.0),
+        ],
+    );
+    let estimate = src_error_estimate_rank_deficient_in(&mut CpuEngine::serial(), &factor, 8)
+        .expect("a finite complex column whose 2-norm exceeds f64::MAX must be accepted");
+    assert_relative(estimate.error, 1.3330963383348917e295, 1e-12);
+    assert_relative(estimate.norm, 1.6583123951777001e308, 1e-12);
+}
