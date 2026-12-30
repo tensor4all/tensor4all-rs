@@ -116,6 +116,7 @@ class RenamingRules(Repo):
             ("TENSOR4ALL_DATA_DIR=/tmp/x run", "TENKAI_DATA_DIR=/tmp/x run"),
             ("TENSOR4ALL_*", "TENKAI_*"),
             ("#ifndef TENSOR4ALL_CAPI_H", "#ifndef TENKAI_CAPI_H"),
+            ("TENSOR4ALL_FOO_TENSOR4ALL_BAR", "TENKAI_FOO_TENKAI_BAR"),
         )
 
     def test_name_in_text_is_lowercase(self):
@@ -211,6 +212,12 @@ class KeepingRules(Repo):
     def test_deleted_file(self):
         self.assert_kept("plan/tensor4all-core-api-cleanup.md")
 
+    def test_a_crlf_note_is_kept(self):
+        self.repo({"README.md": f"> {NOTE}\r\n"})
+        before = self.tree()
+        self.assertEqual(self.run_script()[0], 0)
+        self.assertEqual(self.tree(), before)
+
     def test_pinned_commit(self):
         self.assert_renamed(
             # The release has the package under its old name; the key is what `use` sees.
@@ -225,19 +232,29 @@ class KeepingRules(Repo):
              f"{GITHUB}/tenkai-rs/blob/main/crates/tenkai-core/x.rs"),
         )
 
-    def test_changelog(self):
+    def test_changelog_is_history_whole(self):
         text = (
             "# Changelog of tensor4all-rs\n\n## Unreleased - x\n\ntensor4all-core\n\n"
             "## v0.3.0\n\ntensor4all-core\n\n## [0.2.0]\n\ntensor4all-core\n\n"
             "## Verifying an entry\n\ngit grep x v0.2.0 -- crates/tensor4all-core\n"
         )
-        self.assertEqual(
-            self.renamed({"CHANGELOG.md": text})["CHANGELOG.md"],
-            f"> {NOTE}\n\n" + text.replace("of tensor4all-rs", "of tenkai-rs").replace("tensor4all-core", "tenkai-core", 1),
-        )
-        # Only unreleased sections: no history, so no note.
-        self.assert_renamed(("## Unreleased\n\ntensor4all-core\n", "## Unreleased\n\ntenkai-core\n"),
-                            name="CHANGELOG.md")
+        self.repo({"CHANGELOG.md": text})
+        status, out, _ = self.run_script("--check")
+        self.assertEqual(status, 0)
+        self.assertIn("keep    CHANGELOG.md:1: [keep:changelog] tensor4all\n", out)
+        self.assertNotIn("change  CHANGELOG.md", out)
+        self.assertNotIn("note    CHANGELOG.md", out)
+        self.assertEqual(self.run_script()[0], 0)
+        self.assertEqual((self.root / "CHANGELOG.md").read_text(), text)
+        status, out, _ = self.run_script()
+        self.assertEqual(status, 0)
+        self.assertEqual(out.splitlines()[-1], "0 files change, 0 files move, 0 notes, 0 unexplained old names")
+
+    def test_a_living_changelog_fragment_is_renamed(self):
+        # changelog_fragments.py deletes fragments at release, so every file
+        # under changelog.d is unreleased and not history.
+        after = self.renamed({"changelog.d/123-behavior.md": "- `tensor4all-core` changed.\n"})
+        self.assertEqual(after["changelog.d/123-behavior.md"], "- `tenkai-core` changed.\n")
 
 
 class History(Repo):
@@ -289,6 +306,22 @@ class History(Repo):
 
     def test_this_script_and_its_tests_are_not_changed(self):
         self.repo({name: "tensor4all-rs tensor4all-unknown\n" for name in rename.SELF})
+        before = self.tree()
+        self.assertEqual(self.run_script()[0], 0)
+        self.assertEqual(self.tree(), before)
+
+    def test_a_history_filename_is_kept_and_gets_a_note(self):
+        path = "docs/plans/tensor4all-core-cleanup.md"
+        self.repo({path: "x\n"})
+        status, out, _ = self.run_script("--check")
+        self.assertEqual(status, 0)
+        self.assertIn(f"keep    {path}: [keep:history-folder] 1 old name(s)\n", out)
+        self.assertIn(f"note    {path}\n", out)
+        self.assertEqual(self.run_script()[0], 0)
+        self.assertEqual((self.root / path).read_text(), f"> {NOTE}\n\nx\n")
+
+    def test_a_crlf_note_is_not_duplicated(self):
+        self.repo({"docs/plans/x.md": f"> {NOTE}\r\n\r\n# Title\r\n"})
         before = self.tree()
         self.assertEqual(self.run_script()[0], 0)
         self.assertEqual(self.tree(), before)

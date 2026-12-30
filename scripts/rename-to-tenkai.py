@@ -71,8 +71,6 @@ HISTORY_DIRS = (
 )
 DATED_RE = re.compile(r"^(?:docs|benchmarks)/(?:.*/)?[^/]*20\d\d-?[01]\d[^/]*\.md$")
 SELF = ("scripts/rename-to-tenkai.py", "scripts/test-rename-to-tenkai.py")
-# Every section except `## Unreleased`: also the commands that look an entry up at its old tag.
-RELEASED_RE = re.compile(r"^## (?!\[?Unreleased).*?(?=^## |\Z)", re.M | re.S | re.I)
 
 Rule = namedtuple("Rule", "name new pattern")  # new is None: the old name stays
 Hit = namedtuple("Hit", "start end old new rule")  # rule is None: unexplained
@@ -167,15 +165,13 @@ class Renamer:
             Path(f).name for f in self.files if history_rule(f) and OLD_RE.search(Path(f).name)
         }
 
-    def context_rule(self, text, start, released):
+    def context_rule(self, text, start):
         """Rules that need the text around the name."""
-        if any(a <= start < b for a, b in released):
-            return "keep:released-changelog"
         line_start = text.rfind("\n", 0, start) + 1
         line_end = text.find("\n", start)
         line = text[line_start:line_end if line_end >= 0 else len(text)]
         at = start - line_start
-        if line.endswith(NOTE):
+        if line.rstrip("\r").endswith(NOTE):
             return "keep:note"
         # A path inside a history folder, or the name of a history file.
         before = re.search(r"[\w./-]*\Z", line[:at]).group()
@@ -194,12 +190,12 @@ class Renamer:
             return "keep:pinned-commit"
         return None
 
-    def hits(self, text, released=()):
+    def hits(self, text):
         out, pos = [], 0
         while m := OLD_RE.search(text, pos):
             start = m.start()
             hit = None
-            if name := self.context_rule(text, start, released):
+            if name := self.context_rule(text, start):
                 hit = Hit(start, m.end(), m.group(), None, name)
             # A letter or digit before the name makes it another word, except in `\n` and `%2F`.
             elif re.search(r"(?:\A|[^A-Za-z0-9]|\\[A-Za-z]|%2[Ff])\Z", text[max(0, start - 3):start]):
@@ -217,17 +213,18 @@ class Renamer:
         return out
 
     def text_hits(self, path, text):
+        # CHANGELOG.md is history whole: old entries keep the names of their release.
+        if path.rsplit("/", 1)[-1] == "CHANGELOG.md":
+            return [Hit(m.start(), m.end(), m.group(), None, "keep:changelog") for m in OLD_RE.finditer(text)]
         if whole := history_rule(path):
             return [Hit(m.start(), m.end(), m.group(), None, whole) for m in OLD_RE.finditer(text)]
-        released = ()
-        if path.rsplit("/", 1)[-1] == "CHANGELOG.md":
-            released = [m.span() for m in RELEASED_RE.finditer(text)]
-        return self.hits(text, released)
+        return self.hits(text)
 
     def new_path(self, path):
         """(new path, hits) for a path; each component is a name of its own."""
-        if history_rule(path):
-            return path, []
+        if whole := history_rule(path):
+            hits = [Hit(m.start(), m.end(), m.group(), None, whole) for m in OLD_RE.finditer(path)]
+            return path, hits
         parts, hits = [], []
         for part in path.split("/"):
             found = self.hits(part)
@@ -286,7 +283,7 @@ class Renamer:
                 continue
             text = plan.contents.get(path) or read_text(self.root / path)
             line = prefix + NOTE
-            if text.split("\n", 1)[0] != line:
+            if text.split("\n", 1)[0].rstrip("\r") != line:
                 plan.notes.append(path)
                 plan.contents[path] = f"{line}\n\n{text}"
 
@@ -329,7 +326,7 @@ class Plan:
             self.counts[h.rule] += 1
             if h.new is not None:
                 self.changes.append(f"{where}: [{h.rule}] {h.old} -> {h.new}")
-            elif h.rule in ("keep:history-folder", "keep:dated-file", "keep:released-changelog", "keep:this-script"):
+            elif h.rule in ("keep:history-folder", "keep:dated-file", "keep:this-script"):
                 history[h.rule] += 1
             else:
                 self.kept.append(f"{where}: [{h.rule}] {h.old}")
@@ -361,8 +358,11 @@ def substitute(text, hits):
     out, pos = [], 0
     for h in hits:
         if h.new is not None:
-            out += [text[pos:h.start], h.new]
-            pos = h.end
+            # Replace only the old-name prefix: a rule may match across a second
+            # occurrence (TENSOR4ALL_A_TENSOR4ALL_B), and that one has its own hit.
+            prefix = h.new[:len(h.new) - (len(h.old) - len("tensor4all"))]
+            out += [text[pos:h.start], prefix]
+            pos = h.start + len("tensor4all")
     return "".join(out) + text[pos:]
 
 
