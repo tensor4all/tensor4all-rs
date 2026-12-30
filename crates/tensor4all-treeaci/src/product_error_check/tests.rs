@@ -8,6 +8,8 @@ use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_tensorbackend::ScaledSumSquares;
 use tensor4all_treetn::TreeTN;
 
+mod sequential;
+
 fn branch_node<T: TreeAciScalar>(
     make_scalar: impl Fn(f64, f64) -> T + Copy,
 ) -> ProbeNode<T, usize> {
