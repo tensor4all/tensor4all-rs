@@ -1837,3 +1837,64 @@ fn candidate_waves_need_several_lanes() {
         [(Kind::Single(0), 2), (Kind::Single(1), 2)]
     );
 }
+
+#[test]
+fn cost_ordered_jobs_return_results_and_errors_in_canonical_order_concurrently() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Barrier,
+    };
+
+    let jobs = || {
+        vec![
+            (0usize, 0usize, 1u128, 0usize),
+            (0, 1, 3, 1),
+            (1, 0, 4, 2),
+            (0, 2, 2, 3),
+        ]
+    };
+    for limit in [None, std::num::NonZeroUsize::new(2)] {
+        let mut lanes = hataori_tenferro::TenferroLanes::new(vec![
+            tensor4all_tensorbackend::CpuEngine::serial(),
+            tensor4all_tensorbackend::CpuEngine::serial(),
+            tensor4all_tensorbackend::CpuEngine::serial(),
+            tensor4all_tensorbackend::CpuEngine::serial(),
+        ])
+        .unwrap();
+        let rendezvous = Arc::new(Barrier::new(2));
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let results = parallel::run_cost_ordered_jobs_on_lanes(
+            &mut lanes,
+            jobs(),
+            limit,
+            |index, _session| {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                rendezvous.wait();
+                active.fetch_sub(1, Ordering::SeqCst);
+                if index == 1 {
+                    Err(invalid("job-1-failed"))
+                } else {
+                    Ok(index)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            results.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec![(0, 0), (0, 1), (0, 2), (1, 0)]
+        );
+        assert!(matches!(&results[0].1, Ok(0)));
+        assert!(matches!(
+            &results[1].1,
+            Err(PartitionedTreeTNError::InvalidOptions { reason, .. }) if reason.contains("job-1-failed")
+        ));
+        assert!(matches!(&results[2].1, Ok(3)));
+        assert!(matches!(&results[3].1, Ok(2)));
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "limit={limit:?}: cost-ordered jobs must not be serialized"
+        );
+    }
+}
