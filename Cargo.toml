@@ -82,6 +82,11 @@ debug-assertions = false
 overflow-checks = false
 strip = "symbols"
 
+[profile.ci-pr.package.tensor4all-quanticstransform]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
 # Coverage builds every test binary with instrumentation, so workspace code uses
 # opt-level 1 to cut compile time while dependencies keep release optimization.
 [profile.coverage]
