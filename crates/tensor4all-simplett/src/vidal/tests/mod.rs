@@ -1,4 +1,5 @@
 use super::*;
+use num_complex::Complex64;
 
 #[test]
 fn test_vidal_creation() {
@@ -371,4 +372,98 @@ fn test_vidal_round_trip_of_the_zero_tensor() {
 
     let inverse = InverseTensorTrain::from_tensor_train(&tt).unwrap();
     assert_eq!(inverse.to_tensor_train().sum().unwrap(), 0.0);
+}
+
+fn asymmetric_tt_generic<T, F>(make: F) -> SimpleTensorTrain<T>
+where
+    T: TTScalar + Scalar + Default,
+    F: Fn(usize, usize, usize, usize) -> T,
+{
+    let site_dims = [2, 3, 4];
+    let bond_dims = [1, 2, 3, 1];
+    let mut tensors = Vec::with_capacity(site_dims.len());
+    for (site, &site_dim) in site_dims.iter().enumerate() {
+        let left_dim = bond_dims[site];
+        let right_dim = bond_dims[site + 1];
+        let mut tensor = tensor3_zeros(left_dim, site_dim, right_dim).unwrap();
+        for l in 0..left_dim {
+            for s in 0..site_dim {
+                for r in 0..right_dim {
+                    tensor.set3(l, s, r, make(site, l, s, r));
+                }
+            }
+        }
+        tensors.push(tensor);
+    }
+    SimpleTensorTrain::new(tensors).unwrap()
+}
+
+fn assert_tt_close<T, A, B>(a: &A, b: &B, tol: f64)
+where
+    T: TTScalar + Scalar + std::fmt::Debug,
+    A: AbstractTensorTrain<T>,
+    B: AbstractTensorTrain<T>,
+{
+    let dims = a.site_dims();
+    assert_eq!(dims, b.site_dims());
+    let total: usize = dims.iter().product();
+    for flat in 0..total {
+        let mut multi = vec![0usize; dims.len()];
+        let mut rem = flat;
+        for (d, m) in dims.iter().zip(multi.iter_mut()).rev() {
+            *m = rem % d;
+            rem /= d;
+        }
+        let va = a.evaluate(&multi).unwrap();
+        let vb = b.evaluate(&multi).unwrap();
+        assert!(
+            (va - vb).abs_sq().sqrt() < tol,
+            "evaluation mismatch at {multi:?}: {va:?} vs {vb:?}"
+        );
+    }
+}
+
+fn test_vidal_asymmetric_round_trip_generic<T, F>(make: F)
+where
+    T: TTScalar
+        + Scalar
+        + Default
+        + std::fmt::Debug
+        + ComplexFloat
+        + BackendLinalgScalar
+        + Copy
+        + 'static,
+    <T as TensorScalar>::Real: TensorScalar + ToPrimitive,
+    F: Fn(usize, usize, usize, usize) -> T,
+{
+    let tt = asymmetric_tt_generic(make);
+
+    let vidal = VidalTensorTrain::from_tensor_train(&tt).unwrap();
+    assert_eq!(vidal.len(), 3);
+    assert_eq!(vidal.singular_values(0).len(), tt.link_dim(0).unwrap());
+    assert_eq!(vidal.singular_values(1).len(), tt.link_dim(1).unwrap());
+    assert_tt_close(&tt, &vidal.to_tensor_train(), 1e-8);
+
+    let inverse = InverseTensorTrain::from_tensor_train(&tt).unwrap();
+    assert_eq!(
+        inverse.inverse_singular_values(0).len(),
+        tt.link_dim(0).unwrap()
+    );
+    assert_tt_close(&tt, &inverse.to_tensor_train(), 1e-8);
+}
+
+#[test]
+fn test_vidal_asymmetric_round_trip_f64() {
+    test_vidal_asymmetric_round_trip_generic::<f64, _>(|site, l, s, r| {
+        0.25 * (site + 1) as f64 + 0.1 * l as f64 - 0.05 * s as f64 + 0.03 * r as f64
+    });
+}
+
+#[test]
+fn test_vidal_asymmetric_round_trip_c64() {
+    test_vidal_asymmetric_round_trip_generic::<Complex64, _>(|site, l, s, r| {
+        let re = 0.25 * (site + 1) as f64 + 0.1 * l as f64 - 0.05 * s as f64;
+        let im = 0.03 * r as f64 + 0.07 * (site + 1) as f64 - 0.02 * s as f64;
+        Complex64::new(re, im)
+    });
 }
