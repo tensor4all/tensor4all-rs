@@ -270,7 +270,7 @@ jobs:
           --slow-test-reason 'tensor4all-quanticstransform fourier::compression_bound::tests::certified_cores_are_the_production_cores=certified-core identity check (1.52 s on EPYC 7763)'
           --slow-test-reason 'tensor4all-quanticstransform::patched_fourier uniform_sequential_rejects_certified_and_accepts_valid_variants=uniform sequential option-validation check (2.01 s on EPYC 7763)'
           --slow-test-reason 'tensor4all-treetn::integration src_dropped_columns::adaptive_src_reaches_its_tolerance_on_long_arms=adaptive SRC long-arms tolerance/session check (2.37 s on EPYC 7763)'
-          nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --timings -v
+          nextest -- cargo nextest run --locked --cargo-profile ci-pr --workspace --lib --bins --tests --timings -v
 
       - name: Save the kache store
         # Main only (#1486): the nightly safety-net run, not every merge, since

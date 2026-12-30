@@ -1,0 +1,89 @@
+name: Linux nightly
+
+# Nightly full workspace suite on Linux x86-64 with full optimization
+# (`--cargo-profile ci`). PR CI's Test job compiles the workspace crates at
+# opt-level 0 (`ci-pr`), so this run keeps the release-optimized whole-suite
+# coverage on Linux, matching macos-nightly.yml on macOS.
+
+on:
+  schedule:
+    # 22:37 UTC = 07:37 JST, after CI_rs.yml (22:00) and the other nightlies.
+    - cron: "37 22 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: linux-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI_BUILD_DIAGNOSTICS: target/ci-build-diagnostics
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install HDF5
+        run: sudo apt-get update && sudo apt-get install -y libhdf5-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run workspace tests
+        # The same suite budget as the Linux PR test job (CONTRIBUTING.md, CI
+        # time budget). `--no-fail-fast` reports every Linux-only failure in one run.
+        run: python3 scripts/ci-build-diagnostics.py --budget-seconds 300 nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --no-fail-fast --timings -v
+
+      - name: Run rustdoc tests
+        run: cargo test --locked --doc --profile ci --workspace
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics-${{ github.job }}
+          path: |
+            target/ci-build-diagnostics
+            target/cargo-timings
+          retention-days: 7
+
+  # A separate job, so a run that dies before its last step still reports. One
+  # rolling issue, as macos-nightly.yml, feature-matrix.yml, coverage.yml and
+  # heavy-tests.yml do. Manual dispatches on a branch report in the run only.
+  report:
+    name: Report a failing night
+    needs: linux
+    if: ${{ always() && github.event_name == 'schedule' && (needs.linux.result == 'failure' || needs.linux.result == 'cancelled') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: File or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          label=ci-nightly
+          title="Scheduled Linux nightly is failing"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          printf -v body '%s\n\n%s\n' \
+            "The scheduled Linux x86-64 workspace tests failed in [run ${GITHUB_RUN_ID}](${run_url}) on \`${GITHUB_SHA:0:8}\`." \
+            "Reproduce locally: \`cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests\`"
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$label" --state open \
+            --search "in:title \"$title\"" --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label "$label" --title "$title" --body "$body"
+          fi
