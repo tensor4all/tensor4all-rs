@@ -141,19 +141,44 @@ pub fn triangle_operator(
 /// - t[0, 0, y, x] = 1 if y == x (both 0 or both 1)
 /// - t[0, 1, 1, 0] = 1 (y > x at this position)
 /// - t[1, 1, *, *] = 1 (comparison already made)
-#[allow(clippy::needless_range_loop)]
 fn cumsum_mpo(r: usize) -> Result<SimpleTensorTrain<Complex64>> {
+    let tensors = triangle_mpo_tensors(r, TriangleType::Lower, "cumulative-sum MPO site list")?;
+    SimpleTensorTrain::new(tensors)
+        .map_err(anyhow::Error::new)
+        .context("Failed to create cumsum MPO")
+}
+
+/// Create a triangular matrix MPO as a SimpleTensorTrain.
+///
+/// This is a generalization of `cumsum_mpo` that supports both upper and lower triangles.
+fn triangle_mpo(r: usize, triangle: TriangleType) -> Result<SimpleTensorTrain<Complex64>> {
+    let tensors = triangle_mpo_tensors(r, triangle, "triangle MPO site list")?;
+    SimpleTensorTrain::new(tensors)
+        .map_err(|e| anyhow::anyhow!("Failed to create triangle MPO: {}", e))
+}
+
+/// Build the site tensors of a strict triangular MPO.
+///
+/// Both `cumsum_mpo` and `triangle_mpo` use this construction; the caller
+/// supplies the site-list allocation context so its error message is retained.
+#[allow(clippy::needless_range_loop)]
+fn triangle_mpo_tensors(
+    r: usize,
+    triangle: TriangleType,
+    site_list_context: &str,
+) -> Result<Vec<tensor4all_simplett::Tensor3<Complex64>>> {
     if r < 2 {
         return Err(anyhow::anyhow!(
             "Number of sites must be at least 2, got {r}"
         ));
     }
 
-    let single_tensor = lower_triangle_tensor();
-    let mut tensors = try_vec_with_capacity::<tensor4all_simplett::Tensor3<Complex64>>(
-        "cumulative-sum MPO site list",
-        r,
-    )?;
+    let single_tensor = match triangle {
+        TriangleType::Lower => lower_triangle_tensor(),
+        TriangleType::Upper => upper_triangle_tensor(),
+    };
+    let mut tensors =
+        try_vec_with_capacity::<tensor4all_simplett::Tensor3<Complex64>>(site_list_context, r)?;
 
     for n in 0..r {
         if n == 0 {
@@ -171,18 +196,15 @@ fn cumsum_mpo(r: usize) -> Result<SimpleTensorTrain<Complex64>> {
             }
             tensors.push(t);
         } else if n == r - 1 {
-            // Last tensor: select entries where state is 1 (y > x)
-            // The output is 1 only if comparison was made (state 1)
-            // For the strict lower triangle, the diagonal is excluded
+            // Last tensor: select entries where state is 1 (comparison made)
+            // For the strict triangle, the diagonal is excluded
             let mut t = tensor3_zeros(2, 4, 1)?;
             for cin in 0..2 {
                 for y_bit in 0..2 {
                     for x_bit in 0..2 {
-                        // Sum over cout states, weighted by whether comparison was made
                         let mut sum = Complex64::zero();
                         for cout in 0..2 {
                             let val = single_tensor[cin][cout][y_bit][x_bit];
-                            // Only count if we end in state 1 (comparison made)
                             if cout == 1 {
                                 sum += val;
                             }
@@ -211,81 +233,7 @@ fn cumsum_mpo(r: usize) -> Result<SimpleTensorTrain<Complex64>> {
         }
     }
 
-    SimpleTensorTrain::new(tensors)
-        .map_err(anyhow::Error::new)
-        .context("Failed to create cumsum MPO")
-}
-
-/// Create a triangular matrix MPO as a SimpleTensorTrain.
-///
-/// This is a generalization of `cumsum_mpo` that supports both upper and lower triangles.
-#[allow(clippy::needless_range_loop)]
-fn triangle_mpo(r: usize, triangle: TriangleType) -> Result<SimpleTensorTrain<Complex64>> {
-    if r < 2 {
-        return Err(anyhow::anyhow!(
-            "Number of sites must be at least 2, got {r}"
-        ));
-    }
-
-    let single_tensor = match triangle {
-        TriangleType::Lower => lower_triangle_tensor(),
-        TriangleType::Upper => upper_triangle_tensor(),
-    };
-    let mut tensors = try_vec_with_capacity::<tensor4all_simplett::Tensor3<Complex64>>(
-        "triangle MPO site list",
-        r,
-    )?;
-
-    for n in 0..r {
-        if n == 0 {
-            let mut t = tensor3_zeros(1, 4, 2)?;
-            for cout in 0..2 {
-                for y_bit in 0..2 {
-                    for x_bit in 0..2 {
-                        let val = single_tensor[0][cout][y_bit][x_bit];
-                        let s = y_bit * 2 + x_bit;
-                        t.set3(0, s, cout, val);
-                    }
-                }
-            }
-            tensors.push(t);
-        } else if n == r - 1 {
-            let mut t = tensor3_zeros(2, 4, 1)?;
-            for cin in 0..2 {
-                for y_bit in 0..2 {
-                    for x_bit in 0..2 {
-                        let mut sum = Complex64::zero();
-                        for cout in 0..2 {
-                            let val = single_tensor[cin][cout][y_bit][x_bit];
-                            if cout == 1 {
-                                sum += val;
-                            }
-                        }
-                        let s = y_bit * 2 + x_bit;
-                        t.set3(cin, s, 0, sum);
-                    }
-                }
-            }
-            tensors.push(t);
-        } else {
-            let mut t = tensor3_zeros(2, 4, 2)?;
-            for cin in 0..2 {
-                for cout in 0..2 {
-                    for y_bit in 0..2 {
-                        for x_bit in 0..2 {
-                            let val = single_tensor[cin][cout][y_bit][x_bit];
-                            let s = y_bit * 2 + x_bit;
-                            t.set3(cin, s, cout, val);
-                        }
-                    }
-                }
-            }
-            tensors.push(t);
-        }
-    }
-
-    SimpleTensorTrain::new(tensors)
-        .map_err(|e| anyhow::anyhow!("Failed to create triangle MPO: {}", e))
+    Ok(tensors)
 }
 
 /// Create the single-site tensor for the strict lower triangle.
