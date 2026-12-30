@@ -1,0 +1,63 @@
+name: clone pilot
+
+# Warning-only pilot for tensor4all/tensor4all-rs#1992: report newly added
+# duplicated Rust token blocks in a pull request. This job is advisory and is
+# not a required check; it has read-only contents permission, uploads nothing,
+# uses no external service and never checks out or executes PR code. Like the
+# deterministic review bot, it checks out the trusted base revision and only
+# fetches the PR head as a git object for the diff.
+on:
+  pull_request:
+    branches: [main, develop]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clone-pilot-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  clone-pilot:
+    name: duplicated Rust blocks (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted base revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch PR head for diff only
+        id: refs
+        run: |
+          set -euo pipefail
+          pr_ref="refs/remotes/origin/pr-${{ github.event.pull_request.number }}"
+          expected_head="${{ github.event.pull_request.head.sha }}"
+          git fetch --no-tags --no-recurse-submodules origin \
+            "+refs/pull/${{ github.event.pull_request.number }}/head:${pr_ref}"
+          actual_head="$(git rev-parse "${pr_ref}")"
+          if [ "${actual_head}" != "${expected_head}" ]; then
+            echo "Fetched PR head ${actual_head}, but event head is ${expected_head}." >&2
+            exit 1
+          fi
+          merge_base="$(git merge-base HEAD "${pr_ref}")"
+          echo "base=${merge_base}" >> "${GITHUB_OUTPUT}"
+          echo "head=${actual_head}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run clone pilot (warning-only)
+        run: |
+          set -euo pipefail
+          if [ ! -f scripts/check-clone-pilot.py ]; then
+            echo "Clone pilot script is not on the base revision yet; skipping." | tee -a "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          python3 scripts/check-clone-pilot.py \
+            --base "${{ steps.refs.outputs.base }}" \
+            --head "${{ steps.refs.outputs.head }}" \
+            --summary "${GITHUB_STEP_SUMMARY}"
