@@ -183,7 +183,7 @@ where
         .saturating_mul(combined_rank)
 }
 
-fn run_cost_ordered_jobs_on_lanes<Job, Out, F>(
+pub(super) fn run_cost_ordered_jobs_on_lanes<Job, Out, F>(
     lanes: &mut hataori_tenferro::TenferroLanes,
     jobs: Vec<(usize, usize, u128, Job)>,
     limit: Option<NonZeroUsize>,
