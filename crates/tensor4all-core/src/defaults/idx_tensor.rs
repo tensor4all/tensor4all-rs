@@ -6527,16 +6527,16 @@ impl IdxTensor {
         }
         let absolute_ok = if diff.is_zero() {
             true
-        } else if atol == 0.0 || diff.infinite {
+        } else if atol == 0.0 || diff.is_infinite() {
             false
         } else {
             diff.is_at_most(atol)
         };
         let relative_ok = if rtol == 0.0 || diff.is_zero() {
             diff.is_zero()
-        } else if diff.infinite {
-            lhs_norm.infinite || rhs_norm.infinite
-        } else if lhs_norm.infinite || rhs_norm.infinite {
+        } else if diff.is_infinite() {
+            lhs_norm.is_infinite() || rhs_norm.is_infinite()
+        } else if lhs_norm.is_infinite() || rhs_norm.is_infinite() {
             true
         } else {
             // Relative to the larger of the two norms.

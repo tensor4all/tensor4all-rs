@@ -3,9 +3,12 @@
 use anyhow::anyhow;
 use num_complex::ComplexFloat;
 
-use super::{qr_backend_in, src_error_estimate_general_with};
+use super::{
+    qr_backend_in, scalar_components, src_error_estimate_general_with, unscaled_sumsq_is_safe,
+};
 use super::{BackendLinalgError, MatrixSolveScalar, SrcErrorEstimate};
 use crate::matrix::Matrix;
+use crate::ScaledSumSquares;
 use tenferro::TypedTensor;
 
 /// Relative rank threshold of the QR of a `rows x width` SRC sketch: a remainder
@@ -91,18 +94,45 @@ where
     }
     let entries = factor.as_col_major_slice();
     let size = |value: &T| {
-        let (re, im) = (value.re(), value.im());
-        let largest = if re.abs() > im.abs() { re } else { im };
-        num_traits::cast::<_, f64>(largest).map_or(f64::NAN, f64::abs)
+        let (real, imaginary) = scalar_components(*value);
+        real.abs().max(imaginary.abs())
     };
-    // `f64::max` would hide a NaN.
-    if entries.iter().any(|value| !size(value).is_finite()) {
+    if entries.iter().any(|value| {
+        let (real, imaginary) = scalar_components(*value);
+        !real.is_finite() || !imaginary.is_finite()
+    }) {
         return Err(anyhow!("SRC estimator requires finite entries in its factor").into());
     }
     let scale = entries.iter().map(size).fold(0.0, f64::max);
-    let unit = <T as num_traits::NumCast>::from(scale.recip())
-        .filter(|_| scale.recip().is_finite())
-        .ok_or_else(|| anyhow!("SRC estimator requires a nonzero factor"))?;
+    if scale == 0.0 {
+        return Err(anyhow!("SRC estimator requires a nonzero factor").into());
+    }
+    // Keep the existing single multiply for ordinary scales. When its
+    // reciprocal is outside the scalar range, two square-root factors normalize
+    // without forming `1 / scale`.
+    let reciprocal = scale.recip();
+    let unit = reciprocal
+        .is_finite()
+        .then(|| <T as num_traits::NumCast>::from(reciprocal))
+        .flatten()
+        .filter(|unit| {
+            let (real, imaginary) = scalar_components(*unit);
+            real.is_finite() && imaginary.is_finite()
+        });
+    let root_unit = if unit.is_none() {
+        let root = scale.sqrt().recip();
+        <T as num_traits::NumCast>::from(root)
+            .filter(|_| root.is_finite())
+            .filter(|root_unit| {
+                let (real, imaginary) = scalar_components(*root_unit);
+                real.is_finite() && imaginary.is_finite()
+            })
+    } else {
+        None
+    };
+    if unit.is_none() && root_unit.is_none() {
+        return Err(anyhow!("SRC estimator scale cannot be represented").into());
+    }
 
     let total = rank
         .checked_add(width)
@@ -113,10 +143,27 @@ where
     for (column, values) in entries.chunks_exact(rank).enumerate() {
         let mut norm_sq = 0.0;
         for (row, &value) in values.iter().enumerate() {
-            stacked[[row, column]] = value * unit;
-            norm_sq += stacked[[row, column]].matrix_abs_sq();
+            let normalized = if let Some(unit) = unit {
+                value * unit
+            } else if let Some(root_unit) = root_unit {
+                value * root_unit * root_unit
+            } else {
+                return Err(anyhow!("SRC estimator scale cannot be represented").into());
+            };
+            stacked[[row, column]] = normalized;
+            norm_sq += normalized.matrix_abs_sq();
         }
-        norms.push(norm_sq.sqrt());
+        let norm = if unscaled_sumsq_is_safe(norm_sq, rank) {
+            norm_sq.sqrt()
+        } else {
+            let mut norm_squares = ScaledSumSquares::default();
+            for row in 0..rank {
+                let (real, imaginary) = scalar_components(stacked[[row, column]]);
+                norm_squares.add_components(real, imaginary);
+            }
+            norm_squares.norm()
+        };
+        norms.push(norm);
     }
     let largest = norms.iter().copied().fold(0.0, f64::max);
     let factor = src_rank_tolerance(rows, width) * ((width - rank) as f64).sqrt();
