@@ -2005,7 +2005,8 @@ impl MatrixScalar for f64 {
 
 impl MatrixScalar for f32 {
     fn matrix_abs_sq(self) -> f64 {
-        (self * self) as f64
+        let value = self as f64;
+        value * value
     }
 }
 
@@ -2017,7 +2018,9 @@ impl MatrixScalar for Complex64 {
 
 impl MatrixScalar for Complex32 {
     fn matrix_abs_sq(self) -> f64 {
-        self.norm_sqr() as f64
+        let real = self.re as f64;
+        let imaginary = self.im as f64;
+        real * real + imaginary * imaginary
     }
 }
 

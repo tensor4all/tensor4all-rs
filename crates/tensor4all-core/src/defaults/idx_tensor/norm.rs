@@ -8,46 +8,14 @@
 //! and a subnormal result is rounded once more.
 
 use num_complex::Complex64;
-use tensor4all_tensorbackend::StorageScalar;
+use tensor4all_tensorbackend::{CompensatedSum, ScaledSumSquares, StorageScalar};
+
+pub(super) type Lassq = ScaledSumSquares;
 
 /// Real components that [`sum_of_squares`] adds without compensation. A larger
 /// block is faster and less accurate, see
 /// `docs/experiments/2026-12-29-1973-norm-summation.md`.
 const BLOCK_COMPONENTS: usize = 64;
-
-/// A sum that carries its rounding error along (Knuth's two-sum), so that for
-/// nonnegative terms only an error of second order in the roundoff grows with
-/// their number.
-#[derive(Clone, Copy, Debug, Default)]
-struct CompensatedSum {
-    sum: f64,
-    error: f64,
-}
-
-impl CompensatedSum {
-    #[inline(always)]
-    fn add(&mut self, value: f64) {
-        let sum = self.sum + value;
-        let added = sum - self.sum;
-        self.error += (self.sum - (sum - added)) + (value - added);
-        self.sum = sum;
-    }
-
-    /// Multiply by a power of two, which is exact unless the result underflows.
-    fn scale(&mut self, factor: f64) {
-        self.sum *= factor;
-        self.error *= factor;
-    }
-
-    fn value(&self) -> f64 {
-        // The error term of an infinite sum is NaN.
-        if self.sum.is_finite() {
-            self.sum + self.error
-        } else {
-            self.sum
-        }
-    }
-}
 
 /// `sum |factor * value|^2` in `f64`: plain sums over short blocks, added with
 /// compensation. NaN if an element is NaN, infinite if a square overflows.
@@ -147,16 +115,13 @@ pub(crate) fn dense_norm<const SQUARED: bool>(values: &[impl StorageScalar]) -> 
 
 /// The norm of values without NaN whose squares overflow or underflow.
 #[cold]
-fn scaled_norm(values: &[impl StorageScalar]) -> f64 {
-    let largest = values.iter().fold(0.0_f64, |largest, value| {
-        let (re, im) = value.widened_parts();
-        largest.max(re.abs()).max(im.abs())
-    });
-    if largest == 0.0 || largest.is_infinite() {
-        return largest;
+fn scaled_norm<T: StorageScalar>(values: &[T]) -> f64 {
+    let mut norm = ScaledSumSquares::default();
+    for &value in values {
+        let (real, imaginary) = value.widened_parts();
+        norm.add_components(real, imaginary);
     }
-    let scale = power_of_two_scale(largest);
-    scale * sum_of_squares(values, scale.recip()).sqrt()
+    norm.norm()
 }
 
 /// The norm of `len` values that `visit` passes on one at a time, for payloads
@@ -180,107 +145,6 @@ pub(super) fn visited_norm<const SQUARED: bool, E>(
         }
     };
     Ok(finish::<SQUARED>(norm))
-}
-
-/// A sum of squares kept as `scale^2 * sumsq`, so that no square overflows or
-/// underflows harmfully. The scale is a power of two: changing it does not round.
-#[derive(Debug, Default)]
-pub(super) struct Lassq {
-    scale: f64,
-    sumsq: CompensatedSum,
-    pub(super) infinite: bool,
-}
-
-/// The largest power of two that is at most `value`, for a positive finite
-/// `value`; the smallest normal number if `value` is subnormal.
-fn power_of_two_scale(value: f64) -> f64 {
-    const EXPONENT_BITS: u64 = 0x7ff0_0000_0000_0000;
-    f64::from_bits(value.to_bits() & EXPONENT_BITS).max(f64::MIN_POSITIVE)
-}
-
-impl Lassq {
-    fn raise_scale(&mut self, scale: f64) {
-        if self.scale < scale {
-            let ratio = self.scale / scale;
-            self.sumsq.scale(ratio * ratio);
-            self.scale = scale;
-        }
-    }
-
-    fn add_component(&mut self, value: f64) {
-        let value = value.abs();
-        if value == 0.0 {
-            return;
-        }
-        if value.is_infinite() {
-            self.infinite = true;
-            return;
-        }
-        self.raise_scale(power_of_two_scale(value));
-        let ratio = value / self.scale;
-        self.sumsq.add(ratio * ratio);
-    }
-
-    pub(super) fn add_complex(&mut self, value: Complex64) {
-        self.add_component(value.re);
-        self.add_component(value.im);
-    }
-
-    fn add_component_difference(&mut self, lhs: f64, rhs: f64) {
-        if lhs == rhs {
-            return;
-        }
-        // Scale first: the difference of two finite values can overflow.
-        let scale = power_of_two_scale(lhs.abs().max(rhs.abs()));
-        self.raise_scale(scale);
-        let ratio = (lhs / scale - rhs / scale) * (scale / self.scale);
-        self.sumsq.add(ratio * ratio);
-    }
-
-    pub(super) fn add_complex_difference(&mut self, lhs: Complex64, rhs: Complex64) {
-        self.add_component_difference(lhs.re, rhs.re);
-        self.add_component_difference(lhs.im, rhs.im);
-    }
-
-    pub(super) fn is_zero(&self) -> bool {
-        !self.infinite && self.scale == 0.0
-    }
-
-    pub(super) fn norm(&self) -> f64 {
-        if self.infinite {
-            f64::INFINITY
-        } else if self.scale == 0.0 {
-            0.0
-        } else {
-            self.scale * self.sumsq.value().sqrt()
-        }
-    }
-
-    /// Whether this finite, nonzero norm is at most `bound`, for `bound > 0`.
-    pub(super) fn is_at_most(&self, bound: f64) -> bool {
-        self.sumsq.value().sqrt() <= self.in_own_scale(bound, 1.0)
-    }
-
-    /// Whether this finite, nonzero norm is at most `factor` times the finite
-    /// norm `reference`, for `factor > 0`.
-    pub(super) fn is_at_most_times(&self, factor: f64, reference: &Self) -> bool {
-        (self.sumsq.value() / reference.sumsq.value()).sqrt()
-            <= self.in_own_scale(factor, reference.scale)
-    }
-
-    /// `factor * scale / self.scale`, for a `scale` that is a power of two or zero.
-    ///
-    /// Comparing in this scale avoids rounding a small norm to a subnormal number.
-    /// The result is exact unless it leaves the normal range, where it is far
-    /// above or below every value it is compared with.
-    fn in_own_scale(&self, factor: f64, scale: f64) -> f64 {
-        // The order keeps a subnormal `factor` exact when `scale >= self.scale`.
-        if scale >= 1.0 {
-            factor * scale / self.scale
-        } else {
-            factor * (scale / self.scale)
-        }
-    }
 }
 
 #[cfg(test)]

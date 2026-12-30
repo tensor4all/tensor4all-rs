@@ -55,6 +55,8 @@ mod memory;
 /// The engine-free shared runtime (`Runtime`) and its `&mut`-engine entries.
 mod runtime;
 #[cfg(feature = "explicit-context")]
+mod scaled_sum_squares;
+#[cfg(feature = "explicit-context")]
 /// Tensor snapshot storage types and low-level dense/diagonal kernels.
 mod storage;
 #[cfg(feature = "explicit-context")]
@@ -127,6 +129,9 @@ pub use matrix::{
 pub use memory::{release_process_allocator_cached_memory, AllocatorPressureRelief};
 #[cfg(feature = "explicit-context")]
 pub use runtime::{Runtime, RuntimeError};
+#[cfg(feature = "explicit-context")]
+#[doc(hidden)]
+pub use scaled_sum_squares::{CompensatedSum, ScaledSumSquares};
 #[cfg(feature = "explicit-context")]
 pub use storage::{
     scale_target_dtype, NonfiniteFlags, Storage, StorageError, StorageKind, StorageResult,

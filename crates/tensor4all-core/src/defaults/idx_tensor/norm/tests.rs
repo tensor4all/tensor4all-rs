@@ -174,7 +174,7 @@ fn scaled_sum_is_accurate_for_rising_and_falling_entries() {
     let expected = (n * (n + 1) * (2 * n + 1) / 6) as f64;
     let sum = |values: &mut dyn Iterator<Item = u64>| {
         let mut sum = Lassq::default();
-        values.for_each(|k| sum.add_complex(Complex64::new(k as f64, 0.0)));
+        values.for_each(|k| sum.add_components(k as f64, 0.0));
         sum.norm().powi(2)
     };
     assert_accurate(sum(&mut (1..=n)), expected, "rising");
