@@ -61,15 +61,17 @@ where
             f,
             local_dims,
             pivot,
-            best_value,
-            best_sq,
-            Scalar::abs_val_from_sq(best_value, best_sq),
-            max_sweep,
-            0,
-            0,
-            0,
-            false,
-            None,
+            ColdSearchState {
+                best_value,
+                best_sq,
+                best_abs: Scalar::abs_val_from_sq(best_value, best_sq),
+                max_sweep,
+                start_sweep: 0,
+                start_axis: 0,
+                start_coordinate: 0,
+                sweep_improved: false,
+                pending: None,
+            },
         );
     }
 
@@ -90,22 +92,24 @@ where
                             f,
                             local_dims,
                             pivot,
-                            best_value,
-                            best_sq,
-                            val_f,
-                            max_sweep,
-                            sweep,
-                            i,
-                            d + 1,
-                            improved,
-                            Some(PendingPivot {
-                                axis: i,
-                                coordinate: d,
-                                previous_coordinate: bak,
-                                value,
-                                value_sq,
-                                value_abs: stable_abs,
-                            }),
+                            ColdSearchState {
+                                best_value,
+                                best_sq,
+                                best_abs: val_f,
+                                max_sweep,
+                                start_sweep: sweep,
+                                start_axis: i,
+                                start_coordinate: d + 1,
+                                sweep_improved: improved,
+                                pending: Some(PendingPivot {
+                                    axis: i,
+                                    coordinate: d,
+                                    previous_coordinate: bak,
+                                    value,
+                                    value_sq,
+                                    value_abs: stable_abs,
+                                }),
+                            },
                         );
                     }
                     val_f = value_abs;
@@ -135,57 +139,65 @@ struct PendingPivot<T> {
     value_abs: f64,
 }
 
+struct ColdSearchState<T> {
+    best_value: T,
+    best_sq: f64,
+    best_abs: f64,
+    max_sweep: usize,
+    start_sweep: usize,
+    start_axis: usize,
+    start_coordinate: usize,
+    sweep_improved: bool,
+    pending: Option<PendingPivot<T>>,
+}
+
 #[cold]
 #[inline(never)]
 fn opt_first_pivot_cold<T, F>(
     f: &F,
     local_dims: &[usize],
     mut pivot: MultiIndex,
-    mut best_value: T,
-    mut best_sq: f64,
-    mut best_abs: f64,
-    max_sweep: usize,
-    start_sweep: usize,
-    start_axis: usize,
-    start_coordinate: usize,
-    sweep_improved: bool,
-    mut pending: Option<PendingPivot<T>>,
+    mut state: ColdSearchState<T>,
 ) -> MultiIndex
 where
     T: Scalar + TTScalar,
     F: Fn(&MultiIndex) -> T,
 {
-    for sweep in start_sweep..max_sweep {
-        let first_axis = if sweep == start_sweep { start_axis } else { 0 };
-        let mut improved = if sweep == start_sweep {
-            sweep_improved
+    for sweep in state.start_sweep..state.max_sweep {
+        let first_axis = if sweep == state.start_sweep {
+            state.start_axis
+        } else {
+            0
+        };
+        let mut improved = if sweep == state.start_sweep {
+            state.sweep_improved
         } else {
             false
         };
 
-        if sweep == start_sweep {
-            if let Some(candidate) = pending.take() {
-                if candidate.value.abs_val_is_greater(
-                    candidate.value_sq,
-                    candidate.value_abs,
-                    best_value,
-                    best_sq,
-                    best_abs,
-                ) {
-                    pivot[candidate.axis] = candidate.coordinate;
-                    best_value = candidate.value;
-                    best_sq = candidate.value_sq;
-                    best_abs = candidate.value_abs;
-                    improved = true;
-                } else {
-                    pivot[candidate.axis] = candidate.previous_coordinate;
-                }
+        if sweep == state.start_sweep
+            && let Some(candidate) = state.pending.take()
+        {
+            if candidate.value.abs_val_is_greater(
+                candidate.value_sq,
+                candidate.value_abs,
+                state.best_value,
+                state.best_sq,
+                state.best_abs,
+            ) {
+                pivot[candidate.axis] = candidate.coordinate;
+                state.best_value = candidate.value;
+                state.best_sq = candidate.value_sq;
+                state.best_abs = candidate.value_abs;
+                improved = true;
+            } else {
+                pivot[candidate.axis] = candidate.previous_coordinate;
             }
         }
 
         for axis in first_axis..local_dims.len() {
-            let first_coordinate = if sweep == start_sweep && axis == start_axis {
-                start_coordinate
+            let first_coordinate = if sweep == state.start_sweep && axis == state.start_axis {
+                state.start_coordinate
             } else {
                 0
             };
@@ -195,10 +207,16 @@ where
                 let value = f(&pivot);
                 let value_sq = Scalar::abs_sq(value);
                 let value_abs = Scalar::abs_val_from_sq(value, value_sq);
-                if value.abs_val_is_greater(value_sq, value_abs, best_value, best_sq, best_abs) {
-                    best_value = value;
-                    best_sq = value_sq;
-                    best_abs = value_abs;
+                if value.abs_val_is_greater(
+                    value_sq,
+                    value_abs,
+                    state.best_value,
+                    state.best_sq,
+                    state.best_abs,
+                ) {
+                    state.best_value = value;
+                    state.best_sq = value_sq;
+                    state.best_abs = value_abs;
                     improved = true;
                 } else {
                     pivot[axis] = previous_coordinate;
