@@ -429,7 +429,7 @@ where
     site_tensors
         .iter()
         .flat_map(|tensor| tensor.iter())
-        .map(|&value| Scalar::abs_sq(value).sqrt())
+        .map(|&value| value.abs_val_from_sq(Scalar::abs_sq(value)))
         .fold(0.0_f64, f64::max)
 }
 

@@ -115,3 +115,18 @@ fn find_new_pivot_covers_success_and_error_paths() {
         Err(MatrixCIError::FullRank)
     ));
 }
+
+#[test]
+fn find_new_pivot_in_handles_extreme_finite_errors() {
+    let ci = ExactCi::new(from_vec2d(vec![vec![0.0_f64; 4]]), Vec::new(), Vec::new());
+
+    for values in [
+        [1.5e154, 2.0e154, 1.0e100, 1.0e-162],
+        [1.0e-162, 1.5e-162, 1.0e-200, 1.0e-300],
+    ] {
+        let matrix = from_vec2d(vec![values.to_vec()]);
+        let ((row, col), error) = ci.find_new_pivot_in(&matrix, &[0], &[0, 1, 2, 3]).unwrap();
+        assert_eq!((row, col), (0, 1));
+        assert_eq!(error, values[1]);
+    }
+}

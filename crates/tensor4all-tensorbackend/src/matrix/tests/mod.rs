@@ -514,6 +514,70 @@ fn test_submatrix_argmax() {
     assert_eq!((r, c), (2, 2));
 }
 
+fn assert_submatrix_argmax_col<T: MatrixScalar>(values: &[T], expected_col: usize) {
+    let matrix = from_vec2d(vec![values.to_vec()]);
+    let (row, col, _) = submatrix_argmax(&matrix, 0..1, 0..values.len());
+    assert_eq!((row, col), (0, expected_col));
+}
+
+#[test]
+fn submatrix_argmax_keeps_order_for_normal_values_and_handles_extreme_finite_values() {
+    use Complex32 as C32;
+    use Complex64 as C64;
+
+    assert_submatrix_argmax_col(&[3.0_f64, -3.0], 0);
+    assert_submatrix_argmax_col(&[3.0_f32, -3.0], 0);
+    assert_submatrix_argmax_col(&[C64::new(3.0, 0.0), C64::new(0.0, -3.0)], 0);
+    assert_submatrix_argmax_col(&[C32::new(3.0, 0.0), C32::new(0.0, -3.0)], 0);
+
+    for values in [
+        vec![1.5e154_f64, 2.0e154],
+        vec![1.0e-162_f64, 1.5e-162],
+        vec![1.5e154_f64, 2.0e154, 1.0e100, 1.0e-162],
+    ] {
+        assert_submatrix_argmax_col(&values, 1);
+    }
+    for values in [
+        vec![2.0e19_f32, 3.0e19],
+        vec![1.0e-23_f32, 1.5e-23],
+        vec![2.0e19_f32, 3.0e19, 1.0e10, 1.0e-23],
+    ] {
+        assert_submatrix_argmax_col(&values, 1);
+    }
+    for values in [
+        vec![C64::new(1.0e154, 1.0e154), C64::new(1.1e154, 1.1e154)],
+        vec![C64::new(0.5e-162, 0.5e-162), C64::new(0.8e-162, 0.8e-162)],
+        vec![
+            C64::new(f64::MAX, f64::MAX * 0.5),
+            C64::new(f64::MAX, f64::MAX),
+        ],
+        vec![
+            C64::new(1.0e154, 1.0e154),
+            C64::new(1.1e154, 1.1e154),
+            C64::new(1.0, 0.0),
+            C64::new(1.0e-162, 0.0),
+        ],
+    ] {
+        assert_submatrix_argmax_col(&values, 1);
+    }
+    for values in [
+        vec![C32::new(1.5e19, 1.5e19), C32::new(2.0e19, 2.0e19)],
+        vec![C32::new(0.5e-23, 0.5e-23), C32::new(0.8e-23, 0.8e-23)],
+        vec![
+            C32::new(f32::MAX, f32::MAX * 0.5),
+            C32::new(f32::MAX, f32::MAX),
+        ],
+        vec![
+            C32::new(1.5e19, 1.5e19),
+            C32::new(2.0e19, 2.0e19),
+            C32::new(1.0, 0.0),
+            C32::new(1.0e-23, 0.0),
+        ],
+    ] {
+        assert_submatrix_argmax_col(&values, 1);
+    }
+}
+
 #[test]
 fn test_mat_mul() {
     let a = from_vec2d(vec![vec![1.0, 2.0], vec![3.0, 4.0]]);

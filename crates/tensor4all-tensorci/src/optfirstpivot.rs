@@ -37,6 +37,7 @@ use tensor4all_simplett::TTScalar;
 /// // Should find the maximum: f(3,3) = 49.0
 /// assert_eq!(pivot, vec![3, 3]);
 /// ```
+#[inline]
 pub fn opt_first_pivot<T, F>(
     f: &F,
     local_dims: &[usize],
@@ -49,7 +50,9 @@ where
 {
     let n = local_dims.len();
     let mut pivot = first_pivot.to_vec();
-    let mut val_f = f64::sqrt(Scalar::abs_sq(f(&pivot)));
+    let min_positive = T::min_positive();
+    let min_abs = min_positive.sqrt();
+    let mut val_f = Scalar::abs_sq(f(&pivot)).sqrt();
 
     for _ in 0..max_sweep {
         let prev_val = val_f;
@@ -57,9 +60,29 @@ where
             for d in 0..local_dims[i] {
                 let bak = pivot[i];
                 pivot[i] = d;
-                let new_val = f64::sqrt(Scalar::abs_sq(f(&pivot)));
-                if new_val > val_f {
-                    val_f = new_val;
+                let value = f(&pivot);
+                let value_sq = Scalar::abs_sq(value);
+                let value_abs = value_sq.sqrt();
+                if value_abs > val_f {
+                    val_f = value_abs;
+                } else if value_abs == val_f {
+                    let value_is_abnormal = !value_sq.is_finite() || value_sq < min_positive;
+                    let best_may_be_abnormal = !val_f.is_finite() || val_f <= min_abs;
+                    let use_stable_comparison = value_is_abnormal || best_may_be_abnormal;
+                    let improves = if use_stable_comparison {
+                        pivot[i] = bak;
+                        let best_value = f(&pivot);
+                        let best_sq = Scalar::abs_sq(best_value);
+                        stable_abs_improves(value, value_sq, value_abs, best_value, best_sq, val_f)
+                    } else {
+                        false
+                    };
+                    if improves {
+                        pivot[i] = d;
+                        val_f = value_abs;
+                    } else {
+                        pivot[i] = bak;
+                    }
                 } else {
                     pivot[i] = bak;
                 }
@@ -71,6 +94,19 @@ where
     }
 
     pivot
+}
+
+#[cold]
+#[inline(never)]
+fn stable_abs_improves<T: Scalar>(
+    value: T,
+    value_sq: f64,
+    value_abs: f64,
+    best_value: T,
+    best_sq: f64,
+    best_abs: f64,
+) -> bool {
+    value.abs_val_is_greater(value_sq, value_abs, best_value, best_sq, best_abs)
 }
 
 #[cfg(test)]
