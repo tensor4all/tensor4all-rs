@@ -1,7 +1,7 @@
 use super::{evaluate_candidate_matrix, update_edge, update_edge_default};
 use crate::batch::EVALUATION_CHUNK_POINTS;
 use crate::evaluation::BatchExecution;
-use crate::test_support::assert_scalar_close;
+use crate::test_support::{assert_scalar_close, two_site_graph};
 use crate::{
     ncols_2d, DefaultProposer, GlobalIndexBatch, PivotCandidateProposer, SubtreeKey, TreeTCI2,
     TreeTciEdge, TreeTciGraph,
@@ -18,10 +18,6 @@ fn no_truncation_options() -> RrLUOptions {
         abs_tol: 0.0,
         left_orthogonal: true,
     }
-}
-
-fn two_site_graph() -> TreeTciGraph {
-    TreeTciGraph::new(2, &[TreeTciEdge::new(0, 1)]).unwrap()
 }
 
 #[test]

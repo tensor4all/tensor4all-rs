@@ -3,7 +3,9 @@ use super::{
     FullPivLuScalar,
 };
 use crate::batch::EVALUATION_CHUNK_POINTS;
-use crate::test_support::{assert_complex_slice_close, assert_scalar_close};
+use crate::test_support::{
+    assert_complex_slice_close, assert_scalar_close, sample_graph, two_site_graph,
+};
 use crate::{
     column_2d, ncols_2d, optimize_default, GlobalIndexBatch, MultiIndex, SubtreeKey, TreeTCI2,
     TreeTciEdge, TreeTciGraph, TreeTciOptions,
@@ -48,10 +50,6 @@ fn materialize_in_context(
             to_treetn_chunked(state, &mut execution, center, chunk_points)
         })
         .map_err(|error| crate::TreeTciError::from(anyhow::Error::new(error)))?
-}
-
-fn two_site_graph() -> TreeTciGraph {
-    TreeTciGraph::new(2, &[TreeTciEdge::new(0, 1)]).unwrap()
 }
 
 #[test]
@@ -118,22 +116,6 @@ fn to_treetn_preserves_two_site_identity_evaluations() {
 fn chain_graph() -> TreeTciGraph {
     let edges: Vec<TreeTciEdge> = (0..5).map(|i| TreeTciEdge::new(i, i + 1)).collect();
     TreeTciGraph::new(6, &edges).unwrap()
-}
-
-/// Sites 1 and 4 have degree 3.
-fn branched_graph() -> TreeTciGraph {
-    TreeTciGraph::new(
-        7,
-        &[
-            TreeTciEdge::new(0, 1),
-            TreeTciEdge::new(1, 2),
-            TreeTciEdge::new(1, 3),
-            TreeTciEdge::new(3, 4),
-            TreeTciEdge::new(4, 5),
-            TreeTciEdge::new(4, 6),
-        ],
-    )
-    .unwrap()
 }
 
 /// A smooth, non-separable function of the point.
@@ -263,7 +245,7 @@ fn fill_configurations(
 fn fill_tensor_values_matches_reference_point_order() {
     for (graph, local_dims) in [
         (chain_graph(), vec![2, 3, 2, 3, 2, 3]),
-        (branched_graph(), vec![2, 3, 2, 2, 3, 2, 3]),
+        (sample_graph(), vec![2, 3, 2, 2, 3, 2, 3]),
     ] {
         let state = converged_state(graph, local_dims);
         assert!(state.max_bond_dim() >= 2);
@@ -303,7 +285,7 @@ fn fill_tensor_values_matches_reference_point_order() {
 fn memoized_fill_tensor_values_matches_the_plain_route() {
     for (graph, local_dims) in [
         (chain_graph(), vec![2, 3, 2, 3, 2, 3]),
-        (branched_graph(), vec![2, 3, 2, 2, 3, 2, 3]),
+        (sample_graph(), vec![2, 3, 2, 2, 3, 2, 3]),
     ] {
         let state = converged_state(graph, local_dims);
         for (in_keys, out_keys, central) in fill_configurations(&state) {
@@ -443,7 +425,7 @@ fn tensor_bits(tn: &TreeTN<IdxTensor, usize>, n_sites: usize) -> Vec<(Vec<usize>
 fn to_treetn_is_independent_of_chunk_size_on_chain_and_branched_tree() {
     for (graph, local_dims) in [
         (chain_graph(), vec![2, 3, 2, 3, 2, 3]),
-        (branched_graph(), vec![2, 3, 2, 2, 3, 2, 3]),
+        (sample_graph(), vec![2, 3, 2, 2, 3, 2, 3]),
     ] {
         let state = converged_state(graph, local_dims.clone());
         let n_sites = local_dims.len();
@@ -666,7 +648,7 @@ where
     for (graph, dims) in [
         (chain_graph(), vec![2; 6]),
         // Degree-three junctions at sites 1 and 4 have no physical variable.
-        (branched_graph(), vec![2, 1, 2, 2, 1, 2, 2]),
+        (sample_graph(), vec![2, 1, 2, 2, 1, 2, 2]),
     ] {
         let n_sites = dims.len();
         let mut state = TreeTCI2::<T>::new(dims, graph).unwrap();
