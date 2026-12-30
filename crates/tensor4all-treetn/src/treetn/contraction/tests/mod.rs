@@ -1,5 +1,6 @@
 mod block_entries;
 mod exact_local;
+mod session_adapters;
 mod src_session;
 mod structured_delta;
 
