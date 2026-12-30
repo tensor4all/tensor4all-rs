@@ -513,40 +513,65 @@ struct BranchMessageBatch<'a, T> {
 /// The first fold of a branch message depends on a point only through its
 /// physical value and its first child's message, so the group's GEMM needs one
 /// column per distinct pair, however many points share it.
-struct SharedPrefixes {
+struct SharedPrefixes<'a> {
     /// One point per distinct message, in first-seen order: the GEMM's columns.
-    representatives: Vec<usize>,
+    representatives: &'a [usize],
     /// The GEMM column of each of the group's points, in the group's order.
+    column_of_point: &'a [usize],
+}
+
+/// Numbers the [`SharedPrefixes`] of one group after the other in the same
+/// buffers. A group of one point needs none of them, so a batch whose points
+/// all differ in their physical value allocates nothing here.
+#[derive(Default)]
+struct PrefixNumbering {
+    column_of_assignment: FxHashMap<usize, usize>,
+    representatives: Vec<usize>,
     column_of_point: Vec<usize>,
 }
 
-impl SharedPrefixes {
+impl PrefixNumbering {
     /// Numbers the distinct `assignments` of the group's `points`.
     ///
     /// # Errors
     ///
-    /// Returns an error when `assignments` holds no entry for one of `points`.
-    fn new(points: &[usize], assignments: &[usize]) -> Result<Self> {
-        let mut columns = FxHashMap::<usize, usize>::default();
-        let mut representatives = Vec::new();
-        let column_of_point = points
-            .iter()
-            .map(|&point| {
+    /// Returns an error when `assignments` holds no entry for one of several
+    /// `points`; the assignment of a single point is not read.
+    fn number<'a>(
+        &'a mut self,
+        points: &'a [usize],
+        assignments: &[usize],
+    ) -> Result<SharedPrefixes<'a>> {
+        let prefixes = if points.len() == 1 {
+            SharedPrefixes {
+                representatives: points,
+                column_of_point: &[0],
+            }
+        } else {
+            self.column_of_assignment.clear();
+            self.representatives.clear();
+            self.column_of_point.clear();
+            for &point in points {
                 let assignment = *assignments.get(point).ok_or_else(|| {
                     anyhow::anyhow!("branch point {point} has no first-child assignment")
                 })?;
-                Ok(*columns.entry(assignment).or_insert_with(|| {
-                    representatives.push(point);
-                    representatives.len() - 1
-                }))
-            })
-            .collect::<Result<Vec<_>>>()?;
+                let next = self.representatives.len();
+                let column = *self.column_of_assignment.entry(assignment).or_insert(next);
+                if column == next {
+                    self.representatives.push(point);
+                }
+                self.column_of_point.push(column);
+            }
+            #[cfg(test)]
+            BRANCH_PREFIX_LOOKUPS.set(BRANCH_PREFIX_LOOKUPS.get() + points.len());
+            SharedPrefixes {
+                representatives: &self.representatives,
+                column_of_point: &self.column_of_point,
+            }
+        };
         #[cfg(test)]
-        BRANCH_PREFIX_COLUMNS.set(BRANCH_PREFIX_COLUMNS.get() + representatives.len());
-        Ok(Self {
-            representatives,
-            column_of_point,
-        })
+        BRANCH_PREFIX_COLUMNS.set(BRANCH_PREFIX_COLUMNS.get() + prefixes.representatives.len());
+        Ok(prefixes)
     }
 }
 
@@ -3874,12 +3899,13 @@ where
             .checked_mul(spec.parent_dim)
             .ok_or_else(|| anyhow::anyhow!("branch output length overflows usize"))?;
         let mut output = vec![T::default(); output_len];
+        let mut numbering = PrefixNumbering::default();
         for (physical_value, points) in groups {
             #[cfg(feature = "diagnostics")]
             let matmul_start = std::time::Instant::now();
-            let prefixes = SharedPrefixes::new(&points, child1_assignments)?;
+            let prefixes = numbering.number(&points, child1_assignments)?;
             let columns = prefixes.representatives.len();
-            let intermediate = group_gemm(physical_value, &prefixes.representatives)?;
+            let intermediate = group_gemm(physical_value, prefixes.representatives)?;
             #[cfg(feature = "diagnostics")]
             {
                 contraction_diagnostics::add(
@@ -6263,6 +6289,9 @@ thread_local! {
     /// GEMM columns the grouped branch kernels asked for in their first fold,
     /// summed over physical groups and calls.
     static BRANCH_PREFIX_COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Points whose first-child message the grouped branch kernels looked up,
+    /// summed over physical groups and calls.
+    static BRANCH_PREFIX_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -7250,14 +7279,15 @@ where
     let first_columns = child_columns
         .first()
         .ok_or_else(|| anyhow::anyhow!("multi-branch grouped kernel needs at least one child"))?;
+    let mut numbering = PrefixNumbering::default();
     for (physical_value, points) in groups {
         #[cfg(feature = "diagnostics")]
         let setup_started = std::time::Instant::now();
         let left = prepare_multi_branch_slice(spec, raw, physical_value)?;
-        let prefixes = SharedPrefixes::new(&points, first_assignments)?;
+        let prefixes = numbering.number(&points, first_assignments)?;
         let columns = prefixes.representatives.len();
         let mut right = Vec::with_capacity(first_dim * columns);
-        for &point in &prefixes.representatives {
+        for &point in prefixes.representatives {
             let start = point
                 .checked_mul(first_dim)
                 .ok_or_else(|| anyhow::anyhow!("multi-branch child offset overflows usize"))?;
