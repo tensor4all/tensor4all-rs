@@ -5,21 +5,11 @@ use tenferro::Tensor;
 use tenferro_tensor::TensorRead;
 use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
 
-type Case = (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>);
+mod common;
 
-fn lcg(len: usize, seed: u64) -> Vec<f64> {
-    let mut state = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    (0..len)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((state >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
-        })
-        .collect()
-}
+use common::lcg;
+
+type Case = (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>);
 
 fn f64_tensor(shape: &[usize], seed: u64) -> Tensor {
     let len = shape.iter().product();
