@@ -237,17 +237,21 @@ jobs:
         # `--lib --bins --tests` leaves out example and bench targets: they add
         # 0.0 s of test execution here but ~26% of the compile CPU, and
         # `cargo clippy --workspace --all-targets` plus the scheduled heavy-tests
-        # workflow keep them compiling. The diagnostics wrapper fails this job
-        # when the suite itself outgrows the default pipeline (CONTRIBUTING.md,
-        # CI time budget), prints the ten slowest tests, and enforces a 2 s
-        # per-test limit: a test above 2 s needs a written --slow-test-reason
-        # next to this command, and twice the limit (4 s) always fails. The
-        # reasons below cover tests measured near or above 2 s on the slow CI
-        # runners (EPYC 7763 / 9V74, up to 3.3 s) while leaving their coverage
-        # in the default suite; the seconds are the slow-runner maxima.
+        # workflow keep them compiling. The job runs the `ci-pr` profile:
+        # workspace crates compile at opt-level 0 (debug assertions and overflow
+        # checks on) while dependencies keep release optimization. Because the
+        # workspace code is unoptimized, the per-test limit here is 60 s (120 s
+        # hard fail), raised from the 2 s (4 s hard) used by the optimized runs;
+        # the 300 s suite budget is unchanged. The diagnostics wrapper fails the
+        # job when the suite outgrows the budget (CONTRIBUTING.md, CI time
+        # budget), prints the ten slowest tests, and requires a written
+        # --slow-test-reason for a test between the soft and hard limits. The
+        # reasons below record the tests measured near or above 2 s in the
+        # optimized `ci` profile on the slow CI runners (EPYC 7763 / 9V74, up to
+        # 3.3 s); the seconds are the slow-runner maxima.
         run: >-
           python3 scripts/ci-build-diagnostics.py --budget-seconds 300
-          --test-limit-seconds 2
+          --test-limit-seconds 60
           --slow-test-reason 'tensor4all-core::integration thread_count_product_digest::thread_count_may_change_the_complex_product_bits_today=thread-count bit-digest check (2.33 s on EPYC 7763)'
           --slow-test-reason 'tensor4all-core::integration thread_count_product_digest::a_fixed_thread_count_repeats_the_product_bits=thread-count bit-digest check (1.99 s on EPYC 7763)'
           --slow-test-reason 'tensor4all-core::integration thread_count_factorization_digest::a_fixed_thread_count_repeats_the_factorization_bits=thread-count factorization digest check (1.70 s on EPYC 7763)'
