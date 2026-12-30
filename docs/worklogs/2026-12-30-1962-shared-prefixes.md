@@ -92,3 +92,33 @@ reported next to it.
 
 **Outcome.** Validity gates are read first. If they pass and any other gate fails,
 the change is not promoted. It is promoted only if all gates pass.
+
+## Result of the registered run
+
+**Decision: promoted.** All validity gates and all other gates pass. The run is
+complete: 11520 samples, nothing repeated or dropped. Full results:
+[`results.md`](../experiments/issue-1962-shared-prefixes/results.md), with the rows in
+[`results.csv`](../experiments/issue-1962-shared-prefixes/results.csv) and the raw log in
+[`run.log.gz`](../experiments/issue-1962-shared-prefixes/run.log.gz).
+
+**Primary result.** Binary tree, bond 128, 1 thread, flat, one batch: 1.87 times
+faster, 95 % interval 1.78–1.97 (required: lower end at least 1.3, width at most 20 %
+of the ratio; measured width 10 %).
+
+**Validity.** At most 0.09 CPU busy on cores 0–7 and a machine load of at most 3.14;
+governor and boost unchanged. Control ratios: geometric mean 1.00, range 0.97–1.04.
+Values agree to 2.9e-15 of max |f|. None of the other 155 product cases is slower
+beyond the 5 % floor.
+
+**Limitations.**
+
+- Default flat calls gain at most 2 %: their internal batches are too small to share
+  prefixes. Flat calls gain from about 256 points per batch, clearly from about 1000,
+  and at bond 16 at most 2 % at any batch size.
+- Six flat cases on the comb, at default or small batches, are 1–2 % slower with an
+  interval entirely below 1.
+- Six cases are not resolved, among them the binary tree at bond 64 on 1 thread with
+  one batch (1.09, interval 1.03–1.35). They support no claim.
+- The lowest ratio is 0.94 (interval 0.88–1.02), on the hub at bond 16 on 4 threads
+  with one batch. It neither shows nor excludes a small cost there.
+- One machine, `Complex64` and one GEMM backend. Frequencies were not fixed.
