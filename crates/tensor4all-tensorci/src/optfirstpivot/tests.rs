@@ -127,6 +127,15 @@ fn opt_first_pivot_preserves_normal_choices_and_handles_extreme_finite_values() 
 }
 
 #[test]
+fn opt_first_pivot_promotes_overflowing_candidate_found_from_normal_start() {
+    // Starts at a normal finite value and later meets a candidate whose squared
+    // magnitude overflows, exercising the fast-to-cold handover and promotion of
+    // the pending overflowing candidate.
+    assert_opt_first_pivot_selects(&[1.0_f64, 2.0e154_f64], 1);
+    assert_opt_first_pivot_selects(&[1.0_f32, 2.0e19_f32], 1);
+}
+
+#[test]
 fn opt_first_pivot_continues_extreme_scale_sweeps_until_convergence() {
     let scales = [1.0_f64, 1.0e154, 1.0e-163, 1.0e-200];
     let actual: Vec<_> = scales
