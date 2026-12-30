@@ -32,6 +32,12 @@ budget plus per-test limits:
   run, and the gate's own scheduling wait is not charged to the pipeline.
 - **5 minutes of suite execution** (`--budget-seconds 300`) in the test jobs, so a
   single test that makes the suite slower than that fails the job that ran it.
+- **235 s of compile time** (`--compile-budget-seconds 235`) in the PR `Test`
+  job, so a change that makes the job compile longer than its calibrated budget
+  fails the job that ran it. Calibrated from the `Test` job's
+  `build_finished_seconds` on the `ci-pr` runs after #2008: 169.7 s (run
+  52755283676), 180.3 s (run 52767110424) and 171.3 s (run 52775165331); the
+  slowest 180.3 s plus 30 % is 234.4 s, rounded up to 235 s.
 - **45 s per test in the PR `Test` job, 2 s per test in the optimized Linux
   nightly suite, and 30 s per heavy test** on the CI runner. The PR job runs the
   `ci-pr` profile (workspace crates at opt-level 0), so its limit is calibrated
@@ -42,8 +48,8 @@ budget plus per-test limits:
   ten slowest tests, requires a written `--slow-test-reason` next to the command
   for a test above the limit, and fails a test above twice the limit.
 
-Do not raise either number to accommodate a slow test. A test that needs more is a
-heavy test:
+Do not raise these numbers to accommodate a slow test or a slow build. A test
+that needs more is a heavy test:
 
 - keep it in `tests/heavy_*.rs`, declared as a module in that package's
   `tests/main.rs` integration target, in a `heavy_*` submodule of an existing
