@@ -152,6 +152,46 @@ fn rank_two_quaternary_hub(sites: &[DynIndex], input: usize) -> TreeTN<IdxTensor
     TreeTN::from_tensors(tensors, (0..5).collect()).unwrap()
 }
 
+fn rank_three_degree_three_tree(sites: &[DynIndex], input: usize) -> TreeTN<IdxTensor, usize> {
+    assert_eq!(sites.len(), 4);
+    let dimensions = [[2, 2, 3], [3, 2, 2], [2, 3, 2]][input];
+    let bonds = dimensions
+        .iter()
+        .map(|dim| DynIndex::new_dyn(*dim))
+        .collect::<Vec<_>>();
+    let values = |count: usize, salt: usize| {
+        (0..count)
+            .map(|flat| 0.25 + ((flat * 7 + salt * 3) % 19) as f64 / 23.0)
+            .collect::<Vec<_>>()
+    };
+    let root = IdxTensor::from_dense(
+        vec![sites[0].clone(), bonds[0].clone()],
+        values(2 * dimensions[0], input),
+    )
+    .unwrap();
+    let hub = IdxTensor::from_dense(
+        vec![
+            sites[1].clone(),
+            bonds[0].clone(),
+            bonds[1].clone(),
+            bonds[2].clone(),
+        ],
+        values(2 * dimensions.iter().product::<usize>(), input + 1),
+    )
+    .unwrap();
+    let left = IdxTensor::from_dense(
+        vec![bonds[1].clone(), sites[2].clone()],
+        values(2 * dimensions[1], input + 2),
+    )
+    .unwrap();
+    let right = IdxTensor::from_dense(
+        vec![bonds[2].clone(), sites[3].clone()],
+        values(2 * dimensions[2], input + 3),
+    )
+    .unwrap();
+    TreeTN::from_tensors(vec![root, hub, left, right], vec![0, 1, 2, 3]).unwrap()
+}
+
 fn check(n_probes: usize, relative_tolerance: f64) -> TreeAciProductErrorCheck {
     TreeAciProductErrorCheck {
         n_probes,
@@ -323,6 +363,39 @@ fn checks_a_rank_two_product_at_a_degree_four_hub_against_dense_reference() {
         .map(|tree| tree.to_dense().unwrap().to_vec::<f64>().unwrap())
         .collect::<Vec<_>>();
     let expected = (0..32)
+        .map(|flat| dense_inputs.iter().map(|values| values[flat]).product())
+        .collect::<Vec<f64>>();
+    let options = TreeAciOptions {
+        tolerance: 1.0e-11,
+        max_bond_dim: Some(16),
+        max_sweeps: 12,
+        min_sweeps: 3,
+        ..TreeAciOptions::default()
+    };
+    let result =
+        hadamard_many_with_error_check::<f64, _>(&inputs, &options, &check(32, 1.0e-5)).unwrap();
+    let actual = result.tree.to_dense().unwrap().to_vec::<f64>().unwrap();
+    let max_error = actual
+        .iter()
+        .zip(&expected)
+        .map(|(actual, expected)| (actual - expected).abs())
+        .fold(0.0, f64::max);
+    assert!(max_error < 1.0e-8, "dense max error: {max_error:e}");
+}
+
+#[test]
+fn checks_a_three_input_product_at_a_degree_three_hub_against_dense_reference() {
+    let sites: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let inputs = [
+        rank_three_degree_three_tree(&sites, 0),
+        rank_three_degree_three_tree(&sites, 1),
+        rank_three_degree_three_tree(&sites, 2),
+    ];
+    let dense_inputs = inputs
+        .iter()
+        .map(|tree| tree.to_dense().unwrap().to_vec::<f64>().unwrap())
+        .collect::<Vec<_>>();
+    let expected = (0..16)
         .map(|flat| dense_inputs.iter().map(|values| values[flat]).product())
         .collect::<Vec<f64>>();
     let options = TreeAciOptions {

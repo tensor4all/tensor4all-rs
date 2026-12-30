@@ -423,19 +423,51 @@ before combining the transformed slices. With equal bond dimension `chi`, this
 reduces the per-probe node cost from the generic Cartesian `O(d chi^6)` to
 `O(d chi^4)`. The reusable branch temporaries are included in the
 `max_working_bytes` check. Other input counts and branch shapes, including a
-degree-four node with three children, retain the generic contraction and its
-higher cost. For a non-root node with `n` input cores and `q` child messages,
-the generic loop visits `chi^n * d * (chi^n)^q = d chi^(n(q+1))` output/site/
-child-combination tuples when all bonds have dimension `chi`. Thus a
-two-input degree-four node (`q=3`) has `O(d chi^8)` work, while a three-input
-degree-three node (`q=2`) has `O(d chi^9)` work. At `d=2` and `chi=8`, these
-are 33,554,432 and 268,435,456 loop iterations per node and probe. These are
-counts from the generic loop, not measured latencies. A general sequential
-kernel must contract rank-`n` child messages and account for its intermediate
-tensors; this change only validates and specializes the two-input,
-two-child case. Further optimization belongs in the shared checker
-contraction path, where contraction order and workspace can be validated for
-all input counts.
+degree-four node with three children, use a sequential contraction. It absorbs
+each child message into the first input core, then merges the remaining input
+cores. For a non-root node with `n` input cores and `q` child messages, uniform
+bond dimension `chi`, and local physical dimension `d`, its leading work is
+`O(d chi^(q+1))` for `n=1`, `O(d chi^(2 + q(n-1)))` for `n>=2, q>=1`, and
+`O(d chi^n)` for `n>=2, q=0`. At the root, which has no parent message, the
+corresponding costs are `O(d chi^q)` for `n=1`, `O(d chi^(1 + q(n-1)))` for
+`n>=2, q>=1`, and `O(d)` for `n>=2, q=0`. For example, a two-input
+degree-four node (`q=3`) costs `O(d chi^5)`, and a three-input degree-three
+node (`q=2`) costs `O(d chi^6)` per node and probe. The formulas describe this
+contraction order; they are not lower bounds. A different order may change the
+exponent and workspace. The measured runtime growth below also includes
+prototype overhead, so it does not establish an inherent `chi^7.5` cost.
+
+For comparison, the old Cartesian fallback costs `O(d chi^(n(q+1)))` at a
+non-root node and `O(d chi^(nq))` at the root. At `d=2, chi=8`, its loop
+visits were 33,554,432 tuples for two inputs with three child messages and
+268,435,456 tuples for three inputs with two child messages, per node and
+probe. These are counts from the old loop, not measured latencies.
+
+The sequential kernel's workspace estimator uses each actual bond dimension
+and accounts for the old and new intermediate arrays that coexist during a
+step. Messages and copied input cores are accounted separately. The
+two-input/two-child specialization and chain fast path remain in place.
+
+The evaluation measured the test-only sequential prototype at 15 samples per
+case. For the three-input degree-three node, runtime grew from `0.87160 ms` at
+`chi=4` to `156.61 ms` at `chi=8`, about `180x` (`chi^7.5`). The leading work
+formula for this shape predicts a `chi^6` operation-count ratio of `64x`; the
+larger measured prototype ratio includes its per-output coordinate-vector
+allocations and finite-size/cache effects. The production kernel reuses
+coordinate buffers. This schedule's exponent can still be improved by a
+different contraction order; determining an optimal order needs shape-specific
+cost and workspace analysis rather than treating the prototype's wall-time
+ratio as a lower bound.
+
+The old generic `chi=8` runtime for this three-input case was not run. Its
+`16.318 s` value is an **estimate**, obtained by scaling the measured `chi=4`
+mean (`31.872 ms`) by `512 = 2^9`, the old loop's `chi^9` growth. It is not a
+measurement. The scaled range from the `chi=4` Criterion interval is
+`16.271–16.356 s`; it is not an interval measured at `chi=8`. The sequential
+prototype at `chi=8` measured `156.61 ms`, so the speedup against the old path
+at this point is also an estimate. Full measurements and raw Criterion data
+are in
+[`../experiments/issue-2014-product-error-check-general/README.md`](../experiments/issue-2014-product-error-check-general/README.md).
 
 On the 15-node two-input binary-tree benchmark, the checked mean for bond 8
 fell from 1,321.8 ms to 10.096 ms across 10 probes. The unchecked mean was

@@ -106,10 +106,20 @@ where
 /// A two-input degree-three branch contracts each child message into a matching
 /// input-core slice before combining the slices. With equal bond dimension
 /// `χ`, this specialization costs `O(d χ^4)` per probe, compared with the
-/// generic Cartesian path's `O(d χ^6)`. Other branch degrees and input counts
-/// still use the generic contraction. See the product error check benchmark
-/// for the measured cost at bond dimension 8. Workspace is checked against
-/// [`TreeAciOptions::max_working_bytes`].
+/// generic Cartesian path's `O(d χ^6)`. Other node shapes use a sequential
+/// contraction: it absorbs each child message into the first input core, then
+/// merges the remaining input cores. Let `n` be the number of inputs, `q` the
+/// number of child messages, and `d` the product of the node's physical-index
+/// dimensions. For uniform bond dimension `χ`, a non-root node costs
+/// `O(d χ^(q+1))` when `n = 1`, or `O(d χ^(2 + q(n−1)))` when `n ≥ 2` and
+/// `q ≥ 1`. A non-root node with no children costs `O(d χ^n)` for `n ≥ 2`.
+/// The root has no parent message, so its corresponding costs are
+/// `O(d χ^q)` for `n = 1`, `O(d χ^(1 + q(n−1)))` for `n ≥ 2` and `q ≥ 1`, and
+/// `O(d)` when `q = 0`. These counts describe the implemented contraction
+/// order, not a proven lower bound; a different order may change the exponent
+/// and workspace. The workspace estimate uses the actual, possibly unequal,
+/// bond dimensions and includes both sequential intermediates. It is checked
+/// against [`TreeAciOptions::max_working_bytes`].
 ///
 /// # Arguments
 ///

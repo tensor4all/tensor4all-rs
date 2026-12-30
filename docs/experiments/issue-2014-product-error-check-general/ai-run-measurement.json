@@ -1,0 +1,32 @@
+{
+  "mode": "measure",
+  "cmd": "/root/projects/tensor4all-rust/.targets/t4a-2014/release/build/tensor4all-treeaci/9fcc26a84551f8c8/out/tensor4all_treeaci-9fcc26a84551f8c8 --exact product_error_check::tests::sequential::sequential_contraction_prototype_benchmarks --ignored --nocapture",
+  "cwd": "/tmp/t4a-2014-general-run",
+  "label": null,
+  "unit": "ai-run-measure-352250-1798662096.scope",
+  "cpus": "8-15",
+  "mem_limit": 8589934592,
+  "started": "2026-12-30T21:23:59+0100",
+  "pre_guard": {
+    "ok": true,
+    "mean_busy": 0.0013,
+    "peak_busy": 0.01
+  },
+  "exit": 0,
+  "wall_sec": 114.41,
+  "mem_peak": 37437440,
+  "mem_peak_anon_sampled": 31744000,
+  "oom_kills": 0,
+  "verdict": "CLEAN",
+  "reasons": [],
+  "job_cpu_sec": 167.27,
+  "foreign_cpu_sec_on_measure_cpus": 2.04,
+  "foreign_frac": 0.0022,
+  "others_busy_cpus": 0.22,
+  "mem_stall_frac": 0.0,
+  "thresholds": {
+    "foreign_frac": 0.03,
+    "others_busy_cpus": 1.0,
+    "mem_stall_frac": 0.01
+  }
+}

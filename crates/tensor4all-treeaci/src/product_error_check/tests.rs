@@ -116,6 +116,58 @@ fn rank_two_branch_tree(sites: &[DynIndex], input: usize) -> TreeTN<IdxTensor, u
     TreeTN::from_tensors(vec![root, hub, leaf0, leaf1], vec![0, 1, 2, 3]).unwrap()
 }
 
+fn rank_two_degree_four_tree(sites: &[DynIndex], input: usize) -> TreeTN<IdxTensor, usize> {
+    let dimensions = match input {
+        0 => [3, 2, 3, 2],
+        _ => [2, 4, 2, 3],
+    };
+    let bonds = dimensions
+        .iter()
+        .map(|dim| DynIndex::new_dyn(*dim))
+        .collect::<Vec<_>>();
+    let values = |count: usize, salt: usize| {
+        (0..count)
+            .map(|flat| 0.2 + ((flat * 7 + salt * 5) % 23) as f64 / 29.0)
+            .collect::<Vec<_>>()
+    };
+    let root = IdxTensor::from_dense(
+        vec![sites[0].clone(), bonds[0].clone()],
+        values(2 * dimensions[0], input),
+    )
+    .unwrap();
+    let hub = IdxTensor::from_dense(
+        vec![
+            sites[1].clone(),
+            bonds[0].clone(),
+            bonds[1].clone(),
+            bonds[2].clone(),
+            bonds[3].clone(),
+        ],
+        values(2 * dimensions.iter().product::<usize>(), input + 1),
+    )
+    .unwrap();
+    let leaves = (0..3)
+        .map(|child| {
+            IdxTensor::from_dense(
+                vec![bonds[child + 1].clone(), sites[child + 2].clone()],
+                values(2 * dimensions[child + 1], input + child + 2),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    TreeTN::from_tensors(
+        vec![
+            root,
+            hub,
+            leaves[0].clone(),
+            leaves[1].clone(),
+            leaves[2].clone(),
+        ],
+        vec![0, 1, 2, 3, 4],
+    )
+    .unwrap()
+}
+
 #[test]
 fn a_nonzero_ratio_that_underflows_still_fails_a_zero_tolerance() {
     let mut residual = ScaledSumSquares::default();
@@ -165,6 +217,64 @@ fn branch_temporary_bytes_are_counted_and_enforced_at_the_workspace_boundary() {
     assert_eq!(
         product.scratch_bytes().unwrap(),
         (product.message_elements().unwrap() + branch_temporary_elements)
+            * std::mem::size_of::<f64>()
+            + product.max_local_probe_bytes().unwrap()
+    );
+    let workspace_bytes = copied_core_bytes
+        + product
+            .scratch_bytes()
+            .unwrap()
+            .max(approximation.scratch_bytes().unwrap());
+    let check = TreeAciProductErrorCheck {
+        n_probes: 1,
+        relative_tolerance: f64::MAX,
+    };
+
+    assert!(matches!(
+        check_product_error::<f64, usize>(
+            &inputs,
+            &inputs[0],
+            &check,
+            42,
+            workspace_bytes - 1,
+        ),
+        Err(TreeAciError::ResourceLimit {
+            resource: "product error check workspace bytes",
+            requested,
+            limit,
+        }) if requested == workspace_bytes && limit == workspace_bytes - 1
+    ));
+    check_product_error::<f64, usize>(&inputs, &inputs[0], &check, 42, workspace_bytes).unwrap();
+}
+
+#[test]
+fn sequential_temporary_bytes_are_counted_and_enforced_at_the_workspace_boundary() {
+    let sites = (0..5).map(|_| DynIndex::new_dyn(2)).collect::<Vec<_>>();
+    let inputs = [
+        rank_two_degree_four_tree(&sites, 0),
+        rank_two_degree_four_tree(&sites, 1),
+    ];
+    let input_refs = inputs.iter().collect::<Vec<_>>();
+    let mut copied_core_bytes = 0;
+    let product =
+        ProbeTree::<f64, usize>::build(&input_refs, None, &mut copied_core_bytes, usize::MAX)
+            .unwrap();
+    let output_refs = [&inputs[0]];
+    let approximation = ProbeTree::<f64, usize>::build(
+        &output_refs,
+        Some(&product),
+        &mut copied_core_bytes,
+        usize::MAX,
+    )
+    .unwrap();
+
+    let sequential_temporary_elements = product.max_sequential_temporary_elements().unwrap();
+    assert_eq!(sequential_temporary_elements, 240);
+    assert!(sequential_temporary_elements > product.max_chain_temporary_elements().unwrap());
+    assert!(sequential_temporary_elements > product.max_branch_temporary_elements().unwrap());
+    assert_eq!(
+        product.scratch_bytes().unwrap(),
+        (product.message_elements().unwrap() + sequential_temporary_elements)
             * std::mem::size_of::<f64>()
             + product.max_local_probe_bytes().unwrap()
     );

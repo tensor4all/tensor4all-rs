@@ -1,6 +1,6 @@
 use super::super::{
-    checked_product, column_major_strides, contract_local, contract_local_general, Core,
-    CoreLayout, ProbeNode,
+    checked_product, column_major_strides, contract_local, contract_local_general,
+    contract_local_sequential, Core, CoreLayout, ProbeNode,
 };
 use crate::{TreeAciError, TreeAciScalar};
 use criterion::Criterion;
@@ -108,7 +108,7 @@ where
     let initial_len = checked_product(dims.iter().copied(), "sequential probe core")?;
     let mut values = vec![T::zero(); initial_len];
     let core = &node.cores[0];
-    for flat in 0..initial_len {
+    for (flat, value) in values.iter_mut().enumerate() {
         let coords = coordinates(flat, &dims, &strides);
         let site_axis = labels.iter().position(|axis| *axis == Axis::Site).ok_or(
             TreeAciError::InternalInvariant {
@@ -116,12 +116,14 @@ where
             },
         )?;
         let mut offset = node.physical_offset(0, coords[site_axis]);
-        if parent.is_some() {
-            let parent_axis = core.layout.bond_axes.get(parent.unwrap()).ok_or(
-                TreeAciError::InternalInvariant {
-                    message: "sequential probe first parent axis is missing",
-                },
-            )?;
+        if let Some(parent) = parent {
+            let parent_axis =
+                core.layout
+                    .bond_axes
+                    .get(parent)
+                    .ok_or(TreeAciError::InternalInvariant {
+                        message: "sequential probe first parent axis is missing",
+                    })?;
             let parent_coord = coords[labels
                 .iter()
                 .position(|axis| *axis == Axis::Parent(0))
@@ -146,7 +148,7 @@ where
                 })?];
             offset += coord * core.layout.strides[*axis];
         }
-        values[flat] = *core
+        *value = *core
             .values
             .get(offset)
             .ok_or(TreeAciError::InternalInvariant {
@@ -205,7 +207,7 @@ where
             .collect::<crate::Result<Vec<_>>>()?;
         let inserted_axes = input_count.saturating_sub(1);
         let mut next = vec![T::zero(); new_len];
-        for new_flat in 0..new_len {
+        for (new_flat, next_value) in next.iter_mut().enumerate() {
             let new_coords = coordinates(new_flat, &new_dims, &new_strides);
             let mut sum = T::zero();
             for first_state in 0..message_dims[0] {
@@ -228,7 +230,7 @@ where
                 }
                 sum = sum + values[old_offset] * message[message_offset];
             }
-            next[new_flat] = sum;
+            *next_value = sum;
         }
         values = next;
         labels = new_labels;
@@ -346,7 +348,7 @@ where
                 })
                 .transpose()?;
         let mut next = vec![T::zero(); new_len];
-        for new_flat in 0..new_len {
+        for (new_flat, next_value) in next.iter_mut().enumerate() {
             let new_coords = coordinates(new_flat, &new_dims, &new_strides);
             let site = new_coords[site_axis];
             let mut temp_base = 0usize;
@@ -371,7 +373,7 @@ where
                 }
                 sum = sum + values[temp_offset] * core.values[core_offset];
             }
-            next[new_flat] = sum;
+            *next_value = sum;
         }
         values = next;
         labels = new_labels;
@@ -430,9 +432,9 @@ fn node<T: TreeAciScalar>(
                 bond_axes.insert(0, dims.len());
                 dims.push(parent_dims[input]);
             }
-            for child in 1..child_count {
+            for (child, child_dim) in child_dims[input].iter().copied().enumerate().skip(1) {
                 bond_axes.insert(child + 1, dims.len());
-                dims.push(child_dims[input][child]);
+                dims.push(child_dim);
             }
             for physical_dim in physical_dims.iter().copied().skip(1) {
                 site_axes.push(dims.len());
@@ -528,18 +530,37 @@ fn assert_general_cases<T: TreeAciScalar + std::fmt::Debug>(
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>();
-            let node = node(Some(&parent_dims), &child_dims, &[2, 3], make_scalar);
+            let branch = node(Some(&parent_dims), &child_dims, &[2, 3], make_scalar);
             let children = (0..child_count).map(|child| child + 1).collect::<Vec<_>>();
             let child_messages = messages(&child_dims, make_scalar);
             let weights = (0..6)
                 .map(|site| make_scalar(0.7 - site as f64 / 13.0, -0.2 + site as f64 / 17.0))
                 .collect::<Vec<_>>();
             let sequential =
-                contract_sequential(&node, Some(&0), &children, &child_messages, &weights).unwrap();
+                contract_sequential(&branch, Some(&0), &children, &child_messages, &weights)
+                    .unwrap();
+            let production =
+                contract_local_sequential(&branch, Some(&0), &children, &child_messages, &weights)
+                    .unwrap();
             let general =
-                contract_local_general(&node, Some(&0), &children, &child_messages, &weights)
+                contract_local_general(&branch, Some(&0), &children, &child_messages, &weights)
                     .unwrap();
             assert_near(&sequential, &general, tolerance);
+            assert_near(&production, &general, tolerance);
+            let dispatched =
+                contract_local(&branch, Some(&0), &children, &child_messages, &weights).unwrap();
+            assert_near(&dispatched, &general, tolerance);
+
+            let root = node(None, &child_dims, &[2, 3], make_scalar);
+            let sequential_root =
+                contract_local_sequential(&root, None, &children, &child_messages, &weights)
+                    .unwrap();
+            let general_root =
+                contract_local_general(&root, None, &children, &child_messages, &weights).unwrap();
+            assert_near(&sequential_root, &general_root, tolerance);
+            let dispatched_root =
+                contract_local(&root, None, &children, &child_messages, &weights).unwrap();
+            assert_near(&dispatched_root, &general_root, tolerance);
         }
     }
 }
@@ -567,9 +588,12 @@ fn sequential_contraction_handles_a_root_with_three_inputs_and_three_children() 
         .collect::<Vec<_>>();
     let sequential =
         contract_sequential(&node, None, &children, &child_messages, &weights).unwrap();
+    let production =
+        contract_local_sequential(&node, None, &children, &child_messages, &weights).unwrap();
     let general =
         contract_local_general(&node, None, &children, &child_messages, &weights).unwrap();
     assert_near(&sequential, &general, 2e-10);
+    assert_near(&production, &general, 2e-10);
 }
 
 struct UniformCase {

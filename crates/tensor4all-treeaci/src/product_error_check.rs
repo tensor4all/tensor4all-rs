@@ -275,14 +275,84 @@ impl<T, V: TreeAciNode> ProbeTree<T, V> {
         Ok(maximum)
     }
 
+    fn max_sequential_temporary_elements(&self) -> Result<usize> {
+        let Some(root) = self.order.first() else {
+            return Err(TreeAciError::InternalInvariant {
+                message: "product error check has no root node",
+            });
+        };
+        let mut parent_by_node = BTreeMap::new();
+        parent_by_node.insert(root.clone(), None::<V>);
+        let mut traversal = vec![root.clone()];
+        let mut cursor = 0usize;
+        while cursor < traversal.len() {
+            let name = traversal[cursor].clone();
+            let node = self
+                .nodes
+                .get(&name)
+                .ok_or(TreeAciError::InternalInvariant {
+                    message: "product error check traversal node is missing",
+                })?;
+            for neighbor in &node.neighbors {
+                if parent_by_node.contains_key(neighbor) {
+                    continue;
+                }
+                parent_by_node.insert(neighbor.clone(), Some(name.clone()));
+                traversal.push(neighbor.clone());
+            }
+            cursor += 1;
+        }
+        if traversal.len() != self.nodes.len() {
+            return Err(TreeAciError::InternalInvariant {
+                message: "product error check topology is disconnected",
+            });
+        }
+
+        let mut maximum = 0usize;
+        for name in &traversal {
+            let node = self
+                .nodes
+                .get(name)
+                .ok_or(TreeAciError::InternalInvariant {
+                    message: "product error check traversal node is missing",
+                })?;
+            let parent = parent_by_node
+                .get(name)
+                .ok_or(TreeAciError::InternalInvariant {
+                    message: "product error check traversal parent is missing",
+                })?
+                .as_ref();
+            let children = node
+                .neighbors
+                .iter()
+                .filter(|neighbor| {
+                    parent_by_node
+                        .get(*neighbor)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|candidate_parent| candidate_parent == name)
+                })
+                .collect::<Vec<_>>();
+            if node.cores.len() == 2
+                && parent.is_some()
+                && (children.len() == 1 || children.len() == 2)
+            {
+                // The two-core chain and degree-three branch paths have their
+                // own exact temporary estimates above.
+                continue;
+            }
+            maximum = maximum.max(sequential_temporary_peak(node, parent, &children)?);
+        }
+        Ok(maximum)
+    }
+
     fn scratch_bytes(&self) -> Result<usize> {
         let scalar_size = size_of::<T>();
-        // A probe contracts one node at a time, and the chain and branch
-        // specializations cannot be live together. Charge the larger
-        // specialization's reusable temporary instead of their sum.
+        // A probe contracts one node at a time. Specialized and sequential
+        // contractions cannot be live together, so charge their largest peak.
         let temporary_elements = self
             .max_chain_temporary_elements()?
-            .max(self.max_branch_temporary_elements()?);
+            .max(self.max_branch_temporary_elements()?)
+            .max(self.max_sequential_temporary_elements()?);
         let message_and_temporary_elements = self
             .message_elements()?
             .checked_add(temporary_elements)
@@ -682,6 +752,165 @@ fn checked_product(
     })
 }
 
+fn sequential_temporary_peak<T, V: TreeAciNode>(
+    node: &ProbeNode<T, V>,
+    parent: Option<&V>,
+    children: &[&V],
+) -> Result<usize> {
+    let Some(first_core) = node.cores.first() else {
+        return Err(TreeAciError::InternalInvariant {
+            message: "product error check node has no input cores",
+        });
+    };
+    let mut current = node.local_dim()?;
+    if let Some(parent) = parent {
+        let parent_dim = first_core.layout.bond_dims.get(parent).copied().ok_or(
+            TreeAciError::InternalInvariant {
+                message: "product error check sequential parent dimension is missing",
+            },
+        )?;
+        current = current
+            .checked_mul(parent_dim)
+            .ok_or(TreeAciError::SizeOverflow {
+                context: "product error check sequential temporary elements",
+            })?;
+    }
+    for child in children {
+        let child_dim = first_core.layout.bond_dims.get(*child).copied().ok_or(
+            TreeAciError::InternalInvariant {
+                message: "product error check sequential child dimension is missing",
+            },
+        )?;
+        current = current
+            .checked_mul(child_dim)
+            .ok_or(TreeAciError::SizeOverflow {
+                context: "product error check sequential temporary elements",
+            })?;
+    }
+
+    let mut maximum = current;
+    for child in children {
+        let first_dim = first_core.layout.bond_dims.get(*child).copied().ok_or(
+            TreeAciError::InternalInvariant {
+                message: "product error check sequential child dimension is missing",
+            },
+        )?;
+        if first_dim == 0 || current % first_dim != 0 {
+            return Err(TreeAciError::InternalInvariant {
+                message: "product error check sequential child dimension is inconsistent",
+            });
+        }
+        let other_dims =
+            node.cores
+                .iter()
+                .skip(1)
+                .map(|core| {
+                    core.layout.bond_dims.get(*child).copied().ok_or(
+                        TreeAciError::InternalInvariant {
+                            message: "product error check sequential child dimension is missing",
+                        },
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+        let next = (current / first_dim)
+            .checked_mul(checked_product(
+                other_dims,
+                "product error check sequential temporary elements",
+            )?)
+            .ok_or(TreeAciError::SizeOverflow {
+                context: "product error check sequential temporary elements",
+            })?;
+        maximum = maximum.max(
+            current
+                .checked_add(next)
+                .ok_or(TreeAciError::SizeOverflow {
+                    context: "product error check sequential temporary elements",
+                })?,
+        );
+        current = next;
+    }
+
+    for core in node.cores.iter().skip(1) {
+        let reduction_dims = children
+            .iter()
+            .map(|child| {
+                core.layout
+                    .bond_dims
+                    .get(*child)
+                    .copied()
+                    .ok_or(TreeAciError::InternalInvariant {
+                        message: "product error check sequential reduction dimension is missing",
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let reduction = checked_product(
+            reduction_dims,
+            "product error check sequential reduction elements",
+        )?;
+        if reduction == 0 || current % reduction != 0 {
+            return Err(TreeAciError::InternalInvariant {
+                message: "product error check sequential reduction dimensions are inconsistent",
+            });
+        }
+        let parent_dim =
+            if let Some(parent) = parent {
+                core.layout.bond_dims.get(parent).copied().ok_or(
+                    TreeAciError::InternalInvariant {
+                        message: "product error check sequential parent dimension is missing",
+                    },
+                )?
+            } else {
+                1
+            };
+        let next =
+            (current / reduction)
+                .checked_mul(parent_dim)
+                .ok_or(TreeAciError::SizeOverflow {
+                    context: "product error check sequential temporary elements",
+                })?;
+        maximum = maximum.max(
+            current
+                .checked_add(next)
+                .ok_or(TreeAciError::SizeOverflow {
+                    context: "product error check sequential temporary elements",
+                })?,
+        );
+        current = next;
+    }
+
+    let parent_count = if let Some(parent) = parent {
+        let parent_dims =
+            node.cores
+                .iter()
+                .map(|core| {
+                    core.layout.bond_dims.get(parent).copied().ok_or(
+                        TreeAciError::InternalInvariant {
+                            message: "product error check sequential output dimension is missing",
+                        },
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+        checked_product(
+            parent_dims,
+            "product error check sequential output elements",
+        )?
+    } else {
+        1
+    };
+    let expected_current =
+        node.local_dim()?
+            .checked_mul(parent_count)
+            .ok_or(TreeAciError::SizeOverflow {
+                context: "product error check sequential temporary elements",
+            })?;
+    if current != expected_current {
+        return Err(TreeAciError::InternalInvariant {
+            message: "product error check sequential workspace dimensions are inconsistent",
+        });
+    }
+    Ok(maximum)
+}
+
 fn contract_probe<T, V>(tree: &ProbeTree<T, V>, seed: u64) -> Result<T>
 where
     T: TreeAciScalar,
@@ -817,9 +1046,447 @@ where
             );
         }
     }
-    contract_local_general(node, parent, children, child_messages, weights)
+    contract_local_sequential(node, parent, children, child_messages, weights)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalAxis {
+    Parent(usize),
+    Site,
+    Child(usize, usize),
+}
+
+fn local_axis_dim<T, V: TreeAciNode>(
+    node: &ProbeNode<T, V>,
+    parent: Option<&V>,
+    children: &[V],
+    local_dim: usize,
+    axis: LocalAxis,
+) -> Result<usize> {
+    match axis {
+        LocalAxis::Parent(input) => {
+            let parent = parent.ok_or(TreeAciError::InternalInvariant {
+                message: "product error check sequential axis has no parent node",
+            })?;
+            node.cores[input]
+                .layout
+                .bond_dims
+                .get(parent)
+                .copied()
+                .ok_or(TreeAciError::InternalInvariant {
+                    message: "product error check sequential parent dimension is missing",
+                })
+        }
+        LocalAxis::Site => Ok(local_dim),
+        LocalAxis::Child(child, input) => {
+            let child = children.get(child).ok_or(TreeAciError::InternalInvariant {
+                message: "product error check sequential child index is missing",
+            })?;
+            node.cores[input]
+                .layout
+                .bond_dims
+                .get(child)
+                .copied()
+                .ok_or(TreeAciError::InternalInvariant {
+                    message: "product error check sequential child dimension is missing",
+                })
+        }
+    }
+}
+
+fn decode_coordinates_into(flat: usize, dims: &[usize], strides: &[usize], coords: &mut [usize]) {
+    for ((coordinate, dim), stride) in coords.iter_mut().zip(dims).zip(strides) {
+        *coordinate = (flat / stride) % dim;
+    }
+}
+
+/// Absorb child messages one at a time into the first input core, then merge
+/// each remaining input core. The two-core chain and degree-three branch
+/// kernels above keep their specialized contraction orders.
+fn contract_local_sequential<T, V>(
+    node: &ProbeNode<T, V>,
+    parent: Option<&V>,
+    children: &[V],
+    child_messages: &[Vec<T>],
+    weights: &[T],
+) -> Result<Vec<T>>
+where
+    T: TreeAciScalar,
+    V: TreeAciNode,
+{
+    if node.cores.is_empty() || children.len() != child_messages.len() {
+        return Err(TreeAciError::InternalInvariant {
+            message: "product error check sequential inputs are inconsistent",
+        });
+    }
+    let input_count = node.cores.len();
+    let local_dim = node.local_dim()?;
+    if weights.len() != local_dim {
+        return Err(TreeAciError::LengthMismatch {
+            expected: local_dim,
+            actual: weights.len(),
+        });
+    }
+
+    let mut labels = Vec::with_capacity(2 + children.len());
+    if parent.is_some() {
+        labels.push(LocalAxis::Parent(0));
+    }
+    labels.push(LocalAxis::Site);
+    labels.extend((0..children.len()).map(|child| LocalAxis::Child(child, 0)));
+    let dims = labels
+        .iter()
+        .copied()
+        .map(|axis| local_axis_dim(node, parent, children, local_dim, axis))
+        .collect::<Result<Vec<_>>>()?;
+    if dims.contains(&0) {
+        return Err(TreeAciError::InternalInvariant {
+            message: "product error check sequential encountered a zero dimension",
+        });
+    }
+    let mut strides = column_major_strides(&dims)?;
+    let initial_len = checked_product(dims.iter().copied(), "product error check sequential core")?;
+    let mut values = vec![T::zero(); initial_len];
+    let core = &node.cores[0];
+    let site_axis = labels
+        .iter()
+        .position(|axis| *axis == LocalAxis::Site)
+        .ok_or(TreeAciError::InternalInvariant {
+            message: "product error check sequential site axis is missing",
+        })?;
+    let parent_axis = parent
+        .map(|_| {
+            labels
+                .iter()
+                .position(|axis| *axis == LocalAxis::Parent(0))
+                .ok_or(TreeAciError::InternalInvariant {
+                    message: "product error check sequential first parent axis is missing",
+                })
+        })
+        .transpose()?;
+    let core_parent_axis = parent
+        .map(|parent| {
+            core.layout
+                .bond_axes
+                .get(parent)
+                .copied()
+                .ok_or(TreeAciError::InternalInvariant {
+                    message: "product error check sequential first parent bond is missing",
+                })
+        })
+        .transpose()?;
+    let core_child_axes = children
+        .iter()
+        .map(|child| {
+            core.layout
+                .bond_axes
+                .get(child)
+                .copied()
+                .ok_or(TreeAciError::InternalInvariant {
+                    message: "product error check sequential first child bond is missing",
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let first_child_axes = (0..children.len())
+        .map(|child_index| {
+            labels
+                .iter()
+                .position(|axis| *axis == LocalAxis::Child(child_index, 0))
+                .ok_or(TreeAciError::InternalInvariant {
+                    message: "product error check sequential first child axis is missing",
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut coords = vec![0usize; dims.len()];
+    for (flat, value) in values.iter_mut().enumerate() {
+        decode_coordinates_into(flat, &dims, &strides, &mut coords);
+        let mut offset = node.physical_offset(0, coords[site_axis]);
+        if let (Some(parent_axis), Some(core_axis)) = (parent_axis, core_parent_axis) {
+            offset += coords[parent_axis] * core.layout.strides[core_axis];
+        }
+        for (child_index, core_axis) in core_child_axes.iter().copied().enumerate() {
+            offset += coords[first_child_axes[child_index]] * core.layout.strides[core_axis];
+        }
+        *value = *core
+            .values
+            .get(offset)
+            .ok_or(TreeAciError::InternalInvariant {
+                message: "product error check sequential first core offset is out of bounds",
+            })?;
+    }
+
+    for (child_index, message) in child_messages.iter().enumerate() {
+        let child = &children[child_index];
+        let message_dims =
+            node.cores
+                .iter()
+                .map(|core| {
+                    core.layout.bond_dims.get(child).copied().ok_or(
+                        TreeAciError::InternalInvariant {
+                            message:
+                                "product error check sequential child message dimension is missing",
+                        },
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+        let message_len = checked_product(
+            message_dims.iter().copied(),
+            "product error check sequential child message",
+        )?;
+        if message.len() != message_len {
+            return Err(TreeAciError::LengthMismatch {
+                expected: message_len,
+                actual: message.len(),
+            });
+        }
+        let axis = labels
+            .iter()
+            .position(|candidate| *candidate == LocalAxis::Child(child_index, 0))
+            .ok_or(TreeAciError::InternalInvariant {
+                message: "product error check sequential child axis is missing before absorption",
+            })?;
+        let mut new_labels = labels[..axis].to_vec();
+        new_labels.extend((1..input_count).map(|input| LocalAxis::Child(child_index, input)));
+        new_labels.extend_from_slice(&labels[axis + 1..]);
+        let new_dims = new_labels
+            .iter()
+            .copied()
+            .map(|label| local_axis_dim(node, parent, children, local_dim, label))
+            .collect::<Result<Vec<_>>>()?;
+        let new_strides = column_major_strides(&new_dims)?;
+        let new_len = checked_product(
+            new_dims.iter().copied(),
+            "product error check sequential message",
+        )?;
+        let message_strides = column_major_strides(&message_dims)?;
+        let message_axes = (1..input_count)
+            .map(|input| {
+                new_labels
+                    .iter()
+                    .position(|candidate| *candidate == LocalAxis::Child(child_index, input))
+                    .ok_or(TreeAciError::InternalInvariant {
+                        message: "product error check sequential absorbed message axis is missing",
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let inserted_axes = input_count.saturating_sub(1);
+        let mut next = vec![T::zero(); new_len];
+        let mut new_coords = vec![0usize; new_dims.len()];
+        for (new_flat, next_value) in next.iter_mut().enumerate() {
+            decode_coordinates_into(new_flat, &new_dims, &new_strides, &mut new_coords);
+            let mut sum = T::zero();
+            for first_state in 0..message_dims[0] {
+                let mut old_offset = first_state * strides[axis];
+                for (old_axis, old_stride) in strides.iter().copied().enumerate() {
+                    if old_axis == axis {
+                        continue;
+                    }
+                    let new_axis = if old_axis < axis {
+                        old_axis
+                    } else {
+                        old_axis - 1 + inserted_axes
+                    };
+                    old_offset += new_coords[new_axis] * old_stride;
+                }
+                let mut message_offset = first_state;
+                for (input, message_axis) in message_axes.iter().copied().enumerate() {
+                    message_offset += new_coords[message_axis] * message_strides[input + 1];
+                }
+                sum = sum + values[old_offset] * message[message_offset];
+            }
+            *next_value = sum;
+        }
+        values = next;
+        labels = new_labels;
+        strides = new_strides;
+    }
+
+    for input in 1..input_count {
+        let core = &node.cores[input];
+        let child_axes = children
+            .iter()
+            .enumerate()
+            .map(|(child_index, _)| {
+                labels
+                    .iter()
+                    .position(|axis| *axis == LocalAxis::Child(child_index, input))
+                    .ok_or(TreeAciError::InternalInvariant {
+                        message: "product error check sequential merge child axis is missing",
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut new_labels = labels
+            .iter()
+            .copied()
+            .filter(|axis| matches!(axis, LocalAxis::Parent(_)))
+            .collect::<Vec<_>>();
+        if parent.is_some() {
+            new_labels.push(LocalAxis::Parent(input));
+        }
+        new_labels.push(LocalAxis::Site);
+        new_labels.extend(
+            labels.iter().copied().filter(
+                |axis| matches!(axis, LocalAxis::Child(_, axis_input) if *axis_input > input),
+            ),
+        );
+        let new_dims = new_labels
+            .iter()
+            .copied()
+            .map(|label| local_axis_dim(node, parent, children, local_dim, label))
+            .collect::<Result<Vec<_>>>()?;
+        let new_strides = column_major_strides(&new_dims)?;
+        let new_len = checked_product(
+            new_dims.iter().copied(),
+            "product error check sequential core merge",
+        )?;
+        let reduction_dims = children
+            .iter()
+            .map(|child| {
+                core.layout
+                    .bond_dims
+                    .get(child)
+                    .copied()
+                    .ok_or(TreeAciError::InternalInvariant {
+                        message:
+                            "product error check sequential merge core child dimension is missing",
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let reduction_len = checked_product(
+            reduction_dims.iter().copied(),
+            "product error check sequential core merge reduction",
+        )?;
+        let temp_to_output = labels
+            .iter()
+            .enumerate()
+            .map(|(old_axis, label)| {
+                if matches!(label, LocalAxis::Child(_, axis_input) if *axis_input == input) {
+                    Ok(None)
+                } else {
+                    new_labels
+                        .iter()
+                        .position(|candidate| candidate == label)
+                        .map(|new_axis| Some((old_axis, new_axis)))
+                        .ok_or(TreeAciError::InternalInvariant {
+                            message:
+                                "product error check sequential merge retained axis is missing",
+                        })
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let site_axis = new_labels
+            .iter()
+            .position(|axis| *axis == LocalAxis::Site)
+            .ok_or(TreeAciError::InternalInvariant {
+                message: "product error check sequential merged site axis is missing",
+            })?;
+        let parent_axis = parent
+            .map(|_| {
+                new_labels
+                    .iter()
+                    .position(|axis| *axis == LocalAxis::Parent(input))
+                    .ok_or(TreeAciError::InternalInvariant {
+                        message: "product error check sequential merged parent axis is missing",
+                    })
+            })
+            .transpose()?;
+        let core_child_axes = children
+            .iter()
+            .map(|child| {
+                core.layout
+                    .bond_axes
+                    .get(child)
+                    .copied()
+                    .ok_or(TreeAciError::InternalInvariant {
+                        message: "product error check sequential merged core child axis is missing",
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let core_parent_axis =
+            parent
+                .map(|parent| {
+                    core.layout.bond_axes.get(parent).copied().ok_or(
+                        TreeAciError::InternalInvariant {
+                            message:
+                                "product error check sequential merged core parent axis is missing",
+                        },
+                    )
+                })
+                .transpose()?;
+        let mut next = vec![T::zero(); new_len];
+        let mut new_coords = vec![0usize; new_dims.len()];
+        for (new_flat, next_value) in next.iter_mut().enumerate() {
+            decode_coordinates_into(new_flat, &new_dims, &new_strides, &mut new_coords);
+            let site = new_coords[site_axis];
+            let mut temp_base = 0usize;
+            for mapped in temp_to_output.iter().flatten() {
+                let (old_axis, new_axis) = *mapped;
+                temp_base += new_coords[new_axis] * strides[old_axis];
+            }
+            let mut core_base = node.physical_offset(input, site);
+            if let (Some(core_axis), Some(parent_axis)) = (core_parent_axis, parent_axis) {
+                core_base += new_coords[parent_axis] * core.layout.strides[core_axis];
+            }
+            let mut sum = T::zero();
+            for combo in 0..reduction_len {
+                let mut remainder = combo;
+                let mut temp_offset = temp_base;
+                let mut core_offset = core_base;
+                for child_index in 0..children.len() {
+                    let state = remainder % reduction_dims[child_index];
+                    remainder /= reduction_dims[child_index];
+                    temp_offset += state * strides[child_axes[child_index]];
+                    core_offset += state * core.layout.strides[core_child_axes[child_index]];
+                }
+                sum = sum + values[temp_offset] * core.values[core_offset];
+            }
+            *next_value = sum;
+        }
+        values = next;
+        labels = new_labels;
+        strides = new_strides;
+    }
+
+    let parent_count = if parent.is_some() {
+        checked_product(
+            node.cores.iter().map(|core| {
+                parent
+                    .and_then(|parent| core.layout.bond_dims.get(parent).copied())
+                    .unwrap_or(0)
+            }),
+            "product error check sequential output",
+        )?
+    } else {
+        1
+    };
+    let site_axis = labels
+        .iter()
+        .position(|axis| *axis == LocalAxis::Site)
+        .ok_or(TreeAciError::InternalInvariant {
+            message: "product error check sequential final site axis is missing",
+        })?;
+    let expected_len = parent_count
+        .checked_mul(local_dim)
+        .ok_or(TreeAciError::SizeOverflow {
+            context: "product error check sequential output",
+        })?;
+    if site_axis + 1 != labels.len() || values.len() != expected_len {
+        return Err(TreeAciError::InternalInvariant {
+            message: "product error check sequential final layout is inconsistent",
+        });
+    }
+    let mut output = vec![T::zero(); parent_count];
+    for site in 0..local_dim {
+        for parent_state in 0..parent_count {
+            output[parent_state] =
+                output[parent_state] + weights[site] * values[parent_state + parent_count * site];
+        }
+    }
+    crate::scalar::ensure_finite_values(&output, "product error check message")?;
+    Ok(output)
+}
+
+#[cfg(test)]
 fn contract_local_general<T, V>(
     node: &ProbeNode<T, V>,
     parent: Option<&V>,
@@ -1215,6 +1882,7 @@ where
     Ok(output)
 }
 
+#[cfg(test)]
 fn decode_bond_state<T, V>(
     node: &ProbeNode<T, V>,
     neighbor: &V,
