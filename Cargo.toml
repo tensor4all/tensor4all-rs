@@ -129,10 +129,10 @@ quanticsgrids = { git = "https://github.com/tensor4all/quanticsgrids-rs", rev = 
 hdf5-rt = { git = "https://github.com/tensor4all/hdf5-rt", default-features = false }
 hataori = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "05b5227ff7321d1e572b5526626c908fd8d3bec2", default-features = false }
 hataori-tenferro = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "05b5227ff7321d1e572b5526626c908fd8d3bec2" }
-tenferro = { package = "tenferro-runtime", version = "0.19.0", default-features = false }
-tenferro-ad = { version = "0.19.0", default-features = false }
-tenferro-cpu = { version = "0.19.0", default-features = false }
+tenferro = { package = "tenferro-runtime", version = "0.19.1", default-features = false }
+tenferro-ad = { version = "0.19.1", default-features = false }
+tenferro-cpu = { version = "0.19.1", default-features = false }
 tenferro-einsum = { version = "0.19.0", default-features = false, features = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32", "dtype-i32", "dtype-i64", "dtype-bool"] }
-tenferro-linalg = { version = "0.19.0", default-features = false, features = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32", "dtype-i32", "dtype-i64", "dtype-bool"] }
-tenferro-tensor = { version = "0.19.0", default-features = false }
-tenferro-gpu = { version = "0.19.0", default-features = false }
+tenferro-linalg = { version = "0.19.1", default-features = false, features = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32", "dtype-i32", "dtype-i64", "dtype-bool"] }
+tenferro-tensor = { version = "0.19.1", default-features = false }
+tenferro-gpu = { version = "0.19.1", default-features = false }
