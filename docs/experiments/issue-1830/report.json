@@ -1,0 +1,45 @@
+{
+  "overall": "PASS",
+  "max_rel_err_diff": 9.992007221626409e-16,
+  "max_full_rank_err": 2.8707225402755406e-15,
+  "by_dtype": {
+    "f64": {
+      "low_r_median_speedup": 1.129,
+      "low_r_geomean_speedup": 1.1713,
+      "low_r_min_n64_speedup": 1.0288,
+      "high_r_median_ratio": 0.9463,
+      "full_r_median_ratio": 0.9473,
+      "high_r_max_n64_ratio": 1.0089,
+      "pass": true
+    },
+    "c64": {
+      "low_r_median_speedup": 1.2241,
+      "low_r_geomean_speedup": 1.2556,
+      "low_r_min_n64_speedup": 1.0939,
+      "high_r_median_ratio": 0.9279,
+      "full_r_median_ratio": 0.9326,
+      "high_r_max_n64_ratio": 0.9674,
+      "pass": true
+    }
+  },
+  "guard": {
+    "verdict": "CLEAN",
+    "cpu": "5",
+    "load_before": [
+      0.25439453125,
+      0.61181640625,
+      0.6572265625
+    ],
+    "load_after": [
+      1.0556640625,
+      0.81640625,
+      0.7333984375
+    ],
+    "busy_before": {
+      "5": 0.0204
+    },
+    "busy_after": {
+      "5": 0.0
+    }
+  }
+}
