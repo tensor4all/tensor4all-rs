@@ -37,7 +37,11 @@ budget plus per-test limits:
   fails the job that ran it. Calibrated from the `Test` job's
   `build_finished_seconds` on the `ci-pr` runs after #2008: 169.7 s (run
   52755283676), 180.3 s (run 52767110424) and 171.3 s (run 52775165331); the
-  slowest 180.3 s plus 30 % is 234.4 s, rounded up to 235 s.
+  slowest 180.3 s plus 30 % is 234.4 s, rounded up to 235 s. The compile-time
+  budget is advisory (a warning, not a failure) when the Cargo cache has no hits
+  (no `Fresh` lines) or when `Cargo.lock` differs from the pull request's base
+  revision, because a cold or dependency-changing build is not a regression of
+  our code; with a warm cache the 235 s limit still fails the job.
 - **45 s per test in the PR `Test` job, 2 s per test in the optimized Linux
   nightly suite, and 30 s per heavy test** on the CI runner. The PR job runs the
   `ci-pr` profile (workspace crates at opt-level 0), so its limit is calibrated

@@ -95,6 +95,7 @@ class BuildDiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
                        "--compile-budget-seconds", "0", "probe", "--", sys.executable, "-c",
+                       "print('Fresh dependency v1'); "
                        "print('Finished release target(s) in 1s'); "
                        "print('Summary [  10.0s] 1 test run: 1 passed')"]
             result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
@@ -105,6 +106,47 @@ class BuildDiagnosticsTests(unittest.TestCase):
             self.assertGreater(summary["build_finished_seconds"], 0.0)
             self.assertEqual(summary["compile_budget_seconds"], 0.0)
             self.assertTrue(summary["compile_budget_exceeded"])
+            self.assertFalse(summary["compile_budget_advisory"])
+
+    def test_compile_budget_is_advisory_on_a_cold_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
+                       "--compile-budget-seconds", "0", "probe", "--", sys.executable, "-c",
+                       "print('Compiling dependency v1'); "
+                       "print('Finished release target(s) in 1s'); "
+                       "print('Summary [  10.0s] 1 test run: 1 passed')"]
+            result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("warning:", result.stderr)
+            self.assertIn("cold cache", result.stderr)
+            self.assertNotIn("error: the build took", result.stderr)
+            summary = json.loads((Path(directory) / "probe.json").read_text())
+            self.assertTrue(summary["compile_budget_exceeded"])
+            self.assertTrue(summary["compile_budget_advisory"])
+            self.assertEqual(summary["compile_budget_advisory_reasons"],
+                             ["cold cache (no Fresh lines)"])
+
+    def test_compile_budget_is_advisory_when_cargo_lock_changed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, str(Path(__file__).with_name("ci-build-diagnostics.py")),
+                       "--compile-budget-seconds", "0", "--cargo-lock-changed", "probe", "--",
+                       sys.executable, "-c",
+                       "print('Fresh dependency v1'); "
+                       "print('Finished release target(s) in 1s'); "
+                       "print('Summary [  10.0s] 1 test run: 1 passed')"]
+            result = subprocess.run(command, env={**os.environ, "CI_BUILD_DIAGNOSTICS": directory},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("warning:", result.stderr)
+            self.assertIn("Cargo.lock changed", result.stderr)
+            self.assertNotIn("error: the build took", result.stderr)
+            summary = json.loads((Path(directory) / "probe.json").read_text())
+            self.assertTrue(summary["compile_budget_exceeded"])
+            self.assertTrue(summary["compile_budget_advisory"])
+            self.assertEqual(summary["compile_budget_advisory_reasons"],
+                             ["Cargo.lock changed from the base revision"])
+            self.assertTrue(summary["cargo_lock_changed"])
 
     def test_compile_budget_accepts_a_fast_build_and_an_unreached_budget(self):
         for extra, expected in ((["--compile-budget-seconds", "300"], 0), ([], 0)):
