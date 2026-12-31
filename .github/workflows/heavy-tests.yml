@@ -27,7 +27,7 @@ jobs:
     name: Heavy tests
     runs-on: ubuntu-22.04
     # Build every target: 30m17s in run 51132375576 (79638a71); 39m40s in cancelled scheduled run 51403114408 (077dc248, cold cache).
-    # Heavy test step: 23m09s in run 51132375576; slowest was heavy_gaussian_2d_interleaved_r10 at 1356.056 s.
+    # Heavy test step before #1977: 23m09s in run 51132375576; slowest was heavy_gaussian_2d_interleaved_r10 at 1356.056 s.
     # The 90-minute job limit leaves roughly 25–35 minutes of headroom.
     timeout-minutes: 90
     steps:
@@ -49,9 +49,24 @@ jobs:
         run: cargo build --locked --profile ci --workspace --all-targets
 
       - name: Run heavy tests
+        # The wrapper prints the ten slowest tests and enforces a 30 s per-test
+        # limit: a heavy test above 30 s needs a written --slow-test-reason
+        # next to this command, and twice the limit (60 s) always fails.
+        # The certified R = 20 interleaved case stays (18 s on CI, #1977 item 1).
         run: >-
+          python3 scripts/ci-build-diagnostics.py --test-limit-seconds 30
+          --slow-test-reason 'tensor4all-quanticstransform::integration patched_fourier::heavy_slow::uniform_sequential_agrees_with_fused_two_and_three_axes_with_and_without_spectators=patched Fourier sequential-vs-fused parity on 2/3 axes and spectators (30.53 s on EPYC 7763)'
+          heavy --
           cargo nextest run --locked --cargo-profile ci --workspace
           --run-ignored ignored-only -E 'test(/(^|::)heavy_/)'
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics-heavy
+          path: target/ci-build-diagnostics
+          retention-days: 7
 
       - name: Report Cargo artifact size
         if: always()

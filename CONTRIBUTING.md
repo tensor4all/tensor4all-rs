@@ -24,7 +24,7 @@ Small documentation and typo fixes may go directly to a pull request. For nontri
 ### CI time budget and heavy tests
 
 The standard pipeline (`CI_rs`) is declared to stay fast, and it carries one total
-budget instead of per-test or per-job caps:
+budget plus per-test limits:
 
 - **40 minutes for the whole workflow.** The required `rollup-rs` gate measures the
   span from the run's first job start to its last job completion and fails above it,
@@ -32,13 +32,33 @@ budget instead of per-test or per-job caps:
   run, and the gate's own scheduling wait is not charged to the pipeline.
 - **5 minutes of suite execution** (`--budget-seconds 300`) in the test jobs, so a
   single test that makes the suite slower than that fails the job that ran it.
+- **235 s of compile time** (`--compile-budget-seconds 235`) in the PR `Test`
+  job, so a change that makes the job compile longer than its calibrated budget
+  fails the job that ran it. Calibrated from the `Test` job's
+  `build_finished_seconds` on the `ci-pr` runs after #2008: 169.7 s (run
+  52755283676), 180.3 s (run 52767110424) and 171.3 s (run 52775165331); the
+  slowest 180.3 s plus 30 % is 234.4 s, rounded up to 235 s. The compile-time
+  budget is advisory (a warning, not a failure) when the Cargo cache has no hits
+  (no `Fresh` lines) or when `Cargo.lock` differs from the pull request's base
+  revision, because a cold or dependency-changing build is not a regression of
+  our code; with a warm cache the 235 s limit still fails the job.
+- **45 s per test in the PR `Test` job, 2 s per test in the optimized Linux
+  nightly suite, and 30 s per heavy test** on the CI runner. The PR job runs the
+  `ci-pr` profile (workspace crates at opt-level 0), so its limit is calibrated
+  from the ten slowest tests there (slowest 30.6 s on run 52736560537 and 16.5 s
+  on run 52731436078; runner CPU variance between AMD EPYC 9V45 and 7763,
+  measured in those runs); the optimized `linux-nightly` job keeps the 2 s limit.
+  `scripts/ci-build-diagnostics.py --test-limit-seconds` prints the
+  ten slowest tests, requires a written `--slow-test-reason` next to the command
+  for a test above the limit, and fails a test above twice the limit.
 
-Do not raise either number to accommodate a slow test. A test that needs more is a
-heavy test:
+Do not raise these numbers to accommodate a slow test or a slow build. A test
+that needs more is a heavy test:
 
 - keep it in `tests/heavy_*.rs`, declared as a module in that package's
-  `tests/main.rs` integration target, or in a private `heavy_*` unit-test module
-  when it needs internal helpers, and mark it
+  `tests/main.rs` integration target, in a `heavy_*` submodule of an existing
+  integration test when it needs that target's helpers, or in a private
+  `heavy_*` unit-test module when it needs internal helpers, and mark it
   `#[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]`;
 - [`.github/workflows/heavy-tests.yml`](.github/workflows/heavy-tests.yml) runs those
   tests nightly (`-E 'test(/(^|::)heavy_/)' --run-ignored ignored-only`), builds every
@@ -87,7 +107,7 @@ Follow the repository vocabulary documented in the [architecture guide](docs/boo
 - `_batched` for batched input;
 - `_owned` only when input ownership enables a distinct optimization.
 
-Use `max_bond_dim: Option<usize>` for bond caps and `SvdTruncationPolicy` for SVD truncation. Dense flat buffers are column-major. Do not add scalar-specific Rust entry points when a generic API works; scalar-specific names belong at the C FFI boundary.
+Use `max_bond_dim: Option<usize>` for bond caps and `SvdTruncationPolicy` for SVD truncation. Dense flat buffers are column-major. Do not add scalar-specific Rust entry points when a generic API works; scalar-specific names belong at the C FFI boundary (paused, see tensor4all-rs#1994).
 
 ## Changelog entries
 
@@ -141,7 +161,7 @@ existing `debug = 0` settings remain unchanged.
 | Crate-local code | Formatting, focused changed-crate regression tests (or `cargo check` for compile-only changes), changed-crate Clippy, and relevant deterministic scripts. |
 | Documentation/API | For prose only, check links and consistency. For changed examples/APIs, run affected crate doctests and rustdoc; run `./scripts/test-mdbook.sh` when guide snippets or their APIs change. |
 | Cross-crate, manifests, dependencies, features | Expand checks to affected dependents and feature configurations; use the full workspace when the impact is workspace-wide or uncertain. Run boundary checks for dependency changes. |
-| Numerical, FFI, unsafe, optimization-sensitive code | Run focused numerical/boundary regressions and relevant audits; include release tests where optimized behavior matters (including unsafe changes), and benchmarks for performance claims. C API changes require the header check and affected binding validation. |
+| Numerical, FFI, unsafe, optimization-sensitive code | Run focused numerical/boundary regressions and relevant audits; include release tests where optimized behavior matters (including unsafe changes), and benchmarks for performance claims. |
 | CI/helpers | Run the changed helper's tests and relevant deterministic checks; reproduce affected jobs as needed. Unknown changes use the conservative code-change tier. |
 | Release preparation or hosted-CI failure reproduction | Run the applicable release gates or failing job commands; full local CI-equivalent validation is appropriate for broad failures or explicit maintainer requests. Publication remains human-only. |
 
@@ -168,8 +188,7 @@ night files a `ci-nightly` issue. That workflow pins its Rust toolchain because 
 thresholds are measured percentages; bump it in a dedicated PR and re-measure there. Consult `.github/workflows/CI_rs.yml`
 for the current commands and platform setup. The following commands are useful
 when broader local validation is needed, not as a checklist for every push.
-They require `cargo-nextest`, mdBook 0.5.2, the HDF5 development library, and
-(for C-header checks) cbindgen 0.29.2.
+They require `cargo-nextest`, mdBook 0.5.2, and the HDF5 development library.
 
 ```bash
 cargo fmt --all -- --check
@@ -181,7 +200,6 @@ cargo test --profile ci -p tensor4all-hdf5
 cargo test --doc --profile ci --workspace -j 8
 TENSOR4ALL_CARGO_PROFILE=ci ./scripts/test-mdbook.sh
 cargo doc --workspace --no-deps
-./scripts/check-capi-header.sh
 cargo run -p xtask --release -- api-dump
 ```
 
@@ -227,6 +245,7 @@ with their default features.
 |---|---|---|
 | default | Each crate's default features | PR CI Test, Doctests, and Lint (`cargo clippy --workspace --all-targets`); PR CI panic audit; nightly heavy-tests |
 | default on macOS | Each crate's default features | Nightly `.github/workflows/macos-nightly.yml`: workspace tests and doctests (dispatch it on a branch to check before merging) |
+| default on Linux x86-64 (optimized) | Each crate's default features | Nightly `.github/workflows/linux-nightly.yml`: workspace tests and doctests with `--cargo-profile ci` |
 | explicit-context | `-p tensor4all-tensorbackend --no-default-features --features explicit-context` | PR CI Lint (`Check explicit-context-only build`) |
 | opt-in-features | Every compute crate with `--no-default-features`, plus `partitioned` and `simplett-transforms` on quanticstransform, `simplett-bridge` on treetn, and `global-defaults` on treersi for their test targets. HDF5 uses `link`. | Nightly `.github/workflows/feature-matrix.yml`, including a panic audit |
 | fourier-without-simplett | An isolated downstream build of `tensor4all-quanticstransform` with defaults disabled and `partitioned` enabled | PR CI Maintenance scripts checks the dependency graph, including the fixture's test dependencies. Nightly CI runs the Fourier layout and partitioned regression suites and the small patched example via `./scripts/check-fourier-dependencies.sh --run`, then `cargo test --locked -p tensor4all-quanticstransform --no-default-features --features partitioned` for the crate's own tests with `simplett-transforms` off. |

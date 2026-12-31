@@ -83,3 +83,94 @@ fn test_triangle_error_one_site() {
     let msg = result.unwrap_err().to_string();
     assert!(msg.contains("at least 2"), "unexpected error: {msg}");
 }
+
+/// Contract a triangular MPO into a dense matrix with big-endian bit order.
+fn dense_matrix(mpo: &SimpleTensorTrain<Complex64>) -> Vec<Vec<Complex64>> {
+    let r = mpo.len();
+    let n = 1usize << r;
+    let mut matrix = vec![vec![Complex64::zero(); n]; n];
+    for (y, row) in matrix.iter_mut().enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
+            let mut state = vec![Complex64::one()];
+            for site in 0..r {
+                let y_bit = (y >> (r - 1 - site)) & 1;
+                let x_bit = (x >> (r - 1 - site)) & 1;
+                let s = y_bit * 2 + x_bit;
+                let t = mpo.site_tensor(site);
+                let mut next = vec![Complex64::zero(); t.right_dim()];
+                for (left, amp) in state.iter().enumerate() {
+                    if amp.norm() == 0.0 {
+                        continue;
+                    }
+                    for (right, out) in next.iter_mut().enumerate() {
+                        *out += *amp * *t.get3(left, s, right);
+                    }
+                }
+                state = next;
+            }
+            *cell = state[0];
+        }
+    }
+    matrix
+}
+
+#[test]
+fn test_triangle_mpo_dense_both_orientations() {
+    for r in 2..=3 {
+        let n = 1usize << r;
+        let lower = dense_matrix(&triangle_mpo(r, TriangleType::Lower).unwrap());
+        let upper = dense_matrix(&triangle_mpo(r, TriangleType::Upper).unwrap());
+        let cumsum = dense_matrix(&cumsum_mpo(r).unwrap());
+
+        for i in 0..n {
+            for j in 0..n {
+                let lower_expected = if i > j {
+                    Complex64::one()
+                } else {
+                    Complex64::zero()
+                };
+                let upper_expected = if i < j {
+                    Complex64::one()
+                } else {
+                    Complex64::zero()
+                };
+                assert_eq!(lower[i][j], lower_expected, "lower r={r} [{i},{j}]");
+                assert_eq!(upper[i][j], upper_expected, "upper r={r} [{i},{j}]");
+                assert_eq!(cumsum[i][j], lower_expected, "cumsum r={r} [{i},{j}]");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_triangle_mpo_rank_validation_and_context() {
+    for triangle in [TriangleType::Lower, TriangleType::Upper] {
+        for r in [0, 1] {
+            let error = triangle_mpo(r, triangle).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("Number of sites must be at least 2, got {r}")
+            );
+        }
+    }
+    let error = cumsum_mpo(1).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Number of sites must be at least 2, got 1"
+    );
+
+    let cumsum_error = cumsum_mpo(usize::MAX).unwrap_err();
+    assert!(
+        cumsum_error
+            .to_string()
+            .contains("cumulative-sum MPO site list"),
+        "unexpected error: {cumsum_error}"
+    );
+    let triangle_error = triangle_mpo(usize::MAX, TriangleType::Upper).unwrap_err();
+    assert!(
+        triangle_error
+            .to_string()
+            .contains("triangle MPO site list"),
+        "unexpected error: {triangle_error}"
+    );
+}

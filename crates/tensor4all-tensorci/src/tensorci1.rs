@@ -338,7 +338,7 @@ where
     {
         validate_first_pivot(&local_dims, &first_pivot)?;
         let first_value = f(&first_pivot);
-        let max_sample_value = Scalar::abs_sq(first_value).sqrt();
+        let max_sample_value = first_value.abs_val_from_sq(Scalar::abs_sq(first_value));
         if max_sample_value < 1e-30 {
             return Err(TCIError::InvalidPivot {
                 message: "Please provide a first pivot where f(pivot) != 0".to_string(),
@@ -648,7 +648,7 @@ where
         }
 
         let ((new_row, new_col), error) = self.aca[bond].find_new_pivot(&self.pi[bond])?;
-        let error = Scalar::abs_sq(error).sqrt();
+        let error = error.abs_val_from_sq(Scalar::abs_sq(error));
         self.pivot_errors[bond] = error;
         if error < tolerance {
             return Ok(());
@@ -897,7 +897,9 @@ where
                 let mut index = i_multi.clone();
                 index.extend(j_multi.iter().copied());
                 let value = f(&index);
-                self.max_sample_value = self.max_sample_value.max(Scalar::abs_sq(value).sqrt());
+                self.max_sample_value = self
+                    .max_sample_value
+                    .max(value.abs_val_from_sq(Scalar::abs_sq(value)));
                 pi[[i, j]] = value;
             }
         }

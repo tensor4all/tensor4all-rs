@@ -1,0 +1,157 @@
+{
+  "format_version": 1,
+  "issue": 2014,
+  "benchmark": {
+    "implementation": "Criterion product_error_check bench",
+    "sample_size": 15,
+    "warmup_seconds": 1,
+    "target_measurement_seconds": 3,
+    "confidence_level": 0.95,
+    "statistic": "mean",
+    "inputs": 2,
+    "scalar": "f64",
+    "physical_dimension": 2,
+    "output_bond_cap": 8,
+    "max_sweeps": 8,
+    "min_sweeps": 2,
+    "check_probes": 10,
+    "check_relative_tolerance": 1000000.0,
+    "cases": [
+      "16-site chain, input bond 2, check disabled",
+      "16-site chain, input bond 2, check enabled",
+      "15-node balanced binary tree, input bond 2, check disabled",
+      "15-node balanced binary tree, input bond 2, check enabled",
+      "15-node balanced binary tree, input bond 4, check disabled",
+      "15-node balanced binary tree, input bond 4, check enabled",
+      "15-node balanced binary tree, input bond 8, check disabled",
+      "15-node balanced binary tree, input bond 8, check enabled"
+    ]
+  },
+  "hardware": {
+    "cpu": "AMD Ryzen 9 6900HX with Radeon Graphics",
+    "environment": "WSL2 under Hyper-V; frequency and boost policy are not exposed",
+    "cpu_affinity": "8-15",
+    "threads": {
+      "RAYON_NUM_THREADS": 1,
+      "BLAS_NUM_THREADS": 1,
+      "OMP_NUM_THREADS": 1,
+      "OPENBLAS_NUM_THREADS": 1,
+      "MKL_NUM_THREADS": 1
+    }
+  },
+  "runs": {
+    "baseline": {
+      "algorithm_commit": "88d42f57d569d78524505ad944ded5fd4bb949fc",
+      "benchmark_commit": "6bc00b9b953f1b212f1a4b02c24708d24f7e38cd",
+      "executable_sha256": "38d881f571b41034211a76047e856455890a61522165613559e53af0b4ef14b2",
+      "started": "2026-12-30T19:03:42+0100",
+      "wall_seconds": 61.54,
+      "verdict": "CLEAN",
+      "foreign_cpu_fraction": 0.004,
+      "other_busy_cpus": 0.22,
+      "memory_stall_fraction": 0.0,
+      "peak_memory_bytes": 19230720
+    },
+    "candidate": {
+      "commit": "46eea5287dc7cb58505e08967d5027729819803a",
+      "executable_sha256": "34c9cbc1d9a20b61bdc68fe97ff0086dd7daaf910d1952d7ce78a60ab2b4a22d",
+      "started": "2026-12-30T19:05:45+0100",
+      "wall_seconds": 42.93,
+      "verdict": "CLEAN",
+      "foreign_cpu_fraction": 0.0029,
+      "other_busy_cpus": 0.21,
+      "memory_stall_fraction": 0.0,
+      "peak_memory_bytes": 22515712
+    }
+  },
+  "timings_ms": {
+    "chain_disabled": {
+      "baseline": { "lower": 16.907, "mean": 16.954, "upper": 17.024 },
+      "candidate": { "lower": 16.593, "mean": 16.634, "upper": 16.674 }
+    },
+    "chain_enabled": {
+      "baseline": { "lower": 17.425, "mean": 17.486, "upper": 17.569 },
+      "candidate": { "lower": 17.198, "mean": 17.281, "upper": 17.348 }
+    },
+    "binary_tree_bond_2_disabled": {
+      "baseline": { "lower": 11.697, "mean": 11.775, "upper": 11.914 },
+      "candidate": { "lower": 11.545, "mean": 11.569, "upper": 11.596 }
+    },
+    "binary_tree_bond_2_enabled": {
+      "baseline": { "lower": 12.320, "mean": 12.415, "upper": 12.564 },
+      "candidate": { "lower": 11.821, "mean": 11.861, "upper": 11.901 }
+    },
+    "binary_tree_bond_4_disabled": {
+      "baseline": { "lower": 15.588, "mean": 15.618, "upper": 15.661 },
+      "candidate": { "lower": 15.357, "mean": 15.456, "upper": 15.588 }
+    },
+    "binary_tree_bond_4_enabled": {
+      "baseline": { "lower": 37.197, "mean": 37.312, "upper": 37.474 },
+      "candidate": { "lower": 16.478, "mean": 16.559, "upper": 16.662 }
+    },
+    "binary_tree_bond_8_disabled": {
+      "baseline": { "lower": 4.7493, "mean": 4.7645, "upper": 4.7770 },
+      "candidate": { "lower": 4.6833, "mean": 4.7123, "upper": 4.7406 }
+    },
+    "binary_tree_bond_8_enabled": {
+      "baseline": { "lower": 1320.7, "mean": 1321.8, "upper": 1323.1 },
+      "candidate": { "lower": 10.075, "mean": 10.096, "upper": 10.119 }
+    }
+  },
+  "absolute_added_check_time_ms": [
+    {
+      "input_bond": 2,
+      "baseline_mean": 0.640,
+      "candidate_mean": 0.292,
+      "candidate_endpoint_subtraction_range": [0.225, 0.356],
+      "increase_from_previous_input_bond": null
+    },
+    {
+      "input_bond": 4,
+      "baseline_mean": 21.694,
+      "candidate_mean": 1.103,
+      "candidate_endpoint_subtraction_range": [0.890, 1.305],
+      "increase_from_previous_input_bond": {
+        "baseline": 21.054,
+        "candidate": 0.811
+      }
+    },
+    {
+      "input_bond": 8,
+      "baseline_mean": 1317.035,
+      "candidate_mean": 5.3837,
+      "candidate_endpoint_subtraction_range": [5.3344, 5.4357],
+      "increase_from_previous_input_bond": {
+        "baseline": 1295.341,
+        "candidate": 4.2807
+      }
+    }
+  ],
+  "diagnostics": {
+    "chain_bond_2": {
+      "disabled": { "sweeps": 2, "max_ranks": [4, 4], "termination": "Converged", "global_pivots": [0, 0], "saturated_edges": 4 },
+      "enabled": { "sweeps": 2, "max_ranks": [4, 4], "termination": "Converged", "global_pivots": [0, 0], "saturated_edges": 4 }
+    },
+    "binary_tree_bond_2": {
+      "disabled": { "sweeps": 2, "max_ranks": [4, 4], "termination": "Converged", "global_pivots": [0, 0], "saturated_edges": 8 },
+      "enabled": { "sweeps": 2, "max_ranks": [4, 4], "termination": "Converged", "global_pivots": [0, 0], "saturated_edges": 8 }
+    },
+    "binary_tree_bond_4": {
+      "disabled": { "sweeps": 3, "max_ranks": [8, 8, 8], "termination": "Converged", "global_pivots": [3, 0, 0], "saturated_edges": 13 },
+      "enabled": { "sweeps": 3, "max_ranks": [8, 8, 8], "termination": "Converged", "global_pivots": [3, 0, 0], "saturated_edges": 13 }
+    },
+    "binary_tree_bond_8": {
+      "disabled": { "sweeps": 2, "max_ranks": [8, 8], "termination": "RankLimited", "global_pivots": [0, 0], "saturated_edges": 14 },
+      "enabled": { "sweeps": 2, "max_ranks": [8, 8], "termination": "RankLimited", "global_pivots": [0, 0], "saturated_edges": 14 }
+    }
+  },
+  "acceptance": {
+    "issue_thresholds_changed": false,
+    "results": [
+      { "gate": "binary-tree-bond-8 checked mean <= 50 ms", "measured_ms": 10.096, "passed": true },
+      { "gate": "binary-tree-bond-2 checked mean <= baseline + 10%", "baseline_ms": 12.415, "candidate_ms": 11.861, "passed": true },
+      { "gate": "binary-tree-bond-4 checked mean <= baseline + 10%", "baseline_ms": 37.312, "candidate_ms": 16.559, "passed": true },
+      { "gate": "all chain and unchecked branch means <= baseline + 5%", "passed": true }
+    ]
+  }
+}

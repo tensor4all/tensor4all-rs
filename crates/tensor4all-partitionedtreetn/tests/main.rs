@@ -4,6 +4,7 @@
 //! state stay separate `[[test]]` targets in `Cargo.toml`.
 
 mod adaptive_common;
+mod common;
 
 mod adaptive_cache_candidates;
 mod adaptive_contraction_baseline;
@@ -66,6 +67,7 @@ mod subset_operator_isometric_measured;
 mod sum_engine;
 mod summaries;
 mod truncate_budget_sites;
+mod truncation_report;
 mod uniform_max_parallel_merges;
 mod uniform_merge_budget_sites;
 mod uniform_merge_refine;

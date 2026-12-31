@@ -7,7 +7,7 @@ use crate::TruncationOptions;
 use std::collections::HashMap;
 
 // This guard detects operations that try to acquire the global backend lock.
-fn with_global_backend_held<T>(run: impl FnOnce() -> T) -> T {
+pub(super) fn with_global_backend_held<T>(run: impl FnOnce() -> T) -> T {
     let (ready, held) = mpsc::channel();
     let (release, stop) = mpsc::channel();
     let holder = thread::spawn(move || {
@@ -19,11 +19,14 @@ fn with_global_backend_held<T>(run: impl FnOnce() -> T) -> T {
     held.recv_timeout(Duration::from_secs(20)).unwrap();
     let result = run();
     let _ = release.send(());
-    assert!(holder.join().unwrap(), "SRC waited for the global backend");
+    assert!(
+        holder.join().unwrap(),
+        "a session operation waited for the global backend"
+    );
     result
 }
 
-fn max_difference(left: &IdxTensor, right: &IdxTensor) -> f64 {
+pub(super) fn max_difference(left: &IdxTensor, right: &IdxTensor) -> f64 {
     use tensor4all_core::{axpby_on_session, AnyScalar};
     axpby_on_session(
         &mut Session::new(&mut CpuEngine::serial()),

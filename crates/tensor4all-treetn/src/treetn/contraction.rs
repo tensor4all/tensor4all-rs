@@ -624,12 +624,16 @@ pub(crate) fn read_scalar_on_session(
     tensor4all_core::sum_on_session(session, tensor).map_err(anyhow::Error::from)
 }
 
-fn contract_all_on_session(
-    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
-    tensors: &[&tensor4all_core::IdxTensor],
-) -> Result<tensor4all_core::IdxTensor> {
-    contract_with_options_on_session(session, tensors, tensor4all_core::ContractionOptions::new())
-        .map_err(anyhow::Error::from)
+/// Leaves that run on a session the caller has already entered.
+///
+/// The one thing the session adapters do differently is hold the caller's session: each
+/// implements this borrow, and the [`LeafOps`] and [`ZipupCenterOps`] implementations below are
+/// shared by all of them. The borrow lasts for one leaf, so `run` must not call another leaf.
+trait CallerSessionLeaves {
+    fn on_session<R>(
+        &self,
+        run: impl FnOnce(&mut tensor4all_tensorbackend::explicit::Session<'_>) -> R,
+    ) -> R;
 }
 
 impl<'a, 'session> SessionViewLeaves<'a, 'session> {
@@ -640,32 +644,42 @@ impl<'a, 'session> SessionViewLeaves<'a, 'session> {
             session: std::cell::RefCell::new(session),
         }
     }
+}
 
-    fn with_session<R>(
+impl CallerSessionLeaves for SessionViewLeaves<'_, '_> {
+    fn on_session<R>(
         &self,
-        f: impl FnOnce(&mut tensor4all_tensorbackend::explicit::Session<'_>) -> Result<R>,
-    ) -> Result<R> {
-        let mut session = self.session.borrow_mut();
-        f(&mut session)
+        run: impl FnOnce(&mut tensor4all_tensorbackend::explicit::Session<'_>) -> R,
+    ) -> R {
+        run(&mut self.session.borrow_mut())
     }
+}
 
-    fn contract(
-        &self,
-        lhs: &tensor4all_core::IdxTensor,
-        rhs: &tensor4all_core::IdxTensor,
-    ) -> Result<tensor4all_core::IdxTensor> {
-        self.with_session(|session| {
-            contract_pair_on_session(session, lhs, rhs, PairwiseContractionOptions::new())
-                .map_err(anyhow::Error::from)
-        })
+/// Shared-cell variant of [`SessionViewLeaves`] so callers that need both
+/// boxed `LeafOps` (such as `FitUpdater` or `RandomizedLeaves`) and
+/// `ZipupCenterOps` or `log_norm_on_session` can reborrow the same caller
+/// `Session` without cloning or entering the process-global backend.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedSessionLeaves<'a, 'b, 'session> {
+    session: &'a std::cell::RefCell<&'b mut tensor4all_tensorbackend::explicit::Session<'session>>,
+}
+
+impl<'a, 'b, 'session> SharedSessionLeaves<'a, 'b, 'session> {
+    pub(crate) fn new(
+        session: &'a std::cell::RefCell<
+            &'b mut tensor4all_tensorbackend::explicit::Session<'session>,
+        >,
+    ) -> Self {
+        Self { session }
     }
+}
 
-    fn contract_all(
+impl CallerSessionLeaves for SharedSessionLeaves<'_, '_, '_> {
+    fn on_session<R>(
         &self,
-        tensors: &[&tensor4all_core::IdxTensor],
-    ) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        contract_all_on_session(&mut session, tensors)
+        run: impl FnOnce(&mut tensor4all_tensorbackend::explicit::Session<'_>) -> R,
+    ) -> R {
+        run(&mut self.session.borrow_mut())
     }
 }
 
@@ -762,13 +776,14 @@ fn apply_structured_delta_block<T: TensorLike>(
     Ok(c_temp)
 }
 
-impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
+impl<L: CallerSessionLeaves> LeafOps<tensor4all_core::IdxTensor> for L {
     fn structured_delta_classes(
         &self,
         tensor: &tensor4all_core::IdxTensor,
     ) -> Option<Vec<Vec<tensor4all_core::DynIndex>>> {
         tensor.delta_index_groups()
     }
+
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
         host_ones(indices)
     }
@@ -782,7 +797,7 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
     }
 
     fn read_scalar(&self, tensor: &tensor4all_core::IdxTensor) -> Result<AnyScalar> {
-        read_scalar_on_session(&mut self.session.borrow_mut(), tensor)
+        self.on_session(|session| read_scalar_on_session(session, tensor))
     }
 
     fn scale(
@@ -790,8 +805,8 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         tensor: &tensor4all_core::IdxTensor,
         scalar: AnyScalar,
     ) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::scale_on_session(&mut session, tensor, scalar).map_err(anyhow::Error::from)
+        self.on_session(|session| tensor4all_core::scale_on_session(session, tensor, scalar))
+            .map_err(anyhow::Error::from)
     }
 
     fn axpby(
@@ -801,13 +816,13 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         rhs: &tensor4all_core::IdxTensor,
         b: AnyScalar,
     ) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::axpby_on_session(&mut session, lhs, a, rhs, b).map_err(anyhow::Error::from)
+        self.on_session(|session| tensor4all_core::axpby_on_session(session, lhs, a, rhs, b))
+            .map_err(anyhow::Error::from)
     }
 
     fn tensor_norm(&self, tensor: &tensor4all_core::IdxTensor) -> Result<f64> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::norm_on_session(&mut session, tensor).map_err(anyhow::Error::from)
+        self.on_session(|session| tensor4all_core::norm_on_session(session, tensor))
+            .map_err(anyhow::Error::from)
     }
 
     fn stack_new_index(
@@ -816,9 +831,10 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         index: tensor4all_core::DynIndex,
         axis: isize,
     ) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::stack_along_new_index_on_session(&mut session, &[tensor], index, axis)
-            .map_err(anyhow::Error::from)
+        self.on_session(|session| {
+            tensor4all_core::stack_along_new_index_on_session(session, &[tensor], index, axis)
+        })
+        .map_err(anyhow::Error::from)
     }
 
     fn select_position(
@@ -827,13 +843,14 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         index: &tensor4all_core::DynIndex,
         position: usize,
     ) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::select_indices_on_session(
-            &mut session,
-            tensor,
-            std::slice::from_ref(index),
-            &[position],
-        )
+        self.on_session(|session| {
+            tensor4all_core::select_indices_on_session(
+                session,
+                tensor,
+                std::slice::from_ref(index),
+                &[position],
+            )
+        })
         .map_err(anyhow::Error::from)
     }
 
@@ -842,207 +859,32 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         lhs: &tensor4all_core::IdxTensor,
         rhs: &tensor4all_core::IdxTensor,
     ) -> Result<tensor4all_core::IdxTensor> {
-        self.contract(lhs, rhs)
-    }
-
-    fn contract_list(
-        &self,
-        tensors: &[tensor4all_core::IdxTensor],
-    ) -> Result<tensor4all_core::IdxTensor> {
-        let refs = tensors.iter().collect::<Vec<_>>();
-        self.contract_all(&refs)
-    }
-
-    fn contract_refs(
-        &self,
-        tensors: &[&tensor4all_core::IdxTensor],
-    ) -> Result<tensor4all_core::IdxTensor> {
-        self.contract_all(tensors)
-    }
-
-    fn outer_product(
-        &self,
-        lhs: &tensor4all_core::IdxTensor,
-        rhs: &tensor4all_core::IdxTensor,
-    ) -> Result<tensor4all_core::IdxTensor> {
-        self.contract(lhs, rhs)
-    }
-
-    fn conj(&self, tensor: &tensor4all_core::IdxTensor) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::conj_on_session(&mut session, tensor).map_err(anyhow::Error::from)
-    }
-
-    fn factorize(
-        &self,
-        tensor: &tensor4all_core::IdxTensor,
-        left_inds: &[tensor4all_core::DynIndex],
-        options: &FactorizeOptions,
-    ) -> Result<tensor4all_core::FactorizeResult<tensor4all_core::IdxTensor>> {
-        self.with_session(|session| {
-            factorize_on_session(session, tensor, left_inds, options)
-                .map_err(|error| anyhow::anyhow!("session factorization failed: {error}"))
+        self.on_session(|session| {
+            contract_pair_on_session(session, lhs, rhs, PairwiseContractionOptions::new())
         })
-    }
-
-    /// The Gram shortcut has no session twin, so the session route factorizes directly with the
-    /// same options.
-    fn factorize_with_rng(
-        &self,
-        tensor: &tensor4all_core::IdxTensor,
-        left_inds: &[tensor4all_core::DynIndex],
-        options: &FactorizeOptions,
-        rng: &mut dyn rand::RngCore,
-    ) -> Result<tensor4all_core::FactorizeResult<tensor4all_core::IdxTensor>> {
-        self.with_session(|session| {
-            tensor4all_core::factorize_with_rng_on_session(session, tensor, left_inds, options, rng)
-                .map_err(anyhow::Error::from)
-        })
-    }
-
-    fn factorize_auto(
-        &self,
-        tensor: &tensor4all_core::IdxTensor,
-        left_inds: &[tensor4all_core::DynIndex],
-        options: &FactorizeOptions,
-    ) -> Result<tensor4all_core::FactorizeResult<tensor4all_core::IdxTensor>> {
-        self.factorize(tensor, left_inds, options)
-    }
-}
-
-/// Shared-cell variant of [`SessionViewLeaves`] so callers that need both
-/// boxed `LeafOps` (such as `FitUpdater` or `RandomizedLeaves`) and
-/// `ZipupCenterOps` or `log_norm_on_session` can reborrow the same caller
-/// `Session` without cloning or entering the process-global backend.
-#[derive(Clone, Copy)]
-pub(crate) struct SharedSessionLeaves<'a, 'b, 'session> {
-    session: &'a std::cell::RefCell<&'b mut tensor4all_tensorbackend::explicit::Session<'session>>,
-}
-
-impl<'a, 'b, 'session> SharedSessionLeaves<'a, 'b, 'session> {
-    pub(crate) fn new(
-        session: &'a std::cell::RefCell<
-            &'b mut tensor4all_tensorbackend::explicit::Session<'session>,
-        >,
-    ) -> Self {
-        Self { session }
-    }
-
-    fn contract(
-        &self,
-        lhs: &tensor4all_core::IdxTensor,
-        rhs: &tensor4all_core::IdxTensor,
-    ) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        contract_pair_on_session(&mut session, lhs, rhs, PairwiseContractionOptions::new())
-            .map_err(anyhow::Error::from)
-    }
-
-    fn contract_all(
-        &self,
-        tensors: &[&tensor4all_core::IdxTensor],
-    ) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        contract_all_on_session(&mut session, tensors)
-    }
-}
-
-impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
-    fn structured_delta_classes(
-        &self,
-        tensor: &tensor4all_core::IdxTensor,
-    ) -> Option<Vec<Vec<tensor4all_core::DynIndex>>> {
-        tensor.delta_index_groups()
-    }
-    fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
-        host_ones(indices)
-    }
-
-    fn dense_from_values(
-        &self,
-        indices: Vec<tensor4all_core::DynIndex>,
-        values: DenseValues,
-    ) -> Result<tensor4all_core::IdxTensor> {
-        host_dense(indices, values)
-    }
-
-    fn read_scalar(&self, tensor: &tensor4all_core::IdxTensor) -> Result<AnyScalar> {
-        read_scalar_on_session(&mut self.session.borrow_mut(), tensor)
-    }
-
-    fn scale(
-        &self,
-        tensor: &tensor4all_core::IdxTensor,
-        scalar: AnyScalar,
-    ) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::scale_on_session(&mut session, tensor, scalar).map_err(anyhow::Error::from)
-    }
-
-    fn axpby(
-        &self,
-        lhs: &tensor4all_core::IdxTensor,
-        a: AnyScalar,
-        rhs: &tensor4all_core::IdxTensor,
-        b: AnyScalar,
-    ) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::axpby_on_session(&mut session, lhs, a, rhs, b).map_err(anyhow::Error::from)
-    }
-
-    fn tensor_norm(&self, tensor: &tensor4all_core::IdxTensor) -> Result<f64> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::norm_on_session(&mut session, tensor).map_err(anyhow::Error::from)
-    }
-
-    fn stack_new_index(
-        &self,
-        tensor: &tensor4all_core::IdxTensor,
-        index: tensor4all_core::DynIndex,
-        axis: isize,
-    ) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::stack_along_new_index_on_session(&mut session, &[tensor], index, axis)
-            .map_err(anyhow::Error::from)
-    }
-
-    fn select_position(
-        &self,
-        tensor: &tensor4all_core::IdxTensor,
-        index: &tensor4all_core::DynIndex,
-        position: usize,
-    ) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::select_indices_on_session(
-            &mut session,
-            tensor,
-            std::slice::from_ref(index),
-            &[position],
-        )
         .map_err(anyhow::Error::from)
     }
 
-    fn contract_pair(
-        &self,
-        lhs: &tensor4all_core::IdxTensor,
-        rhs: &tensor4all_core::IdxTensor,
-    ) -> Result<tensor4all_core::IdxTensor> {
-        self.contract(lhs, rhs)
-    }
-
     fn contract_list(
         &self,
         tensors: &[tensor4all_core::IdxTensor],
     ) -> Result<tensor4all_core::IdxTensor> {
         let refs = tensors.iter().collect::<Vec<_>>();
-        self.contract_all(&refs)
+        self.contract_refs(&refs)
     }
 
     fn contract_refs(
         &self,
         tensors: &[&tensor4all_core::IdxTensor],
     ) -> Result<tensor4all_core::IdxTensor> {
-        self.contract_all(tensors)
+        self.on_session(|session| {
+            contract_with_options_on_session(
+                session,
+                tensors,
+                tensor4all_core::ContractionOptions::new(),
+            )
+        })
+        .map_err(anyhow::Error::from)
     }
 
     fn outer_product(
@@ -1050,12 +892,12 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
         lhs: &tensor4all_core::IdxTensor,
         rhs: &tensor4all_core::IdxTensor,
     ) -> Result<tensor4all_core::IdxTensor> {
-        self.contract(lhs, rhs)
+        self.contract_pair(lhs, rhs)
     }
 
     fn conj(&self, tensor: &tensor4all_core::IdxTensor) -> Result<tensor4all_core::IdxTensor> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::conj_on_session(&mut session, tensor).map_err(anyhow::Error::from)
+        self.on_session(|session| tensor4all_core::conj_on_session(session, tensor))
+            .map_err(anyhow::Error::from)
     }
 
     fn factorize(
@@ -1064,8 +906,7 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
         left_inds: &[tensor4all_core::DynIndex],
         options: &FactorizeOptions,
     ) -> Result<tensor4all_core::FactorizeResult<tensor4all_core::IdxTensor>> {
-        let mut session = self.session.borrow_mut();
-        factorize_on_session(&mut session, tensor, left_inds, options)
+        self.on_session(|session| factorize_on_session(session, tensor, left_inds, options))
             .map_err(|error| anyhow::anyhow!("session factorization failed: {error}"))
     }
 
@@ -1076,17 +917,14 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
         options: &FactorizeOptions,
         rng: &mut dyn rand::RngCore,
     ) -> Result<tensor4all_core::FactorizeResult<tensor4all_core::IdxTensor>> {
-        let mut session = self.session.borrow_mut();
-        tensor4all_core::factorize_with_rng_on_session(
-            &mut session,
-            tensor,
-            left_inds,
-            options,
-            rng,
-        )
+        self.on_session(|session| {
+            tensor4all_core::factorize_with_rng_on_session(session, tensor, left_inds, options, rng)
+        })
         .map_err(anyhow::Error::from)
     }
 
+    /// The Gram shortcut has no session twin, so the session route factorizes directly with the
+    /// same options.
     fn factorize_auto(
         &self,
         tensor: &tensor4all_core::IdxTensor,
@@ -1094,72 +932,6 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
         options: &FactorizeOptions,
     ) -> Result<tensor4all_core::FactorizeResult<tensor4all_core::IdxTensor>> {
         self.factorize(tensor, left_inds, options)
-    }
-}
-
-impl<V> ZipupCenterOps<tensor4all_core::IdxTensor, V> for SharedSessionLeaves<'_, '_, '_>
-where
-    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
-{
-    fn canonicalize_unitary(
-        &self,
-        tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
-        center: V,
-        context_name: &str,
-    ) -> Result<()> {
-        let mut session = self.session.borrow_mut();
-        tn.canonicalize_impl_on_session(
-            [center],
-            CanonicalForm::Unitary,
-            context_name,
-            &mut session,
-        )
-    }
-
-    fn canonicalize_unitary_with_identity_nodes(
-        &self,
-        tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
-        center: V,
-        identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
-        context_name: &str,
-    ) -> Result<()> {
-        if identity_nodes.is_empty() {
-            return self.canonicalize_unitary(tn, center, context_name);
-        }
-        let mut session = self.session.borrow_mut();
-        tn.canonicalize_impl_on_session_skipping_nodes(
-            [center],
-            CanonicalForm::Unitary,
-            context_name,
-            identity_nodes,
-            &mut session,
-        )
-    }
-
-    fn truncate_unitary(
-        &self,
-        tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
-        center: V,
-        svd_policy: Option<SvdTruncationPolicy>,
-        max_bond_dim: Option<usize>,
-        context_name: &str,
-    ) -> Result<()> {
-        let mut session = self.session.borrow_mut();
-        tn.truncate_impl_on_session(
-            [center],
-            svd_policy,
-            max_bond_dim,
-            context_name,
-            &mut session,
-        )
-    }
-
-    fn contract_root_pair(
-        &self,
-        a: &tensor4all_core::IdxTensor,
-        b: &tensor4all_core::IdxTensor,
-    ) -> Result<tensor4all_core::IdxTensor> {
-        self.contract_pair(a, b)
     }
 }
 
@@ -1230,8 +1002,9 @@ where
     }
 }
 
-impl<V> ZipupCenterOps<tensor4all_core::IdxTensor, V> for SessionViewLeaves<'_, '_>
+impl<L, V> ZipupCenterOps<tensor4all_core::IdxTensor, V> for L
 where
+    L: CallerSessionLeaves,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
     fn canonicalize_unitary(
@@ -1240,13 +1013,9 @@ where
         center: V,
         context_name: &str,
     ) -> Result<()> {
-        let mut session = self.session.borrow_mut();
-        tn.canonicalize_impl_on_session(
-            [center],
-            CanonicalForm::Unitary,
-            context_name,
-            &mut session,
-        )
+        self.on_session(|session| {
+            tn.canonicalize_impl_on_session([center], CanonicalForm::Unitary, context_name, session)
+        })
     }
 
     fn canonicalize_unitary_with_identity_nodes(
@@ -1259,14 +1028,15 @@ where
         if identity_nodes.is_empty() {
             return self.canonicalize_unitary(tn, center, context_name);
         }
-        let mut session = self.session.borrow_mut();
-        tn.canonicalize_impl_on_session_skipping_nodes(
-            [center],
-            CanonicalForm::Unitary,
-            context_name,
-            identity_nodes,
-            &mut session,
-        )
+        self.on_session(|session| {
+            tn.canonicalize_impl_on_session_skipping_nodes(
+                [center],
+                CanonicalForm::Unitary,
+                context_name,
+                identity_nodes,
+                session,
+            )
+        })
     }
 
     fn truncate_unitary(
@@ -1277,14 +1047,16 @@ where
         max_bond_dim: Option<usize>,
         context_name: &str,
     ) -> Result<()> {
-        let mut session = self.session.borrow_mut();
-        tn.truncate_impl_on_session(
-            [center],
-            svd_policy,
-            max_bond_dim,
-            context_name,
-            &mut session,
-        )
+        self.on_session(|session| {
+            tn.truncate_impl_on_session(
+                [center],
+                svd_policy,
+                max_bond_dim,
+                context_name,
+                session,
+                None,
+            )
+        })
     }
 
     fn contract_root_pair(
@@ -3506,6 +3278,9 @@ pub struct SrcOptions {
     /// the result without a warning. A larger [`Self::min_rank`] uses more probes
     /// from the start but does not remove this risk. [`Self::error_check`] turns
     /// such a failure into an error.
+    ///
+    /// The test applies to each cut separately and the errors of the cuts
+    /// accumulate, so the total relative error can also exceed `rtol` somewhat.
     pub rtol: Option<f64>,
     /// Absolute stopping tolerance in adaptive mode. The default is zero.
     /// Fixed-rank mode requires this to remain zero because it has no stopping
@@ -3523,6 +3298,14 @@ pub struct SrcOptions {
     /// projection. The default is `false`, matching the paper's core SRC
     /// algorithm; enable it explicitly when an oversampled final round is
     /// desired.
+    ///
+    /// Without it, an adaptive bond is about one to two times the smallest bond
+    /// for the same tolerance, depending on how fast the singular values decay.
+    /// The adaptive results in Fig. 4 of
+    /// [arXiv:2504.06475](https://arxiv.org/abs/2504.06475) include a final
+    /// truncation, so compare bonds with that figure only when this is `true`.
+    /// With it and an SVD policy in the contraction options, the sketch uses
+    /// `0.1 * rtol`, which makes the sampling more expensive.
     pub final_svd: bool,
     /// Seed for deterministic random probe generation. The default is zero.
     /// [`contract_src_with_rng`] ignores this field and consumes its supplied

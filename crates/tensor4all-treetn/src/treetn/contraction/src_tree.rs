@@ -186,15 +186,15 @@ where
                 .flat_map(|site| site.iter().cloned())
         })
         .collect::<Vec<_>>();
-    if outputs
-        .values()
-        .map(|site| product_dim(site))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .any(|dimension| dimension == 0)
-    {
+    let output_dimensions = outputs
+        .iter()
+        .map(|(node, indices)| Ok((node, product_dim(indices)?)))
+        .collect::<Result<FxHashMap<_, _>>>()?;
+    if output_dimensions.values().any(|&dimension| dimension == 0) {
         anyhow::bail!("contract_src: tree output space has zero dimension");
     }
+    let opposite_dimensions = (sketch_options.rtol.is_none())
+        .then(|| opposite_output_dimensions(&edges, center, &output_dimensions));
     let mut probes = ProbeBank::new(probe_indices, 1, rng)?;
     let mut cancellation = Cancellation::new(terms.len());
     let depths = edge_depths(&edges);
@@ -260,6 +260,11 @@ where
         } else {
             let row_dim = product_dim(&left_indices)?;
             let cut_dimension = cut_dimension(&states, &operator, child, parent)?;
+            let cut_dimension = opposite_dimensions
+                .as_ref()
+                .map_or(cut_dimension, |dimensions| {
+                    cut_dimension.min(dimensions[position])
+                });
             let site_max_width =
                 maximum_site_width(max_bond_dim, row_dim, cut_dimension, &sketch_options);
             if site_max_width == 0 {
@@ -843,6 +848,37 @@ fn tree_sketch<T: TensorLike>(
     let mut factors = source.to_vec();
     factors.push(environment);
     contract_retaining_using(&factors, batch, ops)
+}
+
+/// Output dimensions on the side opposite each child subtree.
+fn opposite_output_dimensions<V: Eq + Hash>(
+    edges: &[(V, V)],
+    root: &V,
+    output_dimensions: &FxHashMap<&V, usize>,
+) -> Vec<usize> {
+    // DFS postorder makes each subtree a contiguous interval ending at its
+    // child endpoint. Multiply the dimensions before and after that interval.
+    // These are width bounds, so saturation preserves all representable caps.
+    let mut suffix = output_dimensions[root];
+    let mut dimensions = vec![(1, 1); edges.len()];
+    for ((child, _), (local_dimension, after_subtree)) in edges.iter().zip(&mut dimensions).rev() {
+        *local_dimension = output_dimensions[child];
+        *after_subtree = suffix;
+        suffix = suffix.saturating_mul(*local_dimension);
+    }
+
+    let mut prefix = 1_usize;
+    let mut before_subtrees = FxHashMap::default();
+    edges
+        .iter()
+        .zip(dimensions)
+        .map(|((child, parent), (local_dimension, after_subtree))| {
+            let before_subtree = before_subtrees.remove(child).unwrap_or(prefix);
+            before_subtrees.entry(parent).or_insert(before_subtree);
+            prefix = prefix.saturating_mul(local_dimension);
+            before_subtree.saturating_mul(after_subtree)
+        })
+        .collect()
 }
 
 /// Largest rank of the summed product at one edge: the ranks of the terms add.

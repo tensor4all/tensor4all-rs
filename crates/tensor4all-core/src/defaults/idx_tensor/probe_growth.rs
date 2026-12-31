@@ -16,8 +16,9 @@ use crate::tensor_like::{
 };
 #[cfg(feature = "global-defaults")]
 use crate::{index_like::IndexLike, tensor_like::IncrementalQrState};
-#[cfg(feature = "global-defaults")]
 use num_complex::Complex64;
+use tenferro::DType;
+use tenferro_ad::{CompareDir, EagerSession, EagerTensor};
 use tensor4all_tensorbackend::SrcErrorEstimate;
 #[cfg(feature = "global-defaults")]
 use tensor4all_tensorbackend::{IncrementalQr, Matrix};
@@ -141,6 +142,57 @@ where
     ))
 }
 
+/// Divide each column of a resident `rows x columns` matrix by its norm. Zero
+/// columns stay zero, and the squares cannot overflow.
+pub(super) fn unit_columns(
+    session: &mut EagerSession<'_>,
+    matrix: &EagerTensor,
+    rows: usize,
+    columns: usize,
+) -> tenferro_ad::Result<EagerTensor> {
+    let shape = [rows, columns];
+    let parts = if matrix.dtype() == DType::C64 {
+        let rotated = session.scale_complex(matrix, Complex64::new(0.0, -1.0))?;
+        vec![
+            session.cast(matrix, DType::F64)?,
+            session.cast(&rotated, DType::F64)?,
+        ]
+    } else {
+        vec![matrix.clone()]
+    };
+    let mut scale = session.zeros(DType::F64, [columns])?;
+    for part in &parts {
+        let size = session.abs(part)?;
+        let largest = session.reduce_max(&size, Some(&[0]))?;
+        scale = session.maximum(&scale, &largest)?;
+    }
+    let one = session.ones(DType::F64, [columns])?;
+    let zero = session.zeros(DType::F64, [columns])?;
+    let is_zero = session.compare(&scale, &zero, CompareDir::Eq)?;
+    let scale = session.select(&is_zero, &one, &scale)?;
+    let divisor = session.broadcast_in_dim(&scale, &shape, &[1])?;
+    let mut squares = session.zeros(DType::F64, [columns])?;
+    for part in &parts {
+        let part = session.div(part, &divisor)?;
+        let sum = session.reduce_sum_squares(&part, Some(&[0]))?;
+        squares = session.add(&squares, &sum)?;
+    }
+    let norm = session.sqrt(&squares)?;
+    let norm = session.select(&is_zero, &one, &norm)?;
+    // The root keeps the reciprocal finite, and complex division would square
+    // the scale.
+    let root = session.sqrt(&scale)?;
+    let root = session.div(&one, &root)?;
+    let norm = session.div(&one, &norm)?;
+    let mut unit = matrix.clone();
+    for factor in [&root, &root, &norm] {
+        let factor = session.cast(factor, matrix.dtype())?;
+        let factor = session.broadcast_in_dim(&factor, &shape, &[1])?;
+        unit = session.mul(&unit, &factor)?;
+    }
+    Ok(unit)
+}
+
 /// Estimate from the inverse that the host update state keeps, if there is one.
 pub(super) fn error_estimate_host(
     growth: &ProbeBatchGrowth<IdxTensor>,
@@ -153,7 +205,10 @@ pub(super) fn error_estimate_host(
         }
         .map_err(computation_error);
     }
-    growth.right.src_error_estimate()
+    match growth.sketch_rows() {
+        Some(rows) => growth.right.src_error_estimate_on_host(rows),
+        None => growth.right.src_error_estimate(),
+    }
 }
 
 /// Materialize the left factor of `growth` if it is still deferred.

@@ -488,12 +488,15 @@ impl<T: Scalar> MatrixACA<T> {
 
         // Find column with max |v[last, j]| among available columns
         let last_row = self.v.nrows() - 1;
-        let mut max_val = self.v[[last_row, avail_cols[0]]].abs_sq();
+        let mut max_value = self.v[[last_row, avail_cols[0]]];
+        let mut max_val = max_value.abs_sq();
         let mut best_col = avail_cols[0];
         for &c in &avail_cols {
-            let val = self.v[[last_row, c]].abs_sq();
-            if val > max_val {
+            let value = self.v[[last_row, c]];
+            let val = value.abs_sq();
+            if value.abs_sq_is_greater(val, max_value, max_val) {
                 max_val = val;
+                max_value = value;
                 best_col = c;
             }
         }
@@ -507,12 +510,15 @@ impl<T: Scalar> MatrixACA<T> {
         }
 
         let last_col = self.u.ncols() - 1;
-        let mut max_val = self.u[[avail_rows[0], last_col]].abs_sq();
+        let mut max_value = self.u[[avail_rows[0], last_col]];
+        let mut max_val = max_value.abs_sq();
         let mut best_row = avail_rows[0];
         for &r in &avail_rows {
-            let val = self.u[[r, last_col]].abs_sq();
-            if val > max_val {
+            let value = self.u[[r, last_col]];
+            let val = value.abs_sq();
+            if value.abs_sq_is_greater(val, max_value, max_val) {
                 max_val = val;
+                max_value = value;
                 best_row = r;
             }
         }

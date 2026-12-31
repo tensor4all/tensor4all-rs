@@ -391,6 +391,102 @@ guard performs bounded randomized coordinate searches with its configured
 acceptance margin. Independent validation remains necessary. Exhaustive
 checks belong only in small tests or explicit diagnostic programs.
 
+#### Optional product error check (#1983)
+
+`hadamard_many_with_error_check` opts into a separate post-run check for a
+Hadamard product. The general `tree_elementwise` callback does not expose this
+check because its operator need not be multilinear. The existing
+`hadamard_many` entry point remains unchecked. If the estimate exceeds the
+caller-supplied relative tolerance, the call returns an error containing both
+the estimate and its threshold; it does not retry the interpolation.
+
+For each probe, the checker draws independent Rademacher signs for the
+coordinates of each physical index and contracts
+`Z = sum_x omega(x) (P(x) - C(x))` and the corresponding probe of `P`, where
+`P` is the exact pointwise product and `C` is the returned tree. Since
+`E|Z|^2 = ||P-C||^2`, the ratio of the two probe root-mean-squares estimates
+`||P-C|| / ||P||`. The product norm is the denominator because it measures
+error relative to the target, including when the returned tree is small. A
+zero or non-finite product norm estimate is an error, never a pass. The probe
+stream uses the TreeACI seed through a separate deterministic RNG and runs
+serially, so probe values do not depend on execution thread count.
+
+The checker passes messages across the input trees one node at a time; it does
+not materialize the dense product or a product TreeTN. On a chain with two
+inputs, each probe costs `O(n d chi_A chi_B (chi_A + chi_B))`, plus a lower-rank
+contraction of the output. The workspace is checked against
+`TreeAciOptions::max_working_bytes`.
+
+For two input cores at a degree-three node (one parent and two children), the
+checker contracts each child message into its corresponding input-core slice
+before combining the transformed slices. With equal bond dimension `chi`, this
+reduces the per-probe node cost from the generic Cartesian `O(d chi^6)` to
+`O(d chi^4)`. The reusable branch temporaries are included in the
+`max_working_bytes` check. Other input counts and branch shapes, including a
+degree-four node with three children, use a sequential contraction. It absorbs
+each child message into the first input core, then merges the remaining input
+cores. For a non-root node with `n` input cores and `q` child messages, uniform
+bond dimension `chi`, and local physical dimension `d`, its leading work is
+`O(d chi^(q+1))` for `n=1`, `O(d chi^(2 + q(n-1)))` for `n>=2, q>=1`, and
+`O(d chi^n)` for `n>=2, q=0`. At the root, which has no parent message, the
+corresponding costs are `O(d chi^q)` for `n=1`, `O(d chi^(1 + q(n-1)))` for
+`n>=2, q>=1`, and `O(d)` for `n>=2, q=0`. For example, a two-input
+degree-four node (`q=3`) costs `O(d chi^5)`, and a three-input degree-three
+node (`q=2`) costs `O(d chi^6)` per node and probe. The formulas describe this
+contraction order; they are not lower bounds. A different order may change the
+exponent and workspace. The measured runtime growth below also includes
+prototype overhead, so it does not establish an inherent `chi^7.5` cost.
+
+For comparison, the old Cartesian fallback costs `O(d chi^(n(q+1)))` at a
+non-root node and `O(d chi^(nq))` at the root. At `d=2, chi=8`, its loop
+visits were 33,554,432 tuples for two inputs with three child messages and
+268,435,456 tuples for three inputs with two child messages, per node and
+probe. These are counts from the old loop, not measured latencies.
+
+The sequential kernel's workspace estimator uses each actual bond dimension
+and accounts for the old and new intermediate arrays that coexist during a
+step. Messages and copied input cores are accounted separately. The
+two-input/two-child specialization and chain fast path remain in place.
+
+The evaluation measured both the sequential prototype and production dispatch
+at 15 samples per case. For the three-input degree-three node, production
+runtime grew from `145.395 μs` at `chi=4` to `6.972 ms` at `chi=8`, about
+`47.96x` (`chi^5.58`). The prototype grew from `872.650 μs` to `156.615 ms`,
+about `179.5x` (`chi^7.49`). The leading work formula predicts a `chi^6`
+operation-count ratio of `64x`. The prototype allocated a coordinate vector
+for each output, while production reuses coordinate buffers; that difference
+likely explains part of the prototype's excess growth. These timings do not
+isolate allocation cost from other implementation and cache effects. A
+different contraction order may lower the exponent, so the fixed-order formula
+is not an optimality claim or a lower bound.
+
+The old generic `chi=8` runtime for this three-input case was not run. The
+earlier `16.318 s` value is an **estimate**, obtained by scaling a prior
+measured `chi=4` mean (`31.872 ms`) by `512 = 2^9`, the old loop's `chi^9`
+growth. The paired production run measured a `30.999 ms` `chi=4` mean, which
+gives an updated `15.872 s` estimate for `chi=8`; neither value is a measured
+runtime. The scaled `15.838–15.907 s` range is not a confidence interval
+measured at `chi=8`. The production `chi=8` sequential time is measured at
+`6.972 ms`, so its speedup against the old generic path is also an estimate.
+Per-case means, intervals, and sample counts are in
+[`../experiments/issue-2014-product-error-check-general/results.csv`](../experiments/issue-2014-product-error-check-general/results.csv);
+the full setup and interpretation are in the experiment's
+[`summary`](../experiments/issue-2014-product-error-check-general/summary.md).
+
+On the 15-node two-input binary-tree benchmark, the checked mean for bond 8
+fell from 1,321.8 ms to 10.096 ms across 10 probes. The unchecked mean was
+4.7123 ms, but both calls ended after two sweeps at the rank cap with 14
+saturated edges; this early stop makes a checked/unchecked ratio a poor cost
+summary. The measured absolute check additions were 0.292 ms at bond 2,
+1.103 ms at bond 4, and 5.384 ms at bond 8. See the issue #2014 benchmark
+results for the paired confidence intervals and all acceptance checks.
+
+This estimate is a check, not a bound or certificate. A localized missing peak
+contributes its exact error magnitude to each probe, but an error spread across
+many grid points can be underestimated by independent signs. The caller must
+choose the probe count and relative threshold for the problem. The cost of the
+check is paid only through the explicit checked-product API.
+
 The recorded error (`max_errors`, and the local criterion of the stop) is the
 per-edge LUCI residual of each edge's latest commit. Its contract is narrow.
 When every bond a commit reads is in the pivot basis, the output at every point

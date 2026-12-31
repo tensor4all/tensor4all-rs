@@ -198,7 +198,10 @@ impl<T: TensorLike> SrcOps<T> for ContextSrcOps<'_> {
             growth.right.validate_context(self.0)?;
             return Ok(T::probe_batch_error_estimate(growth)?);
         }
-        Ok(growth.right.src_error_estimate_in(self.0)?)
+        Ok(match growth.sketch_rows() {
+            Some(rows) => growth.right.src_error_estimate_with_rows_in(rows, self.0)?,
+            None => growth.right.src_error_estimate_in(self.0)?,
+        })
     }
 
     fn norm(&self, tensor: &T) -> Result<f64> {
@@ -399,6 +402,7 @@ where
             Some(cap),
             operation,
             &mut self.session.borrow_mut(),
+            None,
         )
     }
 }

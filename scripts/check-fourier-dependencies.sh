@@ -33,12 +33,8 @@ name = "patched_fourier"
 path = "../../crates/tensor4all-quanticstransform/examples/patched_fourier.rs"
 
 [[test]]
-name = "multiaxis_fourier"
-path = "../../crates/tensor4all-quanticstransform/tests/multiaxis_fourier.rs"
-
-[[test]]
-name = "patched_fourier"
-path = "../../crates/tensor4all-quanticstransform/tests/patched_fourier.rs"
+name = "integration"
+path = "../../crates/tensor4all-quanticstransform/tests/main.rs"
 
 [dependencies]
 num-complex = "0.4"
@@ -53,6 +49,9 @@ tensor4all-quanticstransform = { path = "../../crates/tensor4all-quanticstransfo
 tensor4all-core = { path = "../../crates/tensor4all-core", default-features = false, features = ["global-defaults"] }
 tensor4all-tensorbackend = { path = "../../crates/tensor4all-tensorbackend", default-features = false }
 tensor4all-treetci = { path = "../../crates/tensor4all-treetci", default-features = false }
+tensor4all-interpolativeqtt = { path = "../../crates/tensor4all-interpolativeqtt", default-features = false }
+rand = "0.9"
+rand_chacha = "0.9"
 EOF
 
 manifest="$consumer/Cargo.toml"
@@ -66,6 +65,7 @@ echo "check-fourier-dependencies: the patched Fourier build has no SimpleTT or T
 
 if [[ ${1:-} == --run ]]; then
     build=(--locked --manifest-path "$manifest" --target-dir "${CARGO_TARGET_DIR:-target}")
-    cargo test "${build[@]}" --test multiaxis_fourier --test patched_fourier
+    cargo test "${build[@]}" --test integration multiaxis_fourier::
+    cargo test "${build[@]}" --test integration patched_fourier::
     cargo run "${build[@]}" --example patched_fourier
 fi

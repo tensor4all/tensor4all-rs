@@ -3,10 +3,11 @@
 //! The block update is independently derived from Appendix C.3 of
 //! Camaño--Epperly--Tropp,
 //! [arXiv:2504.06475](https://arxiv.org/abs/2504.06475). For an existing
-//! factorization `Y = Q R` and appended columns `Y'`, it computes two
-//! block Gram--Schmidt projection passes followed by a backend QR of the
-//! residual. The second pass limits loss of orthogonality without introducing
-//! scalar reflector kernels.
+//! factorization `Y = Q R` and appended columns `Y'`, it projects `Y'` out of
+//! `Q`, factorizes the residual with the backend QR, and projects the new basis
+//! vectors once more. The second pass comes after the factorization, because
+//! normalizing a small residual column amplifies its rounding error in the range
+//! of `Q` (#1968). Only if that error was not small are they factorized again. No scalar reflector kernels are needed.
 
 use anyhow::anyhow;
 use num_complex::{Complex64, ComplexFloat};
@@ -14,8 +15,9 @@ use num_traits::{Float, Zero};
 
 use crate::backend::{
     inverse_adjoint_is_accurate, qr_backend, src_error_estimate,
-    src_error_estimate_from_inverse_adjoint, src_inverse_adjoint, BackendLinalgError,
-    BackendLinalgScalar, MatrixTriangularSolveScalar,
+    src_error_estimate_from_inverse_adjoint, src_error_estimate_rank_deficient,
+    src_inverse_adjoint, src_rank_tolerance, BackendLinalgError, BackendLinalgScalar,
+    MatrixSolveScalar, MatrixTriangularSolveScalar,
 };
 use crate::matrix::{mat_mul, mat_mul_strided_rhs_in, Matrix, MatrixScalar};
 
@@ -36,7 +38,7 @@ use workspace::GrowthMatrix;
 /// assert_eq!(<f64 as IncrementalQrScalar>::conjugate(2.0), 2.0);
 /// ```
 pub trait IncrementalQrScalar:
-    BackendLinalgScalar + MatrixScalar + MatrixTriangularSolveScalar + ComplexFloat
+    BackendLinalgScalar + MatrixScalar + MatrixSolveScalar + MatrixTriangularSolveScalar + ComplexFloat
 {
     /// Return the Hermitian conjugate of one scalar.
     fn conjugate(self) -> Self;
@@ -68,9 +70,9 @@ impl IncrementalQrScalar for Complex64 {
 /// Thin QR state that can append columns without refactorizing the old block.
 ///
 /// The state stores an explicit thin `Q` factor and an upper-trapezoidal
-/// `R` factor. Appending a full-rank block uses two backend matrix-product
-/// projection passes, factorizes only the residual block through the configured
-/// QR backend, and updates the block-triangular `R`.
+/// `R` factor. Appending a full-rank block projects and factorizes only the new
+/// columns, twice, through the configured backend and updates the
+/// block-triangular `R`.
 ///
 /// The matrix layout is column-major throughout. The current state must have
 /// at least as many rows as columns, and appends are accepted only while the
@@ -287,36 +289,58 @@ where
             .into());
         }
 
-        let largest_new =
-            largest_column_norm(new_columns.as_col_major_slice(), new_columns.nrows())?;
-        if largest_new == 0.0 {
+        let column_norms = new_columns
+            .as_col_major_slice()
+            .chunks_exact(new_columns.nrows())
+            .map(column_norm)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if column_norms.iter().all(|&norm| norm == 0.0) {
             self.r.push_zero_columns(new_columns.ncols())?;
             self.inverse_adjoint = None;
             return Ok(());
         }
 
-        // The old sketch is Q R. Its column norms are those of R because Q
-        // has orthonormal columns; there is no need to reconstruct the sketch.
-        let largest_old = largest_column_norm(self.r.as_padded_slice(), self.r.ld())?;
         let width = self
             .r
             .ncols()
             .checked_add(new_columns.ncols())
             .ok_or_else(|| anyhow!("incremental QR R column count overflow"))?;
-        let residual_tolerance =
-            32.0 * f64::EPSILON * self.q.nrows().max(width) as f64 * largest_old.max(largest_new);
+        // A column is dependent if its residual is rounding of that column. Its
+        // norm, not the largest one, sets the scale: sketch columns can differ
+        // by many orders of magnitude, and a small one can hold the only trace
+        // of a direction (#1968).
+        let tolerance = src_rank_tolerance(self.q.nrows(), width);
+        let thresholds = column_norms
+            .iter()
+            .map(|norm| tolerance * norm)
+            .collect::<Vec<_>>();
 
-        let (projection, residual) = project_twice(&self.q, new_columns)?;
+        let (projection, residual) = project_out(&self.q, new_columns)?;
         let (appended_q, appended_r) = factorize_backend(residual)?;
-        if diagonal_is_full_rank(&appended_r, residual_tolerance) {
-            return self.commit_full_rank_block(projection, appended_q, appended_r);
+        if diagonal_is_full_rank(&appended_r, &thresholds) {
+            // The rank test bounds how much of `Q` rounding can leave in
+            // `appended_q`, so one more pass makes it orthogonal.
+            let (correction, residual) = project_out(&self.q, &appended_q)?;
+            let product = |left, right| {
+                mat_mul(left, right)
+                    .map_err(|error| anyhow!("incremental QR R correction failed: {error}"))
+            };
+            let projection = matrix_add(&projection, &product(&correction, &appended_r)?)?;
+            // The Gram matrix of `residual` is `1 - C^H C`, with `C` the
+            // correction. Below rounding it needs no second factorization.
+            if frobenius_norm_sq(&correction) <= f64::EPSILON {
+                return self.commit_full_rank_block(projection, residual, appended_r);
+            }
+            let (orthogonal_q, correction_r) = factorize_backend(residual)?;
+            let appended_r = product(&correction_r, &appended_r)?;
+            return self.commit_full_rank_block(projection, orthogonal_q, appended_r);
         }
 
-        for column in 0..new_columns.ncols() {
+        for (column, &threshold) in thresholds.iter().enumerate() {
             let column = matrix_column(new_columns, column)?;
             let (projection, residual) = project_twice(&self.q, &column)?;
             let residual_norm = column_norm(residual.as_col_major_slice())?;
-            if residual_norm <= residual_tolerance {
+            if residual_norm <= threshold {
                 self.commit_dependent_column(projection)?;
                 continue;
             }
@@ -527,10 +551,11 @@ where
     ///
     /// # Returns
     /// The randomized residual and norm estimates associated with the current
-    /// sketch width.
+    /// sketch width. If dependent columns were dropped, the residual estimate
+    /// includes a bound for the dropped remainders.
     ///
     /// # Errors
-    /// Returns a backend error when the current factor is singular or contains
+    /// Returns a backend error when the current factor is zero or contains
     /// invalid values.
     ///
     /// # Examples
@@ -552,6 +577,9 @@ where
         &self,
     ) -> std::result::Result<crate::SrcErrorEstimate, BackendLinalgError> {
         let r = self.r.to_matrix();
+        if r.nrows() < r.ncols() {
+            return src_error_estimate_rank_deficient(&r, self.q.nrows());
+        }
         // Rounding errors of the updates add up in the stored inverse.
         let stored = self.inverse_adjoint.as_ref().map(GrowthMatrix::to_matrix);
         match stored.filter(|inverse| inverse_adjoint_is_accurate(&r, inverse)) {
@@ -575,28 +603,42 @@ where
     Ok((q, r))
 }
 
-fn project_twice<T>(
+/// `Q^H X` and `X - Q (Q^H X)`.
+fn project_out<T>(
     q: &Matrix<T>,
     columns: &Matrix<T>,
 ) -> std::result::Result<(Matrix<T>, Matrix<T>), BackendLinalgError>
 where
     T: IncrementalQrScalar,
 {
-    let q_adjoint = matrix_adjoint(q)?;
-    let first_projection = mat_mul(&q_adjoint, columns)
-        .map_err(|error| anyhow!("incremental QR first projection failed: {error}"))?;
-    let first_reconstruction = mat_mul(q, &first_projection)
-        .map_err(|error| anyhow!("incremental QR first reconstruction failed: {error}"))?;
-    let first_residual = matrix_subtract(columns, &first_reconstruction)?;
-
-    let correction = mat_mul(&q_adjoint, &first_residual)
-        .map_err(|error| anyhow!("incremental QR reorthogonalization failed: {error}"))?;
-    let correction_reconstruction = mat_mul(q, &correction).map_err(|error| {
-        anyhow!("incremental QR reorthogonalization reconstruction failed: {error}")
-    })?;
-    let residual = matrix_subtract(&first_residual, &correction_reconstruction)?;
-    let projection = matrix_add(&first_projection, &correction)?;
+    let projection = mat_mul(&matrix_adjoint(q)?, columns)
+        .map_err(|error| anyhow!("incremental QR projection failed: {error}"))?;
+    let reconstruction = mat_mul(q, &projection)
+        .map_err(|error| anyhow!("incremental QR reconstruction failed: {error}"))?;
+    let residual = matrix_subtract(columns, &reconstruction)?;
     Ok((projection, residual))
+}
+
+fn frobenius_norm_sq<T: MatrixScalar>(matrix: &Matrix<T>) -> f64 {
+    matrix
+        .as_col_major_slice()
+        .iter()
+        .map(|value| value.matrix_abs_sq())
+        .sum()
+}
+
+/// [`project_out`] applied twice. This is enough for one column, whose residual
+/// is not mixed with others by a factorization.
+fn project_twice<T>(
+    q: &Matrix<T>,
+    column: &Matrix<T>,
+) -> std::result::Result<(Matrix<T>, Matrix<T>), BackendLinalgError>
+where
+    T: IncrementalQrScalar,
+{
+    let (projection, residual) = project_out(q, column)?;
+    let (correction, residual) = project_out(q, &residual)?;
+    Ok((matrix_add(&projection, &correction)?, residual))
 }
 
 fn matrix_adjoint<T>(matrix: &Matrix<T>) -> std::result::Result<Matrix<T>, BackendLinalgError>
@@ -695,17 +737,6 @@ where
     .map_err(|error| anyhow!("incremental QR column extraction failed: {error}").into())
 }
 
-fn largest_column_norm<T: IncrementalQrScalar>(
-    values: &[T],
-    stride: usize,
-) -> std::result::Result<f64, BackendLinalgError> {
-    values
-        .chunks_exact(stride)
-        .try_fold(0.0_f64, |largest, column| {
-            Ok(largest.max(column_norm(column)?))
-        })
-}
-
 fn column_norm<T: IncrementalQrScalar>(
     column: &[T],
 ) -> std::result::Result<f64, BackendLinalgError> {
@@ -734,16 +765,16 @@ fn column_norm<T: IncrementalQrScalar>(
     Ok(norm)
 }
 
-fn diagonal_is_full_rank<T>(r: &Matrix<T>, tolerance: f64) -> bool
+fn diagonal_is_full_rank<T>(r: &Matrix<T>, thresholds: &[f64]) -> bool
 where
     T: IncrementalQrScalar,
 {
     r.nrows() == r.ncols()
-        && (0..r.ncols()).all(|diagonal| {
+        && thresholds.iter().enumerate().all(|(diagonal, &threshold)| {
             let value = r[[diagonal, diagonal]];
             let magnitude =
                 num_traits::cast::<_, f64>(value.re().hypot(value.im())).unwrap_or(f64::NAN);
-            magnitude.is_finite() && magnitude > tolerance
+            magnitude.is_finite() && magnitude > threshold
         })
 }
 

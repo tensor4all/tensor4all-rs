@@ -1436,28 +1436,20 @@ pub(crate) fn assemble_svd_factors(
     let s = result.s;
     let vh = result.vh;
     let bond_index = result.bond_index;
-    let singular_values = result.singular_values;
-    let rank = result.rank;
     // Internal SVD plumbing: svd_for_factorize keeps the legacy convention
     // (vh shares the original `bond` leg), so S's leftover `sim` leg is
     // renamed back to `bond` after each contraction. The public svd_with API
     // instead returns V with the `sim` leg and needs no compensation.
     let sim_bond_index = s.indices[1].clone();
 
-    match canonical {
+    let (left, right) = match canonical {
         Canonical::Left => {
             // L = U (orthogonal), R = S * V^H
             let right_contracted = contract(&s, &vh)?;
             let right = right_contracted
                 .replaceind(&sim_bond_index, &bond_index)
                 .map_err(|e| FactorizeError::ComputationError(anyhow::Error::new(e)))?;
-            Ok(FactorizeResult::new(
-                u,
-                right,
-                bond_index,
-                Some(singular_values),
-                rank,
-            ))
+            (u, right)
         }
         Canonical::Right => {
             // L = U * S, R = V^H
@@ -1465,15 +1457,18 @@ pub(crate) fn assemble_svd_factors(
             let left = left_contracted
                 .replaceind(&sim_bond_index, &bond_index)
                 .map_err(|e| FactorizeError::ComputationError(anyhow::Error::new(e)))?;
-            Ok(FactorizeResult::new(
-                left,
-                vh,
-                bond_index,
-                Some(singular_values),
-                rank,
-            ))
+            (left, vh)
         }
-    }
+    };
+    let mut factors = FactorizeResult::new(
+        left,
+        right,
+        bond_index,
+        Some(result.singular_values),
+        result.rank,
+    );
+    factors.discarded_norm = result.discarded_norm;
+    Ok(factors)
 }
 
 /// QR factorization implementation.

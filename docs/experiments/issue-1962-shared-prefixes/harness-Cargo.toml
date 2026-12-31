@@ -1,0 +1,15 @@
+# Installed as <build>/harness/Cargo.toml next to <build>/repo, a checkout of the revision under test (run.sh).
+[package]
+name = "shared_prefixes"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+num-complex = "0.4"
+tensor4all-core = { path = "../repo/crates/tensor4all-core", features = ["global-defaults"] }
+tensor4all-treetn = { path = "../repo/crates/tensor4all-treetn" }
+tensor4all-tensorbackend = { path = "../repo/crates/tensor4all-tensorbackend", features = ["global-defaults"] }
+
+[workspace]

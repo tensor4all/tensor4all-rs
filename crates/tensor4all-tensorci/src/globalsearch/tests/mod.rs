@@ -74,3 +74,17 @@ fn test_dedup_pivots_ignores_interleaved_equal_errors() {
     assert_eq!(entries[0].0, p, "the first (highest-error) copy must win");
     assert_eq!(entries[1].0, q);
 }
+
+#[test]
+fn floating_zone_returns_stable_complex_subnormal_error() {
+    use num_complex::Complex32;
+
+    let value = Complex32::new(2.3e-23, 2.3e-23);
+    let tt = SimpleTensorTrain::constant(&[2, 2], Complex32::new(0.0, 0.0));
+    let f = |_idx: &MultiIndex| value;
+
+    let (pivot, error) = floating_zone(&tt, &f, &[2, 2], &vec![0, 0], f64::MAX).unwrap();
+
+    assert_eq!(pivot, vec![0, 0]);
+    assert_eq!(error, (value.re as f64).hypot(value.im as f64));
+}

@@ -1,21 +1,7 @@
 use super::TreeTCI2;
+use crate::test_support::{sample_graph, sample_pivots, star_graph};
 use crate::{SubtreeKey, TreeTciEdge, TreeTciGraph};
 use tensor4all_core::ColMajorArray;
-
-fn sample_graph() -> TreeTciGraph {
-    TreeTciGraph::new(
-        7,
-        &[
-            TreeTciEdge::new(0, 1),
-            TreeTciEdge::new(1, 2),
-            TreeTciEdge::new(1, 3),
-            TreeTciEdge::new(3, 4),
-            TreeTciEdge::new(4, 5),
-            TreeTciEdge::new(4, 6),
-        ],
-    )
-    .unwrap()
-}
 
 #[test]
 fn simple_tree_tci_requires_local_dims_to_match_graph_size() {
@@ -26,8 +12,7 @@ fn simple_tree_tci_requires_local_dims_to_match_graph_size() {
 #[test]
 fn add_global_pivots_projects_to_each_edge_bipartition() {
     let mut tci = TreeTCI2::<f64>::new(vec![2; 7], sample_graph()).unwrap();
-    tci.add_global_pivots(&[vec![0, 0, 0, 0, 0, 0, 0], vec![1, 0, 1, 0, 1, 0, 1]])
-        .unwrap();
+    tci.add_global_pivots(&sample_pivots()).unwrap();
 
     // [n_subtree_sites, n_pivots] = [3, 2]
     // Column 0 = [0,0,0], Column 1 = [1,0,1]
@@ -47,18 +32,6 @@ fn add_global_pivots_projects_to_each_edge_bipartition() {
             .unwrap(),
         ColMajorArray::new(vec![], vec![7, 0]).unwrap()
     );
-}
-
-fn star_graph() -> TreeTciGraph {
-    TreeTciGraph::new(
-        4,
-        &[
-            TreeTciEdge::new(0, 1),
-            TreeTciEdge::new(0, 2),
-            TreeTciEdge::new(0, 3),
-        ],
-    )
-    .unwrap()
 }
 
 fn pivot_count(tci: &TreeTCI2<f64>, edge: TreeTciEdge) -> (usize, usize) {

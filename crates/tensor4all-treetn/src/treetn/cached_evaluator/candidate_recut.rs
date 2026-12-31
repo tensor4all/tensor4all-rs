@@ -618,7 +618,7 @@ where
 
     /// Resolves one column per distinct assignment of `edge_batch` for directed
     /// edge `from -> to`, serving all cached keys in one pass and chunking only
-    /// distinct cache misses by `batch_point_limit`.
+    /// distinct cache misses by [`Self::candidate_batch_limit`].
     fn directed_edge_messages_for_points(
         &mut self,
         from: &V,
@@ -702,7 +702,7 @@ where
         let plan = self.rooted_plan_for_center(to)?;
         self.raw_messages = self.can_use_raw_messages(to)?;
         let n_indices = self.layout().n_indices;
-        let chunk_len = self.batch_point_limit.max(1);
+        let chunk_len = self.candidate_batch_limit(&plan, from, missing_indices.len())?;
         let mut chunk_data = Vec::with_capacity(n_indices * chunk_len.min(missing_indices.len()));
         for chunk in missing_indices.chunks(chunk_len) {
             chunk_data.clear();

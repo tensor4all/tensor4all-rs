@@ -233,7 +233,7 @@ where
                 .zip(tt_values.iter())
                 .map(|(point, &tt_value)| {
                     let diff = f(point) - tt_value;
-                    f64::sqrt(Scalar::abs_sq(diff))
+                    diff.abs_val_from_sq(Scalar::abs_sq(diff))
                 })
                 .collect::<Vec<f64>>();
             Ok::<Vec<f64>, TCIError>(errors)

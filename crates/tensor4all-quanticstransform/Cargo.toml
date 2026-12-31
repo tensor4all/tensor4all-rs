@@ -74,51 +74,10 @@ name = "patched_fourier_large"
 required-features = ["partitioned"]
 
 [[test]]
-name = "cosine"
-path = "tests/cosine.rs"
-
-[[test]]
-name = "integration_test"
-path = "tests/integration_test.rs"
-required-features = ["simplett-transforms"]
-
-[[test]]
-name = "large_fourier_smoke"
-path = "tests/large_fourier_smoke.rs"
-
-[[test]]
-name = "multiaxis_fourier"
-path = "tests/multiaxis_fourier.rs"
-
-[[test]]
-name = "graded_uniform_fourier"
-path = "tests/graded_uniform_fourier.rs"
-required-features = ["partitioned"]
-
-[[test]]
-name = "operator_layout"
-path = "tests/operator_layout.rs"
-required-features = ["simplett-transforms"]
-
-[[test]]
-name = "patched_cosine"
-path = "tests/patched_cosine.rs"
-required-features = ["partitioned"]
-
-[[test]]
-name = "patched_fourier"
-path = "tests/patched_fourier.rs"
-
-[[test]]
-name = "phase_rotation_precision"
-path = "tests/phase_rotation_precision.rs"
-required-features = ["simplett-transforms"]
-
-[[test]]
-name = "qft_reconstruction"
-path = "tests/qft_reconstruction.rs"
+name = "integration"
+path = "tests/main.rs"
 
 # Heavy tests (`#[ignore]`, selected by `test(/(^|::)heavy_/)` in heavy-tests.yml).
 [[test]]
 name = "heavy"
-path = "tests/main.rs"
+path = "tests/heavy.rs"

@@ -800,7 +800,7 @@ fn assert_step_matches_direct_svd(
         new_center: name_b.clone(),
     };
     let shapes = std::cell::RefCell::new(Vec::new());
-    let updated = truncate_two_site_step_with(
+    let (updated, spectrum) = truncate_two_site_step_with(
         subtree,
         &step,
         max_bond_dim,
@@ -830,6 +830,16 @@ fn assert_step_matches_direct_svd(
     assert!(
         deviation <= 1e-12 * reference.maxabs().unwrap(),
         "{label}: the step deviates by {deviation} from the direct SVD"
+    );
+    // The step reports the norm that the single SVD discards, on every route.
+    let [discarded, direct] =
+        [spectrum.discarded_norm, expected.discarded_norm].map(|norm| norm.unwrap());
+    let norm = reference.norm().unwrap();
+    assert!(direct.total > 0.0, "{label}: the fixture must truncate");
+    assert!(
+        (discarded.total - direct.total).abs() <= 1e-12 * norm
+            && (discarded.by_max_bond_dim - direct.by_max_bond_dim).abs() <= 1e-12 * norm,
+        "{label}: the step reports {discarded:?}, the direct SVD {direct:?}"
     );
     (shapes.into_inner(), updated)
 }

@@ -4,6 +4,9 @@ use crate::{
 };
 use num_complex::{Complex32, Complex64};
 
+/// Kept as a unit-test copy: `src/` tests cannot import `tests/common/mod.rs` without exposing
+/// it as public library API. The initial state mixer differs from the integration helper so the
+/// deterministic inputs stay identical.
 fn lcg(len: usize, seed: u64) -> Vec<f64> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..len)

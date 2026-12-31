@@ -7,7 +7,6 @@ use std::collections::HashSet;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use hataori_tenferro::TenferroLanes;
 use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{DynId, DynIndex, IdxTensor};
@@ -21,10 +20,7 @@ use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::TreeTN;
 
-fn make_lanes(count: usize) -> TenferroLanes {
-    let engines = (0..count).map(|_| CpuEngine::serial()).collect();
-    TenferroLanes::new(engines).expect("one serial CpuEngine per lane")
-}
+use crate::common::make_lanes;
 
 /// Build a 3-node complex chain `(0 -- 1 -- 2)` with site indices `k` (node 0),
 /// `s` (node 1), and `x` (node 2), bond dimension `bond_dim`, and overall scale.

@@ -1543,28 +1543,23 @@ impl IdxTensor {
         Ok(())
     }
 
-    fn einsum_subscripts_from_usize_ids(
+    pub(super) fn einsum_subscripts_from_usize_ids(
         inputs: &[Vec<usize>],
         output: &[usize],
     ) -> Result<EinsumSubscripts> {
+        let convert_labels = |ids: &[usize]| {
+            ids.iter()
+                .map(|&id| {
+                    u32::try_from(id)
+                        .map_err(|_| anyhow::anyhow!("einsum label {id} exceeds u32 range"))
+                })
+                .collect::<Result<Vec<_>>>()
+        };
         let input_labels = inputs
             .iter()
-            .map(|ids| {
-                ids.iter()
-                    .map(|&id| {
-                        u32::try_from(id)
-                            .map_err(|_| anyhow::anyhow!("einsum label {id} exceeds u32 range"))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
+            .map(|ids| convert_labels(ids))
             .collect::<Result<Vec<_>>>()?;
-        let output_labels = output
-            .iter()
-            .map(|&id| {
-                u32::try_from(id)
-                    .map_err(|_| anyhow::anyhow!("einsum label {id} exceeds u32 range"))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let output_labels = convert_labels(output)?;
         let input_refs = input_labels.iter().map(Vec::as_slice).collect::<Vec<_>>();
         Ok(EinsumSubscripts::new(&input_refs, &output_labels))
     }
@@ -5989,139 +5984,6 @@ impl IdxTensor {
     }
 }
 
-/// Norm over contiguous host values, shared by the compatibility and session routes.
-/// A direct sum of squares is sufficient for ordinary magnitudes. Use LASSQ
-/// when the squares overflow or risk underflow, including when individually
-/// underflowing squares can add up to a representable result. `None` means
-/// a NaN was observed.
-pub(crate) fn lassq_norm<const SQUARED: bool>(
-    values: impl ExactSizeIterator<Item = Complex64> + Clone,
-) -> Option<f64> {
-    let squared: f64 = values.clone().map(|value| value.norm_sqr()).sum();
-    if squared.is_nan() {
-        return None;
-    }
-    // Bound the relative rounding error from subnormal component squares.
-    // A normal sum above this threshold is large enough that their total
-    // rounding error is at most ordinary floating-point roundoff.
-    if squared.is_finite() && squared >= f64::MIN_POSITIVE * 2.0 * values.len().max(1) as f64 {
-        let norm = squared.sqrt();
-        return Some(if SQUARED { norm * norm } else { norm });
-    }
-    let mut norm = Lassq::default();
-    for value in values {
-        if value.re.is_nan() || value.im.is_nan() {
-            return None;
-        }
-        norm.add_complex(value);
-    }
-    let value = if SQUARED {
-        norm.norm_squared()
-    } else {
-        norm.norm()
-    };
-    (!value.is_nan()).then_some(value)
-}
-
-#[derive(Debug, Default)]
-struct Lassq {
-    scale: f64,
-    sumsq: f64,
-    infinite: bool,
-}
-
-impl Lassq {
-    fn add_component(&mut self, value: f64) {
-        let value = value.abs();
-        if value == 0.0 {
-            return;
-        }
-        if value.is_infinite() {
-            self.infinite = true;
-            return;
-        }
-        if self.scale < value {
-            if self.scale == 0.0 {
-                self.sumsq = 1.0;
-            } else {
-                let ratio = self.scale / value;
-                self.sumsq = 1.0 + self.sumsq * ratio * ratio;
-            }
-            self.scale = value;
-        } else {
-            let ratio = value / self.scale;
-            self.sumsq += ratio * ratio;
-        }
-    }
-
-    fn add_complex(&mut self, value: Complex64) {
-        self.add_component(value.re);
-        self.add_component(value.im);
-    }
-
-    fn add_scaled(&mut self, scale: f64, coefficient: f64) {
-        if scale == 0.0 || coefficient == 0.0 {
-            return;
-        }
-        if self.scale < scale {
-            if self.scale == 0.0 {
-                self.sumsq = coefficient * coefficient;
-            } else {
-                let ratio = self.scale / scale;
-                self.sumsq = coefficient * coefficient + self.sumsq * ratio * ratio;
-            }
-            self.scale = scale;
-        } else {
-            let ratio = scale / self.scale * coefficient;
-            self.sumsq += ratio * ratio;
-        }
-    }
-
-    fn add_component_difference(&mut self, lhs: f64, rhs: f64) {
-        if lhs == rhs {
-            return;
-        }
-        let scale = lhs.abs().max(rhs.abs());
-        if scale != 0.0 {
-            self.add_scaled(scale, (lhs / scale - rhs / scale).abs());
-        }
-    }
-
-    fn add_complex_difference(&mut self, lhs: Complex64, rhs: Complex64) {
-        self.add_component_difference(lhs.re, rhs.re);
-        self.add_component_difference(lhs.im, rhs.im);
-    }
-
-    fn is_zero(&self) -> bool {
-        !self.infinite && self.scale == 0.0
-    }
-
-    fn norm(&self) -> f64 {
-        if self.infinite {
-            f64::INFINITY
-        } else if self.scale == 0.0 {
-            0.0
-        } else {
-            self.scale * self.sumsq.sqrt()
-        }
-    }
-
-    fn norm_squared(&self) -> f64 {
-        let norm = self.norm();
-        norm * norm
-    }
-
-    fn log_norm(&self) -> f64 {
-        if self.infinite {
-            f64::INFINITY
-        } else if self.scale == 0.0 {
-            f64::NEG_INFINITY
-        } else {
-            self.scale.ln() + 0.5 * self.sumsq.ln()
-        }
-    }
-}
-
 // ============================================================================
 // Norm Computation
 // ============================================================================
@@ -6131,8 +5993,12 @@ impl IdxTensor {
     ///
     /// For real tensors: sum of squares of all elements.
     /// For complex tensors: sum of `|z|²` over the compact payload.
-    /// The reduction promotes source values to `f64` before squaring, using
-    /// a stable LASSQ accumulator for extreme magnitudes and general layouts.
+    /// The reduction promotes source values to `f64` before squaring and
+    /// compensates the rounding errors of the sum, so that small entries of a
+    /// large tensor are not lost. Tests of up to 65537 entries, with large entries
+    /// first, last and scattered, bound the relative error by `8 * f64::EPSILON`.
+    /// Values whose squares overflow or underflow are scaled first. A subnormal
+    /// result is also rounded to the spacing of subnormal numbers.
     ///
     /// # Errors
     /// Returns [`IdxTensorError`] when storage/materialization or scalar
@@ -6177,15 +6043,10 @@ impl IdxTensor {
             return Err(IdxTensorError::NaNInput { operation });
         }
 
-        let mut norm = Lassq::default();
-        self.storage
-            .for_each_payload_value(|value| norm.add_complex(value))
+        let len = checked_product(self.storage.payload_dims())
             .map_err(IdxTensorError::materialization)?;
-        let value = if SQUARED {
-            norm.norm_squared()
-        } else {
-            norm.norm()
-        };
+        let value = visited_norm::<SQUARED, _>(len, |f| self.storage.for_each_payload_value(f))
+            .map_err(IdxTensorError::materialization)?;
         if value.is_nan() {
             return Err(IdxTensorError::NaNInput { operation });
         }
@@ -6661,20 +6522,20 @@ impl IdxTensor {
         }
         let absolute_ok = if diff.is_zero() {
             true
-        } else if atol == 0.0 || diff.infinite {
+        } else if atol == 0.0 || diff.is_infinite() {
             false
         } else {
-            diff.log_norm() <= atol.ln()
+            diff.is_at_most(atol)
         };
         let relative_ok = if rtol == 0.0 || diff.is_zero() {
             diff.is_zero()
-        } else if diff.infinite {
-            lhs_norm.infinite || rhs_norm.infinite
-        } else if lhs_norm.infinite || rhs_norm.infinite {
+        } else if diff.is_infinite() {
+            lhs_norm.is_infinite() || rhs_norm.is_infinite()
+        } else if lhs_norm.is_infinite() || rhs_norm.is_infinite() {
             true
         } else {
-            let reference_log = lhs_norm.log_norm().max(rhs_norm.log_norm());
-            diff.log_norm() <= rtol.ln() + reference_log
+            // Relative to the larger of the two norms.
+            diff.is_at_most_times(rtol, &lhs_norm) || diff.is_at_most_times(rtol, &rhs_norm)
         };
         Ok(absolute_ok || relative_ok)
     }
@@ -7597,19 +7458,36 @@ impl TensorFactorizationLike for IdxTensor {
         &self,
         context: &ExecutionContext,
     ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
+        // Without the row count of the sketch, dropped columns are not covered.
+        match self.indices() {
+            [rank, width] if rank.dim() >= width.dim() => {
+                self.src_error_estimate_with_rows_in(rank.dim(), context)
+            }
+            _ => Err(FactorizeError::ComputationError(anyhow::anyhow!(
+                "SRC estimator requires a square R, got dimensions {:?}",
+                self.dims()
+            ))),
+        }
+    }
+
+    fn src_error_estimate_with_rows_in(
+        &self,
+        rows: usize,
+        context: &ExecutionContext,
+    ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
         self.validate_context(context)
             .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
         #[cfg(feature = "tenferro-cuda")]
         if matches!(context, ExecutionContext::Cuda(_)) {
-            return self.resident_src_error_estimate(context);
+            return self.resident_src_error_estimate(rows, context);
         }
         if context.is_global_default_cpu() {
-            return TensorFactorizationLike::src_error_estimate(self);
+            return self.src_error_estimate_on_host(rows);
         }
         match context {
-            ExecutionContext::Cpu(cpu) => self.host_src_error_estimate_general(Some(cpu)),
+            ExecutionContext::Cpu(cpu) => self.host_src_error_estimate_general(rows, Some(cpu)),
             #[cfg(feature = "tenferro-cuda")]
-            ExecutionContext::Cuda(_) => self.resident_src_error_estimate(context),
+            ExecutionContext::Cuda(_) => self.resident_src_error_estimate(rows, context),
             // INVARIANT: reachable only in the mixed configuration of
             // tensor4all-rs#869 (tensorbackend built with CUDA, core without).
             #[cfg(not(feature = "tenferro-cuda"))]
@@ -7622,6 +7500,19 @@ impl TensorFactorizationLike for IdxTensor {
 }
 
 impl IdxTensor {
+    /// SRC estimate on the process-global CPU context.
+    fn src_error_estimate_on_host(
+        &self,
+        rows: usize,
+    ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
+        match self.indices() {
+            [rank, width] if rank.dim() < width.dim() => {
+                self.host_src_error_estimate_general(rows, None)
+            }
+            _ => TensorFactorizationLike::src_error_estimate(self),
+        }
+    }
+
     /// Evaluate the SRC estimator for a restored host factor.
     ///
     /// `context` is the caller's CPU context, whose engine runs the estimator's
@@ -7629,22 +7520,35 @@ impl IdxTensor {
     /// caller CPU engine and takes the implicit route.
     fn host_src_error_estimate_general(
         &self,
+        rows: usize,
         context: Option<&CpuExecutionContext>,
     ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
         fn estimate<T>(
+            rows: usize,
             context: Option<&CpuExecutionContext>,
             matrix: &Matrix<T>,
         ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError>
         where
             T: tensor4all_tensorbackend::MatrixSolveScalar + num_complex::ComplexFloat,
         {
-            let result = match context {
-                Some(context) => context
-                    .with_session(|engine| {
-                        tensor4all_tensorbackend::src_error_estimate_general_in(engine, matrix)
+            let rows = (matrix.nrows() < matrix.ncols()).then_some(rows);
+            let result = match (context, rows) {
+                (Some(context), rows) => context
+                    .with_session(|engine| match rows {
+                        Some(rows) => {
+                            tensor4all_tensorbackend::src_error_estimate_rank_deficient_in(
+                                engine, matrix, rows,
+                            )
+                        }
+                        None => {
+                            tensor4all_tensorbackend::src_error_estimate_general_in(engine, matrix)
+                        }
                     })
                     .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?,
-                None => crate::implicit_route::src_error_estimate_general(matrix),
+                (None, Some(rows)) => {
+                    crate::implicit_route::src_error_estimate_rank_deficient(matrix, rows)
+                }
+                (None, None) => crate::implicit_route::src_error_estimate_general(matrix),
             };
             result.map_err(|error| FactorizeError::ComputationError(anyhow::anyhow!(error)))
         }
@@ -7664,7 +7568,7 @@ impl IdxTensor {
                 self.to_vec::<f64>()
                     .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?,
             );
-            estimate(context, &matrix)?
+            estimate(rows, context, &matrix)?
         } else if self.is_c64() {
             let matrix = Matrix::from_col_major_vec(
                 nrows,
@@ -7672,7 +7576,7 @@ impl IdxTensor {
                 self.to_vec::<Complex64>()
                     .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?,
             );
-            estimate(context, &matrix)?
+            estimate(rows, context, &matrix)?
         } else {
             return Err(FactorizeError::UnsupportedStorage(
                 "SRC adaptive estimation currently supports f64 and Complex64 QR factors",
@@ -7774,9 +7678,11 @@ impl IdxTensor {
             full_inner.runtime(),
             EngineRoute::Context(context),
             |session| {
+                // Every column is judged by its own norm, as on the CPU (#1968).
+                let unit = probe_growth::unit_columns(session, &full_inner, m, total_width)?;
                 session.rank_revealing_qr_with(
-                    &full_inner,
-                    &RankRevealingQrOptions::default().rtol(rank_tolerance),
+                    &unit,
+                    &RankRevealingQrOptions::default().atol(rank_tolerance),
                 )
             },
         )
@@ -7873,6 +7779,7 @@ impl IdxTensor {
     #[cfg(feature = "tenferro-cuda")]
     fn resident_src_error_estimate(
         &self,
+        rows: usize,
         context: &ExecutionContext,
     ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
         let indices = self.indices();
@@ -7884,7 +7791,7 @@ impl IdxTensor {
         }
         let nrows = indices[0].dim();
         let ncols = indices[1].dim();
-        if nrows != ncols {
+        if nrows > ncols {
             return Err(FactorizeError::ComputationError(anyhow::anyhow!(
                 "SRC estimator requires a square R, got {nrows}x{ncols}"
             )));
@@ -7918,7 +7825,7 @@ impl IdxTensor {
             .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
         let restored = Self::from_native(self.indices().to_vec(), host_native)
             .map_err(FactorizeError::ComputationError)?;
-        restored.host_src_error_estimate_general(None)
+        restored.host_src_error_estimate_general(rows, None)
     }
 
     /// Read the scalar integer rank returned by RRQR through its owning context.
@@ -10769,6 +10676,9 @@ impl IdxTensor {
 mod block_ops;
 mod compact;
 pub(crate) use compact::payload_is_all_ones;
+mod norm;
+pub(crate) use norm::dense_norm;
+use norm::{visited_norm, Lassq};
 mod probe_growth;
 mod vector_ops;
 pub use compact::CompactLayout;

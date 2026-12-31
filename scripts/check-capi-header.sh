@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Paused with tensor4all-capi (tensor4all-rs#1994): not run in CI.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

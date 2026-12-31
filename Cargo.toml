@@ -2,7 +2,9 @@
 # `tensor4all-py` (PyO3 bindings) is intentionally not a workspace member: it
 # links libpython, which the Rust-only CI matrix does not provide. Build it from
 # its own directory (see crates/tensor4all-py/README.md).
-exclude = ["crates/tensor4all-py"]
+# `tensor4all-capi` is paused (tensor4all-rs#1994): it stays in the repository
+# but is excluded from the workspace and is not built or tested.
+exclude = ["crates/tensor4all-py", "crates/tensor4all-capi"]
 members = [
     "crates/tensor4all-aci",
     "crates/tensor4all-treeaci",
@@ -18,7 +20,6 @@ members = [
     "crates/tensor4all-quanticstci",
     "crates/tensor4all-interpolativeqtt",
     "crates/tensor4all-treetci",
-    "crates/tensor4all-capi",
     "crates/tensor4all-hdf5",
     "benchmarks/rust",
     "tools/api-dump",
@@ -37,7 +38,7 @@ license = "MIT"
 repository = "https://github.com/tensor4all/tensor4all-rs"
 
 # Keep ordinary local profiles free of debug info (shared rule: build-artifact
-# hygiene). For Rust source-level C API diagnostics or debugger sessions, build
+# hygiene). For Rust source-level diagnostics or debugger sessions, build
 # with --profile release-debug. One-command dev/test overrides remain available
 # through CARGO_PROFILE_DEV_DEBUG=2 / CARGO_PROFILE_TEST_DEBUG=2.
 [profile.dev]
@@ -62,6 +63,23 @@ debug = true
 [profile.ci]
 inherits = "release"
 incremental = false
+strip = "symbols"
+
+# PR CI's Test job compiles the workspace crates without optimization to keep
+# the test build short, while dependencies keep release optimization (the same
+# split as `coverage`, with the workspace crates at opt-level 0). Debug
+# assertions and overflow checks stay on for workspace code and off for
+# dependencies so the numerical kernels stay fast. Nightly runs keep `ci`.
+[profile.ci-pr]
+inherits = "ci"
+opt-level = 0
+debug-assertions = true
+overflow-checks = true
+
+[profile.ci-pr.package."*"]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
 strip = "symbols"
 
 # Coverage builds every test binary with instrumentation, so workspace code uses
@@ -109,12 +127,12 @@ ndarray = "0.17"
 faer = { package = "colmat", version = "0.37.1", default-features = false, features = ["std"] }
 quanticsgrids = { git = "https://github.com/tensor4all/quanticsgrids-rs", rev = "8214b72" }
 hdf5-rt = { git = "https://github.com/tensor4all/hdf5-rt", default-features = false }
-hataori = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "05b5227ff7321d1e572b5526626c908fd8d3bec2", default-features = false }
-hataori-tenferro = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "05b5227ff7321d1e572b5526626c908fd8d3bec2" }
-tenferro = { package = "tenferro-runtime", version = "0.19.0", default-features = false }
-tenferro-ad = { version = "0.19.0", default-features = false }
-tenferro-cpu = { version = "0.19.0", default-features = false }
+hataori = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "7a9ed1f2ca7de88c21552bc2e6bd2d375b4a9f40", default-features = false }
+hataori-tenferro = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "7a9ed1f2ca7de88c21552bc2e6bd2d375b4a9f40" }
+tenferro = { package = "tenferro-runtime", version = "0.19.1", default-features = false }
+tenferro-ad = { version = "0.19.1", default-features = false }
+tenferro-cpu = { version = "0.19.1", default-features = false }
 tenferro-einsum = { version = "0.19.0", default-features = false, features = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32", "dtype-i32", "dtype-i64", "dtype-bool"] }
-tenferro-linalg = { version = "0.19.0", default-features = false, features = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32", "dtype-i32", "dtype-i64", "dtype-bool"] }
-tenferro-tensor = { version = "0.19.0", default-features = false }
-tenferro-gpu = { version = "0.19.0", default-features = false }
+tenferro-linalg = { version = "0.19.1", default-features = false, features = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32", "dtype-i32", "dtype-i64", "dtype-bool"] }
+tenferro-tensor = { version = "0.19.1", default-features = false }
+tenferro-gpu = { version = "0.19.1", default-features = false }

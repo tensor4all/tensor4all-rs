@@ -66,7 +66,7 @@ where
     if let Some(updated) = updated {
         return Ok(updated);
     }
-    src_error_estimate_general_with(factor, |a, b| {
+    src_error_estimate_general_with(factor, None, |a, b| {
         T::solve_matrix_in_impl(session, a, b).map_err(BackendLinalgError::from)
     })
 }

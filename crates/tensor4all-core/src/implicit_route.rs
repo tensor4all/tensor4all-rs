@@ -121,7 +121,8 @@ mod global {
         einsum_native_tensors, hermitian_eigendecomposition, hermitian_exponential_first_column,
         lowest_hermitian_eigenpair, mat_mul, mat_mul_owned, native_tensor_primal_to_diag,
         qr_backend, solve_matrix, solve_matrix_owned, src_error_estimate,
-        src_error_estimate_general, svd_backend, triangular_solve_matrix_owned,
+        src_error_estimate_general, src_error_estimate_rank_deficient, svd_backend,
+        triangular_solve_matrix_owned,
     };
 
     /// Error returned by [`eager_runtime`].
@@ -336,6 +337,19 @@ mod refuse {
     /// returned error type: there is no process-global context.
     pub fn src_error_estimate_general<T: MatrixSolveScalar + ComplexFloat>(
         _factor: &Matrix<T>,
+    ) -> Result<SrcErrorEstimate, BackendLinalgError> {
+        Err(BackendLinalgError::from(refusal()))
+    }
+
+    /// Refusing stand-in for the global `src_error_estimate_rank_deficient`.
+    ///
+    /// # Errors
+    ///
+    /// Always refuses with `ExecutionContextEntryError::NoContext`, wrapped in the
+    /// returned error type: there is no process-global context.
+    pub fn src_error_estimate_rank_deficient<T: MatrixSolveScalar + ComplexFloat>(
+        _factor: &Matrix<T>,
+        _rows: usize,
     ) -> Result<SrcErrorEstimate, BackendLinalgError> {
         Err(BackendLinalgError::from(refusal()))
     }

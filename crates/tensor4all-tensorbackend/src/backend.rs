@@ -12,11 +12,18 @@ use tenferro_linalg::{FullPivLu, LinalgOps, Qr, Svd};
 use crate::context::with_default_session;
 use crate::context::CpuExecutionContext;
 use crate::matrix::Matrix;
+use crate::{CompensatedSum, ScaledSumSquares};
 
 mod src_inverse;
+mod src_rank_deficient;
 #[cfg(feature = "global-defaults")]
 pub(crate) use src_inverse::inverse_adjoint_is_accurate;
 pub use src_inverse::src_error_estimate_updated_in;
+#[cfg(feature = "global-defaults")]
+pub use src_rank_deficient::src_error_estimate_rank_deficient;
+pub use src_rank_deficient::src_error_estimate_rank_deficient_in;
+#[cfg(feature = "global-defaults")]
+pub(crate) use src_rank_deficient::src_rank_tolerance;
 
 /// Result of SVD decomposition `A = U * diag(S) * Vt`.
 /// The singular values are stored in a real-valued typed tensor, even when the
@@ -676,7 +683,8 @@ pub fn src_error_estimate_general<T>(
 where
     T: MatrixSolveScalar + ComplexFloat,
 {
-    src_error_estimate_general_with(factor, |a, b| solve_matrix(a, b)).map(|(estimate, _)| estimate)
+    src_error_estimate_general_with(factor, None, |a, b| solve_matrix(a, b))
+        .map(|(estimate, _)| estimate)
 }
 
 /// [`src_error_estimate_general`] on an engine the caller already holds.
@@ -710,7 +718,7 @@ pub fn src_error_estimate_general_in<T>(
 where
     T: MatrixSolveScalar + ComplexFloat,
 {
-    src_error_estimate_general_with(factor, |a, b| {
+    src_error_estimate_general_with(factor, None, |a, b| {
         T::solve_matrix_in_impl(session, a, b).map_err(BackendLinalgError::from)
     })
     .map(|(estimate, _)| estimate)
@@ -720,6 +728,7 @@ where
 /// Returns `G` with the estimate.
 fn src_error_estimate_general_with<T>(
     factor: &Matrix<T>,
+    column_weights: Option<&[f64]>,
     solve: impl FnOnce(&Matrix<T>, &Matrix<T>) -> std::result::Result<Matrix<T>, BackendLinalgError>,
 ) -> std::result::Result<(SrcErrorEstimate, Matrix<T>), BackendLinalgError>
 where
@@ -737,11 +746,10 @@ where
             "SRC estimator requires a non-empty factor"
         )));
     }
-    if factor
-        .as_col_major_slice()
-        .iter()
-        .any(|value| !value.matrix_abs_sq().is_finite())
-    {
+    if factor.as_col_major_slice().iter().any(|value| {
+        let (real, imaginary) = scalar_components(*value);
+        !real.is_finite() || !imaginary.is_finite()
+    }) {
         return Err(BackendLinalgError::from(anyhow!(
             "SRC estimator requires finite entries in its factor"
         )));
@@ -757,7 +765,8 @@ where
     let inverse_adjoint = solve(&adjoint, &identity).map_err(|error| {
         BackendLinalgError::from(anyhow!("SRC inverse-adjoint general solve failed: {error}"))
     })?;
-    let estimate = src_error_estimate_from_inverse_adjoint(factor, &inverse_adjoint)?;
+    let estimate =
+        src_error_estimate_from_inverse_adjoint_weighted(factor, &inverse_adjoint, column_weights)?;
     Ok((estimate, inverse_adjoint))
 }
 
@@ -794,14 +803,15 @@ where
     // would recompute the identical sum for nothing on SRC's adaptive
     // stopping-test hot path.
     for col in 0..ncols {
-        let diagonal_sq = r[[col, col]].matrix_abs_sq();
-        if !diagonal_sq.is_finite() || diagonal_sq == 0.0 {
+        let (real, imaginary) = scalar_components(r[[col, col]]);
+        if !real.is_finite() || !imaginary.is_finite() || (real == 0.0 && imaginary == 0.0) {
             return Err(BackendLinalgError::from(anyhow!(
                 "SRC estimator requires a finite, nonzero diagonal in R at ({col}, {col})"
             )));
         }
         for row in col + 1..nrows {
-            if r[[row, col]].matrix_abs_sq() != 0.0 {
+            let (real, imaginary) = scalar_components(r[[row, col]]);
+            if real != 0.0 || imaginary != 0.0 {
                 return Err(BackendLinalgError::from(anyhow!(
                     "SRC triangular estimator requires upper-triangular R; entry ({row}, {col}) is nonzero"
                 )));
@@ -841,6 +851,19 @@ pub(crate) fn src_error_estimate_from_inverse_adjoint<T>(
 where
     T: crate::matrix::MatrixScalar + ComplexFloat,
 {
+    src_error_estimate_from_inverse_adjoint_weighted(r, inverse_adjoint, None)
+}
+
+/// [`src_error_estimate_from_inverse_adjoint`] with an optional weight per
+/// column of `r`. A weight multiplies that column's distance `1 / |g_j|`.
+pub(crate) fn src_error_estimate_from_inverse_adjoint_weighted<T>(
+    r: &Matrix<T>,
+    inverse_adjoint: &Matrix<T>,
+    column_weights: Option<&[f64]>,
+) -> std::result::Result<SrcErrorEstimate, BackendLinalgError>
+where
+    T: crate::matrix::MatrixScalar + ComplexFloat,
+{
     let nrows = r.nrows();
     let ncols = r.ncols();
     if nrows != ncols || inverse_adjoint.nrows() != nrows || inverse_adjoint.ncols() != ncols {
@@ -855,39 +878,118 @@ where
     }
 
     let mut norm_sq = 0.0_f64;
-    for value in r.as_col_major_slice() {
+    for &value in r.as_col_major_slice() {
         norm_sq += value.matrix_abs_sq();
     }
-    if !norm_sq.is_finite() {
-        return Err(BackendLinalgError::from(anyhow!(
-            "SRC estimator requires finite entries in R"
-        )));
-    }
+    let norm_is_safe = unscaled_sumsq_is_safe(norm_sq, r.as_col_major_slice().len());
+
     let mut inverse_column_error_sq = 0.0_f64;
+    let mut columns_are_safe = true;
     for col in 0..ncols {
         let column_norm_sq = (0..nrows)
             .map(|row| inverse_adjoint[[row, col]].matrix_abs_sq())
             .sum::<f64>();
-        if !column_norm_sq.is_finite() || column_norm_sq == 0.0 {
+        if !unscaled_sumsq_is_safe(column_norm_sq, nrows) {
+            columns_are_safe = false;
+            continue;
+        }
+        let weight = column_weights.map_or(1.0, |weights| weights[col]);
+        inverse_column_error_sq += weight * weight / column_norm_sq;
+        columns_are_safe &= inverse_column_error_sq.is_finite();
+    }
+
+    if norm_is_safe && columns_are_safe {
+        let sketch_width = ncols as f64;
+        let error = (inverse_column_error_sq / sketch_width).sqrt();
+        let norm = (norm_sq / sketch_width).sqrt();
+        if error.is_finite() && norm.is_finite() {
+            return Ok(SrcErrorEstimate { error, norm });
+        }
+    }
+
+    scale_safe_src_error_estimate(r, inverse_adjoint, column_weights)
+}
+
+/// Real and imaginary components widened to `f64` for finite checks and norm
+/// accumulation.
+pub(crate) fn scalar_components<T: ComplexFloat>(value: T) -> (f64, f64) {
+    (
+        num_traits::cast::<_, f64>(value.re()).unwrap_or(f64::NAN),
+        num_traits::cast::<_, f64>(value.im()).unwrap_or(f64::NAN),
+    )
+}
+
+fn unscaled_sumsq_is_safe(squared: f64, len: usize) -> bool {
+    // This leaves enough margin that subnormal component squares cannot lose a
+    // material share of the result. Unusual scales use the shared scaled path.
+    squared.is_finite() && squared >= f64::MIN_POSITIVE * 2.0 * len.max(1) as f64
+}
+
+fn scale_safe_src_error_estimate<T>(
+    r: &Matrix<T>,
+    inverse_adjoint: &Matrix<T>,
+    column_weights: Option<&[f64]>,
+) -> std::result::Result<SrcErrorEstimate, BackendLinalgError>
+where
+    T: crate::matrix::MatrixScalar + ComplexFloat,
+{
+    let mut r_squares = ScaledSumSquares::default();
+    for &value in r.as_col_major_slice() {
+        let (real, imaginary) = scalar_components(value);
+        if !real.is_finite() || !imaginary.is_finite() {
+            return Err(BackendLinalgError::from(anyhow!(
+                "SRC estimator requires finite entries in R"
+            )));
+        }
+        r_squares.add_components(real, imaginary);
+    }
+
+    let mut column_squares = Vec::with_capacity(r.ncols());
+    for col in 0..r.ncols() {
+        let mut squares = ScaledSumSquares::default();
+        for row in 0..r.nrows() {
+            let (real, imaginary) = scalar_components(inverse_adjoint[[row, col]]);
+            if !real.is_finite() || !imaginary.is_finite() {
+                return Err(BackendLinalgError::from(anyhow!(
+                    "SRC inverse-adjoint solve returned an invalid column norm at column {col}"
+                )));
+            }
+            squares.add_components(real, imaginary);
+        }
+        if squares.is_zero() {
             return Err(BackendLinalgError::from(anyhow!(
                 "SRC inverse-adjoint solve returned an invalid column norm at column {col}"
             )));
         }
-        inverse_column_error_sq += 1.0 / column_norm_sq;
+        column_squares.push(squares);
     }
 
-    let sketch_width = ncols as f64;
-    let error_sq = inverse_column_error_sq / sketch_width;
-    let norm_estimate_sq = norm_sq / sketch_width;
-    if !error_sq.is_finite() || !norm_estimate_sq.is_finite() {
+    let mut smallest_column = &column_squares[0];
+    for column in &column_squares[1..] {
+        if column.is_less_than(smallest_column) {
+            smallest_column = column;
+        }
+    }
+    let mut relative_inverse_squares = CompensatedSum::default();
+    for (col, column) in column_squares.iter().enumerate() {
+        let ratio = smallest_column.ratio_to(column).min(1.0);
+        let weight = column_weights.map_or(1.0, |weights| weights[col]);
+        let weighted_ratio = ratio * weight;
+        relative_inverse_squares.add(weighted_ratio * weighted_ratio);
+    }
+
+    let width = r.ncols() as f64;
+    let error_factor = (relative_inverse_squares.value() / width).sqrt();
+    let estimate = SrcErrorEstimate {
+        error: smallest_column.factor_over_norm(error_factor),
+        norm: r_squares.root_mean_square(width),
+    };
+    if !estimate.error.is_finite() || !estimate.norm.is_finite() {
         return Err(BackendLinalgError::from(anyhow!(
             "SRC estimator produced a non-finite estimate"
         )));
     }
-    Ok(SrcErrorEstimate {
-        error: error_sq.sqrt(),
-        norm: norm_estimate_sq.sqrt(),
-    })
+    Ok(estimate)
 }
 
 #[cfg(feature = "global-defaults")]

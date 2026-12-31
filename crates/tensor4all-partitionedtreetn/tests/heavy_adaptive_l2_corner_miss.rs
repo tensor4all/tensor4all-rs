@@ -3,16 +3,19 @@
 //!
 //! A three-variable Gaussian ridge along the diagonal of the unit cube is
 //! interpolated with the default L2 verification
-//! ([`L2Estimator::ResidualTt`]). The ridge sits in a small part of the
-//! large patches, so a uniform acceptance sample and a uniform audit miss it;
-//! the residual-TT estimator starts its residual run from the patch corners
-//! and edges and does not. The third test repeats the run with TreeTCI's own
-//! global pivot search disabled, where every patch is built from its initial
-//! pivots only, and with the three variables grouped so that the corner
-//! starts mix whole variables.
+//! ([`L2Estimator::ResidualTt`]). The remaining test repeats the run with
+//! TreeTCI's own global pivot search disabled, where every patch is built from
+//! its initial pivots only, and with the three variables grouped so that the
+//! corner starts mix whole variables.
+//!
+//! The two default-engine tests were removed by #1977: their residual-TT
+//! corner miss is covered directly by the default unit test
+//! `adaptive_interpolation::tests::the_residual_estimator_catches_a_corner_the_uniform_sample_misses`
+//! (planted `rms = 0` fails it) and the TreeTCI integration by
+//! `adaptive_l2_treetci.rs`.
 //!
 //! Heavy: scheduled instead of running on every push. Under coverage instrumentation
-//! on the 4-vCPU CI runner the three tests take 271, 269 and 225 s (run 41112076766,
+//! on the 4-vCPU CI runner the three tests took 271, 269 and 225 s (run 41112076766,
 //! Xeon 8573C) and 142, 139 and 109 s (run 40936622639, EPYC 7763), so together they
 //! put the coverage suite over its 300 s budget (#1059). CONTRIBUTING.md, "CI time
 //! budget", has the selection command and the budgets this file stays outside of.
@@ -34,9 +37,6 @@ const BITS: usize = 6;
 const WIDTH: f64 = 0.02;
 const CAP: usize = 16;
 const RTOL: f64 = 1e-4;
-/// Seeds that miss at this configuration with the uniform estimator.
-const SEEDS: [u64; 3] = [2, 3, 4];
-
 /// Three quantics variables `x`, `y`, `z` of `bits` bits each on the three
 /// branches of a site-free root `r` (degree three), one binary site per node.
 fn ridge_tree(bits: usize) -> Problem {
@@ -223,27 +223,6 @@ fn corner_failures(
         }
     }
     failures
-}
-
-#[test]
-#[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]
-fn corner_localized_ridge_is_not_missed_by_sampled_acceptance() {
-    let failures = corner_failures(&TreeTciInterpolator::default(), false, false, &SEEDS);
-    assert!(
-        failures.is_empty(),
-        "corner-localized misses (seed, true E/||f||, reported): {failures:?}"
-    );
-}
-
-#[test]
-#[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]
-fn cache_candidates_against_corner_localized_misses() {
-    let failures = corner_failures(&TreeTciInterpolator::default(), false, true, &SEEDS);
-    assert!(
-        failures.is_empty(),
-        "corner-localized misses with cache candidates (seed, true E/||f||, reported): \
-         {failures:?}"
-    );
 }
 
 #[test]

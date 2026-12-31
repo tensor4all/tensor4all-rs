@@ -55,6 +55,8 @@ mod memory;
 /// The engine-free shared runtime (`Runtime`) and its `&mut`-engine entries.
 mod runtime;
 #[cfg(feature = "explicit-context")]
+mod scaled_sum_squares;
+#[cfg(feature = "explicit-context")]
 /// Tensor snapshot storage types and low-level dense/diagonal kernels.
 mod storage;
 #[cfg(feature = "explicit-context")]
@@ -73,15 +75,17 @@ pub use any_scalar::{BackendScalar, ScalarTensorElement, ScalarValue};
 #[cfg(feature = "global-defaults")]
 pub use backend::{
     full_piv_lu_backend, full_piv_lu_matrix, full_piv_lu_matrix_owned, qr_backend, solve_backend,
-    solve_matrix, solve_matrix_owned, src_error_estimate, src_error_estimate_general, svd_backend,
-    triangular_solve_backend, triangular_solve_matrix, triangular_solve_matrix_owned,
+    solve_matrix, solve_matrix_owned, src_error_estimate, src_error_estimate_general,
+    src_error_estimate_rank_deficient, svd_backend, triangular_solve_backend,
+    triangular_solve_matrix, triangular_solve_matrix_owned,
 };
 #[cfg(feature = "explicit-context")]
 pub use backend::{
     full_piv_lu_matrix_in, qr_backend_in, solve_matrix_in, src_error_estimate_general_in,
-    src_error_estimate_updated_in, svd_backend_in, triangular_solve_matrix_in, BackendLinalgError,
-    BackendLinalgScalar, FullPivLuMatrixResult, FullPivLuResult, FullPivLuScalar,
-    MatrixSolveScalar, MatrixTriangularSolveScalar, SrcErrorEstimate, SvdResult,
+    src_error_estimate_rank_deficient_in, src_error_estimate_updated_in, svd_backend_in,
+    triangular_solve_matrix_in, BackendLinalgError, BackendLinalgScalar, FullPivLuMatrixResult,
+    FullPivLuResult, FullPivLuScalar, MatrixSolveScalar, MatrixTriangularSolveScalar,
+    SrcErrorEstimate, SvdResult,
 };
 #[cfg(feature = "explicit-context")]
 pub use capped_full_piv_lu::{capped_full_piv_lu, CappedFullPivLu, CappedFullPivLuScalar};
@@ -125,6 +129,9 @@ pub use matrix::{
 pub use memory::{release_process_allocator_cached_memory, AllocatorPressureRelief};
 #[cfg(feature = "explicit-context")]
 pub use runtime::{Runtime, RuntimeError};
+#[cfg(feature = "explicit-context")]
+#[doc(hidden)]
+pub use scaled_sum_squares::{CompensatedSum, ScaledSumSquares};
 #[cfg(feature = "explicit-context")]
 pub use storage::{
     scale_target_dtype, NonfiniteFlags, Storage, StorageError, StorageKind, StorageResult,

@@ -24,7 +24,7 @@
 //! identical.
 
 use super::vector_ops::gather_strided;
-use super::{lassq_norm, IdxTensor, IdxTensorError};
+use super::{dense_norm, IdxTensor, IdxTensorError};
 use crate::any_scalar::AnyScalar;
 use crate::IndexLike;
 use num_complex::{Complex32, Complex64};
@@ -366,7 +366,7 @@ fn slice_all_finite<T: BlockScalar>(values: &[T]) -> bool {
 }
 
 fn slice_norm<T: BlockScalar>(values: &[T]) -> Option<f64> {
-    let norm = lassq_norm::<false>(values.iter().map(|&value| value.to_complex64()))?;
+    let norm = dense_norm::<false>(values)?;
     norm.is_finite().then_some(norm)
 }
 

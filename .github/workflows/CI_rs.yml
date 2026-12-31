@@ -54,11 +54,11 @@ jobs:
 
       - name: Check explicit-only library crates (#1403)
         # Library builds are explicit by default; only test/bench builds and the
-        # C API, Python and docs crates opt into `global-defaults`. Fail if a
-        # library dependency edge turns it back on for this set: every workspace
-        # library that depends on tensor4all-core except the context-free
-        # facades that opt in on purpose (tensor4all-capi, tensor4all-hdf5);
-        # the tools under xtask/ and tools/ do not depend on core.
+        # Python and docs crates opt into `global-defaults`. Fail if a library
+        # dependency edge turns it back on for this set: every workspace library
+        # that depends on tensor4all-core except the context-free facade that
+        # opts in on purpose (tensor4all-hdf5); the tools under xtask/ and
+        # tools/ do not depend on core.
         run: |
           LIBS="-p tensor4all-tensorbackend -p tensor4all-core -p tensor4all-simplett -p tensor4all-aci -p tensor4all-treetn -p tensor4all-treeaci -p tensor4all-treersi -p tensor4all-treetci -p tensor4all-tensorci -p tensor4all-interpolativeqtt -p tensor4all-quanticstci -p tensor4all-quanticstransform -p tensor4all-itensorlike -p tensor4all-partitionedtreetn"
           # Capture first, so a failing `cargo tree` fails the step instead of
@@ -233,14 +233,48 @@ jobs:
           github-cache: "false"
           cache-dir: ${{ runner.temp }}/kache
 
+      - name: Check whether Cargo.lock changed from the base revision
+        id: cargo-lock
+        if: github.event.pull_request.base.sha != ''
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha }}"
+          git fetch --no-tags --depth=1 origin "$base"
+          if git diff --name-only "$base" HEAD -- Cargo.lock | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run workspace tests
         # `--lib --bins --tests` leaves out example and bench targets: they add
         # 0.0 s of test execution here but ~26% of the compile CPU, and
         # `cargo clippy --workspace --all-targets` plus the scheduled heavy-tests
-        # workflow keep them compiling. The diagnostics wrapper fails this job
-        # when the suite itself outgrows the default pipeline (CONTRIBUTING.md,
-        # CI time budget).
-        run: python3 scripts/ci-build-diagnostics.py --budget-seconds 300 nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --timings -v
+        # workflow keep them compiling. The job runs the `ci-pr` profile:
+        # workspace crates compile at opt-level 0 (debug assertions and overflow
+        # checks on) while dependencies keep release optimization. Because the
+        # workspace code is unoptimized, the per-test limit here is 45 s (90 s
+        # hard fail), calibrated from the `ci-pr` runs on the two GitHub runner
+        # CPU classes: run 52731436078 (AMD EPYC 9V45, slowest test 16.509 s,
+        # ten slowest 7.1-16.5 s) and run 52736560537 (AMD EPYC 7763, slowest
+        # 30.601 s, second 25.283 s, ten slowest 12.1-30.6 s), a 1.85x runner
+        # spread. 45 s is above the slowest observed at `ci-pr` with margin; the
+        # optimized `linux-nightly` suite keeps the 2 s limit. No test at
+        # `ci-pr` currently exceeds 45 s, so no --slow-test-reason entries are
+        # needed here. The 300 s suite budget is unchanged. The compile-time
+        # budget is 235 s: build_finished_seconds was 169.7 s on run
+        # 52755283676, 180.3 s on run 52767110424 and 171.3 s on run 52775165331
+        # after #2008, so the slowest 180.3 s plus 30% is 234.4 s, rounded up
+        # (CONTRIBUTING.md, CI time budget). The diagnostics wrapper fails the
+        # job when the build or the suite outgrows its budget, prints the ten
+        # slowest tests, and requires a written --slow-test-reason for a test
+        # between the soft and hard limits. When Cargo.lock changed from the PR
+        # base, the compile-time budget is advisory (CONTRIBUTING.md, CI time
+        # budget).
+        run: >-
+          python3 scripts/ci-build-diagnostics.py --budget-seconds 300
+          --compile-budget-seconds 235
+          --test-limit-seconds 45
+          ${{ steps.cargo-lock.outputs.changed == 'true' && '--cargo-lock-changed' || '' }}
+          nextest -- cargo nextest run --locked --cargo-profile ci-pr --workspace --lib --bins --tests --timings -v
 
       - name: Save the kache store
         # Main only (#1486): the nightly safety-net run, not every merge, since
@@ -306,22 +340,85 @@ jobs:
         with:
           components: clippy
 
-      - name: Install cbindgen
-        run: cargo install cbindgen --version 0.29.2 --locked
-
       - uses: Swatinem/rust-cache@v2
         with:
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Check generated C API header
-        run: ./scripts/check-capi-header.sh
 
       - name: Generate and verify public API inventory
         run: cargo run --locked -p xtask --release -- api-dump
 
       - name: Check one version per dependency identity
         run: ./scripts/check-single-versions.sh
+
+      # Wave 1 single-version rollout (tensor4all/tensor4all-meta#197): run the
+      # pinned offline checker in reporting mode alongside the legacy check
+      # above. Reporting only and continue-on-error keep it out of the merge
+      # gate; the tracked lockfiles stay byte-identical.
+      - name: Checkout pinned single-version checker and inventory
+        id: meta_checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          repository: tensor4all/tensor4all-meta
+          ref: 3058450480866f47f21574bb9eb06527a482f2eb
+          path: .single-version-checker
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run offline single-version check (reporting)
+        id: run_check
+        continue-on-error: true
+        if: ${{ steps.meta_checkout.outcome == 'success' }}
+        env:
+          CONSUMER_REPO: ${{ github.repository }}
+          CONSUMER_SHA: ${{ github.sha }}
+          CHECKER_SHA: 3058450480866f47f21574bb9eb06527a482f2eb
+          REPORT_DIR: ${{ runner.temp }}/single-version-report
+        run: |
+          set -u
+          mkdir -p "${REPORT_DIR}"
+          status=0
+          for manifest in \
+            Cargo.toml \
+            crates/tensor4all-py/Cargo.toml \
+            tests/feature-configurations/core-backend-cuda/Cargo.toml \
+            tests/feature-configurations/explicit-only/Cargo.toml; do
+            slug="$(printf '%s' "${manifest}" | tr '/.' '__')"
+            echo "::group::single-version check ${manifest}"
+            rc=0
+            python3 .single-version-checker/scripts/run-single-version-check.py \
+              --repo-root . \
+              --repo "${CONSUMER_REPO}" \
+              --manifest-path "${manifest}" \
+              --inventory .single-version-checker/stack/owned.json \
+              --lock-policy tracked \
+              --config-id manifest-default \
+              --target x86_64-unknown-linux-gnu \
+              --prefetch \
+              --mode reporting \
+              --fail-on-error \
+              --consumer-sha "${CONSUMER_SHA}" \
+              --checker-sha "${CHECKER_SHA}" \
+              --require-pinned-checker-sha \
+              --json-out "${REPORT_DIR}/${slug}/report.json" \
+              --markdown-out "${REPORT_DIR}/${slug}/report.md" || rc=$?
+            echo "::endgroup::"
+            if [ "${rc}" -ne 0 ] && [ "${status}" -eq 0 ]; then
+              status="${rc}"
+            fi
+          done
+          exit "${status}"
+
+      - name: Upload structured single-version report
+        continue-on-error: true
+        if: ${{ always() && steps.meta_checkout.outcome == 'success' && steps.run_check.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: single-version-check-report
+          path: ${{ runner.temp }}/single-version-report
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Check the Fourier-only dependency graph
         run: ./scripts/check-fourier-dependencies.sh
@@ -342,6 +439,9 @@ jobs:
         # Whole-tree source scan against scripts/implicit-engine-sites-baseline.json;
         # a few seconds. See REPOSITORY_RULES.md "Explicit Execution Engine Ratchet".
         run: python3 scripts/check-implicit-engine-sites.py
+
+      - name: Test duplicated-Rust-block pilot
+        run: python3 scripts/test-check-clone-pilot.py
 
       - name: Test the review waiver verifier
         run: node --test scripts/test-review-waiver.js

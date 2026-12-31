@@ -70,6 +70,45 @@ pub trait Scalar:
         self.abs_sq().sqrt()
     }
 
+    /// Compare squared-magnitude keys while preserving the existing ordering
+    /// in the normal range and using the stable magnitude comparison whenever
+    /// either key is zero, subnormal, or non-finite.
+    #[doc(hidden)]
+    #[inline]
+    fn abs_sq_is_greater(self, self_sq: f64, other: Self, other_sq: f64) -> bool {
+        self.matrix_abs_sq_is_greater(self_sq, other, other_sq, Self::min_positive())
+    }
+
+    /// Compare square-rooted squared magnitudes with the same stable fallback
+    /// used for squared-magnitude keys outside their normal range.
+    #[doc(hidden)]
+    #[inline]
+    fn abs_val_is_greater(
+        self,
+        self_sq: f64,
+        self_abs: f64,
+        other: Self,
+        other_sq: f64,
+        other_abs: f64,
+    ) -> bool {
+        self.matrix_abs_val_is_greater(
+            self_sq,
+            self_abs,
+            other,
+            other_sq,
+            other_abs,
+            Self::min_positive(),
+        )
+    }
+
+    /// Return the historical square-rooted squared magnitude in the normal
+    /// range and a stable magnitude when squaring lost range information.
+    #[doc(hidden)]
+    #[inline]
+    fn abs_val_from_sq(self, squared: f64) -> f64 {
+        self.matrix_abs_val_from_sq(squared, Self::min_positive())
+    }
+
     /// Smallest positive normal value of the underlying real component type.
     ///
     /// This bounds squared-magnitude arithmetic; subnormal values remain valid

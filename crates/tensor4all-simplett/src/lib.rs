@@ -60,6 +60,7 @@ pub mod contraction;
 pub(crate) mod einsum_helper;
 pub mod error;
 pub mod mpo;
+mod qr_helpers;
 pub mod tensor;
 pub mod tensortrain;
 pub mod traits;

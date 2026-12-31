@@ -52,6 +52,7 @@ libc.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
+rand_chacha.workspace = true
 tenferro.workspace = true
 criterion.workspace = true
 

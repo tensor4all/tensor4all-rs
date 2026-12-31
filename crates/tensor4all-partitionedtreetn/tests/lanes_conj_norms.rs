@@ -1,7 +1,6 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use hataori_tenferro::TenferroLanes;
 use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
@@ -12,96 +11,7 @@ use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::TreeTN;
 
-fn make_lanes(count: usize) -> TenferroLanes {
-    TenferroLanes::new((0..count).map(|_| CpuEngine::serial()).collect())
-        .expect("construct TenferroLanes")
-}
-
-fn make_chain_patch_f64(
-    s0: &DynIndex,
-    s1: &DynIndex,
-    s2: &DynIndex,
-    bond_dim: usize,
-    coord: usize,
-    scale: f64,
-) -> SubDomainTreeTN<usize> {
-    let b01 = DynIndex::new_dyn(bond_dim);
-    let b12 = DynIndex::new_dyn(bond_dim);
-    let d0 = s0.dim();
-    let d1 = s1.dim();
-    let d2 = s2.dim();
-
-    let v0: Vec<f64> = (0..(d0 * bond_dim))
-        .map(|i| scale * ((i as f64 + 1.0) * 0.37 + (coord as f64) * 0.13).sin())
-        .collect();
-    let v1: Vec<f64> = (0..(bond_dim * d1 * bond_dim))
-        .map(|i| ((i as f64 + 2.0) * 0.29 - (coord as f64) * 0.17).cos())
-        .collect();
-    let v2: Vec<f64> = (0..(bond_dim * d2))
-        .map(|i| ((i as f64 + 3.0) * 0.41 + (coord as f64) * 0.11).sin())
-        .collect();
-
-    let tree = TreeTN::from_tensors(
-        vec![
-            IdxTensor::from_dense(vec![s0.clone(), b01.clone()], v0).unwrap(),
-            IdxTensor::from_dense(vec![b01, s1.clone(), b12.clone()], v1).unwrap(),
-            IdxTensor::from_dense(vec![b12, s2.clone()], v2).unwrap(),
-        ],
-        vec![0usize, 1, 2],
-    )
-    .unwrap();
-    let projector = Projector::from_pairs([(s0.clone(), coord)]).unwrap();
-    SubDomainTreeTN::new(tree, projector).unwrap()
-}
-
-fn make_chain_patch_c64(
-    s0: &DynIndex,
-    s1: &DynIndex,
-    s2: &DynIndex,
-    bond_dim: usize,
-    coord: usize,
-    scale: f64,
-) -> SubDomainTreeTN<usize> {
-    let b01 = DynIndex::new_dyn(bond_dim);
-    let b12 = DynIndex::new_dyn(bond_dim);
-    let d0 = s0.dim();
-    let d1 = s1.dim();
-    let d2 = s2.dim();
-
-    let v0: Vec<Complex64> = (0..(d0 * bond_dim))
-        .map(|i| {
-            let re = scale * ((i as f64 + 1.0) * 0.37 + (coord as f64) * 0.13).sin();
-            let im = scale * ((i as f64 + 1.5) * 0.23 - (coord as f64) * 0.19).cos();
-            Complex64::new(re, im)
-        })
-        .collect();
-    let v1: Vec<Complex64> = (0..(bond_dim * d1 * bond_dim))
-        .map(|i| {
-            let re = ((i as f64 + 2.0) * 0.29 - (coord as f64) * 0.17).cos();
-            let im = ((i as f64 + 2.5) * 0.31 + (coord as f64) * 0.07).sin();
-            Complex64::new(re, im)
-        })
-        .collect();
-    let v2: Vec<Complex64> = (0..(bond_dim * d2))
-        .map(|i| {
-            let re = ((i as f64 + 3.0) * 0.41 + (coord as f64) * 0.11).sin();
-            let im = ((i as f64 + 3.5) * 0.19 - (coord as f64) * 0.23).cos();
-            Complex64::new(re, im)
-        })
-        .collect();
-
-    let tree = TreeTN::from_tensors(
-        vec![
-            IdxTensor::from_dense(vec![s0.clone(), b01.clone()], v0).unwrap(),
-            IdxTensor::from_dense(vec![b01, s1.clone(), b12.clone()], v1).unwrap(),
-            IdxTensor::from_dense(vec![b12, s2.clone()], v2).unwrap(),
-        ],
-        vec![0usize, 1, 2],
-    )
-    .unwrap();
-    let projector = Projector::from_pairs([(s0.clone(), coord)]).unwrap();
-    SubDomainTreeTN::new(tree, projector).unwrap()
-}
+use crate::common::{make_chain_patch_c64, make_chain_patch_f64, make_lanes};
 
 fn make_patch_f32(site: &DynIndex, coord: usize, vals: Vec<f32>) -> SubDomainTreeTN<usize> {
     let tree = TreeTN::from_tensors(

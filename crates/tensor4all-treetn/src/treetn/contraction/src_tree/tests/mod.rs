@@ -3,8 +3,8 @@ use super::super::src_probe::{
     ProbeBank,
 };
 use super::{
-    directed_messages_batched, directed_messages_batched_from_factors, uncontracted_indices,
-    ContextSrcOps, EnvironmentCache,
+    directed_messages_batched, directed_messages_batched_from_factors, opposite_output_dimensions,
+    uncontracted_indices, ContextSrcOps, EnvironmentCache,
 };
 use crate::treetn::TreeTN;
 use rustc_hash::FxHashMap;
@@ -802,4 +802,40 @@ fn stride_serves_the_same_environments_with_fewer_stored() {
             full.batch(parent, child, width, &probes, &ops).unwrap(),
         );
     }
+}
+
+/// Distinct primes make each product name the nodes it covers.
+#[test]
+fn opposite_output_dimensions_cover_the_nodes_outside_each_subtree() {
+    // Rooted at 0, with branch points at the root, at 1 and at 4, listed in
+    // DFS postorder.
+    let edges = [(2, 1), (5, 4), (6, 4), (4, 1), (1, 0), (7, 3), (3, 0)];
+    let primes = [2_usize, 3, 5, 7, 11, 13, 17, 19];
+    let nodes: Vec<usize> = (0..primes.len()).collect();
+    let dimensions: FxHashMap<_, _> = nodes.iter().zip(primes).collect();
+
+    let in_subtree = |mut node: usize, top: usize| loop {
+        if node == top {
+            return true;
+        }
+        match edges.iter().find(|&&(child, _)| child == node) {
+            Some(&(_, parent)) => node = parent,
+            None => return false,
+        }
+    };
+    let expected: Vec<usize> = edges
+        .iter()
+        .map(|&(child, _)| {
+            nodes
+                .iter()
+                .filter(|&&node| !in_subtree(node, child))
+                .map(|&node| primes[node])
+                .product()
+        })
+        .collect();
+
+    assert_eq!(
+        opposite_output_dimensions(&edges, &0, &dimensions),
+        expected
+    );
 }

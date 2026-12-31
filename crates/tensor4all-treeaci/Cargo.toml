@@ -38,6 +38,10 @@ harness = false
 name = "f7_context_overhead"
 harness = false
 
+[[bench]]
+name = "product_error_check"
+harness = false
+
 [[test]]
 name = "integration"
 path = "tests/main.rs"

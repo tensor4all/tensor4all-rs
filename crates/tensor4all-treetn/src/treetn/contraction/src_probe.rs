@@ -22,7 +22,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::Hash;
-use tensor4all_core::{IndexLike, TensorLike};
+use tensor4all_core::{random_probe::fill_gaussian_sphere, IndexLike, TensorLike};
 #[cfg(test)]
 use tensor4all_tensorbackend::ExecutionContext;
 
@@ -159,33 +159,13 @@ where
                     .get_mut(index)
                     .ok_or_else(|| anyhow::anyhow!("SRC probe index is missing from bank"))?;
                 let start = values.len();
-                values.extend((0..index.dim()).map(|_| standard_normal(&mut self.rng)));
-                scale_to_probe_length(&mut values[start..]);
+                values.resize(start + index.dim(), 0.0);
+                fill_gaussian_sphere(&mut self.rng, &mut values[start..]);
             }
         }
         self.width = target_width;
         Ok(())
     }
-}
-
-/// Scale one probe vector to the length `sqrt(dim)`, keeping its direction.
-///
-/// A one-dimensional vector becomes `+1` or `-1`. A zero vector has no
-/// direction and becomes the all-ones vector, which has the same length.
-fn scale_to_probe_length(vector: &mut [f64]) {
-    let norm = vector.iter().map(|value| value * value).sum::<f64>().sqrt();
-    if norm == 0.0 {
-        vector.fill(1.0);
-        return;
-    }
-    let scale = (vector.len() as f64).sqrt() / norm;
-    vector.iter_mut().for_each(|value| *value *= scale);
-}
-
-fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
-    let u1 = rng.random::<f64>().max(f64::MIN_POSITIVE);
-    let u2 = rng.random::<f64>();
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
 fn single_probe<T, R>(index: &T::Index, probes: &ProbeBank<T::Index, R>, column: usize) -> Result<T>
@@ -1057,11 +1037,23 @@ pub(super) fn initial_width(maximum_width: usize, src_options: &SrcOptions) -> u
     src_options.min_rank.min(maximum_width).max(1)
 }
 
+/// Batches in a row without a new direction after which an edge stops.
+const IDLE_BATCHES: usize = 2;
+
 /// Grow an adaptive sketch in batches using the supplied SRC operations.
 ///
 /// `make_batch` must produce tensors accepted by `ops`, which factorizes the
 /// growing sketch and estimates its error. `cancellation` collects the norms of
 /// the terms and stops an edge at the rounding error of a sum that cancels.
+///
+/// The factorization drops a probe column if its remainder is rounding of that
+/// column. This does not mean that the range is exhausted, because other probes
+/// can see more (#1968). An edge stops when
+///
+/// - the estimate, which includes the dropped columns, meets the tolerance;
+/// - the sketch has `maximum_width` columns, which is at most the number of rows; or
+/// - [`IDLE_BATCHES`] batches in a row add no direction: the probes then show
+///   nothing outside the basis in double precision.
 ///
 /// An exactly zero sketch of a sum has no range. It gets one arbitrary unit
 /// vector, so that the network stays connected; the sum there is zero.
@@ -1090,6 +1082,8 @@ where
     let mut previous = None;
     let rows = product_dim(left_indices)?;
     let mut sketch_norms = SumNorms::default();
+    let mut previous_rank = 0;
+    let mut idle_batches = 0;
     loop {
         let (batch_tensor, batch_index, batch_norms) =
             make_batch(previous_width, width - previous_width)?;
@@ -1098,8 +1092,15 @@ where
         let mut factorized = ops
             .factorize_batch(previous.take(), &batch_tensor, &batch_index, left_indices)
             .map_err(|error| anyhow::anyhow!("contract_src: {label} QR failed: {error}"))?;
-        let saturated = factorized.rank < width || width == maximum_width;
-        let stop = if src_options.rtol.is_none() || saturated {
+        let rank = factorized.rank;
+        idle_batches = if rank > previous_rank {
+            0
+        } else {
+            idle_batches + 1
+        };
+        previous_rank = rank;
+        let exhausted = rank == 0 || width == maximum_width || idle_batches == IDLE_BATCHES;
+        let stop = if src_options.rtol.is_none() || exhausted {
             true
         } else {
             match ops.estimate(&mut factorized) {

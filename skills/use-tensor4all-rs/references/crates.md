@@ -163,6 +163,7 @@ Generic `TreeTN` over arbitrary tree topology (TT/MPS is the path-graph special 
 - `TreeTN::<IdxTensor, V>::from_tensors(tensors, labels) -> Result` — topology inferred from shared bond indices; site indices appear once, bond indices appear twice. `V: Eq + Hash` labels vertices.
 - `.node_count()`, `.edge_count()`, `ttn[v]` access, `.norm()`, `.to_dense()` (test/small only), `.add(&b)` (same topology + matching site indices; bonds grow as direct sum), `TreeTN::exact_sum(&[&a, &b, &c], SumEngine)` (exact sum of many networks; default `Binary` add chain, opt-in `Nary` / `NaryWithin { limit_bytes }` one-pass direct sum, result reports `used_nary`), `TreeTN::estimate_exact_sum_bytes(&terms)` (the size of that sum, before building it), `TreeTN::add_many(&[&a, &b, &c])` (the N-ary pass itself), `.replaceind(&old, &new)`.
 - `.canonicalize([root], CanonicalizationOptions)`, `.truncate([root], TruncationOptions::default().with_max_bond_dim(n).with_rtol(t))`.
+- `.truncate_with_report([root], options)` (and `truncate_with_report_on_session`) returns the same network and a `TruncationReport`: per sweep step the discarded Frobenius norm and the share that only the bond cap discarded, `error_bound()` (the sum, a bound on the Frobenius error) and `relative_error_bound()`. `by_max_bond_dim == 0` means that the cap cut nothing, also when a bond equals the cap. No extra factorization.
 - `TreeTN::density_matrix_sum(&refs, &center, cutoff, max_bond_dim)` builds a compressed sum without summed input bonds. Returns `DensityMatrixSumResult { network, discarded_weight }`: the weight bounds squared Frobenius error in exact arithmetic, including cap losses. Without a binding cap the relative bound is `sqrt((R - 1) * cutoff)`. Pair-overlap environments cost quadratic memory/work in the term count; density matrices square the singular spectrum, so roundoff and cancellation limit accuracy. Use `network` directly or as a `fit_sum_with_report` seed.
 - `TreeTN::fit_sum_with_pairwise_seed(&terms, PairwiseSumOrder::{Sequential, Balanced}, PerAddCutoff { center, cutoff, max_bond_dim }, FitOptions)` (and `fit_sum_with_pairwise_seed_on_session`) builds a truncated pairwise seed and fits all original terms. Fit truncation/caps are independent; provide a larger fit cap or SVD policy to grow the seed. Returns `FitSumResult { network, truncations, residual_check }`, with each fit region's absolute discarded norm, not an exact-sum error certificate, and the optional random-probe check (`FitOptions::with_residual_check(ResidualCheck::random_probe(rank, samples, seed, tol))`): its estimate, tolerance and verdict, reported without failing. `fit_sum_with_report(&terms, &seed, &center, options)` (and `fit_sum_with_report_on_session`) accepts any caller-built seed; `fit_sum` keeps its network-only result. Zero sweeps preserve the seed.
 - `apply_linear_operator(&op, &state, ApplyOptions)`:
@@ -344,6 +345,11 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   relative to itself. `truncate_adaptive_with_reference(&partition, &center, cutoff, reference_norm_squared, total_volume, max_bond_dim)`
   and `truncate_adaptive_with_reference_on_lanes(&mut lanes, &partition, &center, cutoff, reference_norm_squared, total_volume, max_bond_dim, item_sites)`
   apply the `Volume` rule against caller-supplied `(reference_norm_squared, total_volume)` so disjoint pieces truncate identically to a single whole-partition call.
+- `truncate_adaptive_with_report_on_session(&mut session, &partition, &center, cutoff, allocation, max_bond_dim, budget_sites)`
+  (and `truncate_adaptive_with_report_on_lanes(&mut lanes, ..., item_sites, budget_sites)`)
+  returns the same partition and a `PartitionTruncationReport`: one `PatchTruncation` per input patch
+  (dropped ones have `truncation: None`), with `error_bound()` / `relative_error_bound()` per patch and
+  for the partition, and the share of the bond cap in `by_max_bond_dim`. Refuses implicit-identity patches.
 - `contract_adaptive(&left, &right, &center, &contract_options, &patching_options)` —
   contract and retruncate against the corrected output norm. Pairs are grouped
   by predicted output projector first; unequal overlapping outputs are refined
@@ -461,9 +467,9 @@ has the entry-point mapping (`PartitionedTT` -> `PartitionedTreeTN`,
   group; load all or a named subset. Use it for tens of trees or more.
 - Features: `link` (default, compile-time HDF5), `runtime-loading` (dlopen for FFI).
 
-## tensor4all-capi — C FFI
+## tensor4all-capi — C FFI (paused)
 
-Status enum `t4a_status_code` with `T4A_` prefix (`T4A_SUCCESS`, `T4A_NULL_POINTER`, `T4A_INTERNAL_ERROR`). Header `crates/tensor4all-capi/include/tensor4all_capi.h` regenerated with `cbindgen`. See `docs/CAPI_DESIGN.md`. Wrapped by Tensor4all.jl. Not for direct Rust use.
+Paused since tensor4all-rs#1994: excluded from the workspace, not built or tested, and may not compile with the current crates. See the note at the top of `crates/tensor4all-capi/README.md` before touching it.
 
 ## tensor4all-treersi — experimental tree RSI products
 

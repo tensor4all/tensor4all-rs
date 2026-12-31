@@ -131,6 +131,8 @@ pub use tensor_index::{TensorErrorType, TensorIndex};
 
 // Krylov subspace methods (GMRES, etc.)
 pub mod krylov;
+#[doc(hidden)]
+pub mod random_probe;
 pub mod randomized;
 pub use randomized::{
     randomized_range, randomized_range_in, randomized_range_on_session, randomized_svd,
@@ -235,6 +237,7 @@ pub use defaults::svd::{
 // Global default and truncation utilities
 pub use global_default::{GlobalDefault, InvalidRtolError};
 pub use truncation::{
-    validate_svd_truncation_options, DecompositionAlg, InvalidThresholdError, SingularValueMeasure,
-    SvdTruncationOptionsError, SvdTruncationPolicy, ThresholdScale, TruncationRule,
+    validate_svd_truncation_options, DecompositionAlg, DiscardedNorm, InvalidThresholdError,
+    SingularValueMeasure, SvdTruncationOptionsError, SvdTruncationPolicy, ThresholdScale,
+    TruncationRule,
 };

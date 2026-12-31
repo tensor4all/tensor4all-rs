@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Generate the C header using the normal-library export attributes.
 
+Paused with tensor4all-capi (tensor4all-rs#1994): not run in CI.
+
 cbindgen does not evaluate cfg_attr (mozilla/cbindgen#183). Resolve the one
 supported condition in a temporary source tree; never rewrite repository files.
 Unknown cfg_attr forms fail so new conditions require an explicit review here.

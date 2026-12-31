@@ -1,0 +1,1 @@
+- `tensor4all-core`, `tensor4all-tensorbackend`, and `tensor4all-tensorci`: finite values whose squared magnitudes overflow or underflow now retain their correct pivot and argmax ordering (#1986).

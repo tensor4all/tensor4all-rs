@@ -21,10 +21,39 @@ use tensor4all_core::{validate_svd_truncation_options, SvdTruncationPolicy};
 use tensor4all_core::{IndexLike, TensorLike};
 use tensor4all_tensorbackend::ExecutionContext;
 
-use super::localupdate::{apply_local_update_sweep, LocalUpdateSweepPlan, TruncateUpdater};
+use super::localupdate::{
+    apply_local_update_sweep, LocalUpdateSweepPlan, LocalUpdater, TruncateStep, TruncateUpdater,
+};
 use super::TreeTN;
 use crate::options::{CanonicalizationOptions, TruncationOptions};
 use crate::CanonicalForm;
+
+mod report;
+
+use report::ReportingUpdater;
+pub use report::{TruncationReport, TruncationStep};
+
+/// Run one truncation sweep, and record its steps when the caller wants a report.
+fn run_truncation_sweep<T, V, U>(
+    tree: &mut TreeTN<T, V>,
+    plan: &LocalUpdateSweepPlan<V>,
+    mut updater: U,
+    report: Option<&mut TruncationReport<V>>,
+) -> Result<()>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Ord,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    U: LocalUpdater<T, V> + TruncateStep<T, V>,
+{
+    match report {
+        Some(report) => {
+            apply_local_update_sweep(tree, plan, &mut ReportingUpdater { updater, report })
+        }
+        None => apply_local_update_sweep(tree, plan, &mut updater),
+    }
+    .map_err(anyhow::Error::from)
+}
 
 impl<T, V> TreeTN<T, V>
 where
@@ -98,6 +127,64 @@ where
             "truncate",
         )?;
         Ok(self)
+    }
+
+    /// [`Self::truncate`] that also reports the norm it discarded.
+    ///
+    /// The truncated network is the one of [`Self::truncate`]. The report
+    /// bounds the error of the truncation and separates what the SVD policy
+    /// discarded from what the bond cap did; see [`TruncationReport`] for the
+    /// meaning of the numbers. It comes from the singular values of the sweep, so
+    /// it costs no factorization.
+    ///
+    /// # Arguments
+    /// * `canonical_region` - The single center node to truncate towards
+    /// * `options` - [`TruncationOptions`] (SVD policy and maximum bond dimension)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] under the same conditions as
+    /// [`Self::truncate`], and when the SVD of the tensor type `T` does not set
+    /// [`FactorizeResult::discarded_norm`](tensor4all_core::FactorizeResult::discarded_norm).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_treetn::{TreeTN, TruncationOptions};
+    ///
+    /// // The matrix diag(4, 3); a cap of 1 drops the singular value 3.
+    /// let (s0, s1, bond) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let left = IdxTensor::from_dense(vec![s0, bond.clone()], vec![1.0, 0.0, 0.0, 1.0])?;
+    /// let right = IdxTensor::from_dense(vec![bond, s1], vec![4.0, 0.0, 0.0, 3.0])?;
+    /// let tn = TreeTN::<_, usize>::from_tensors(vec![left, right], vec![0, 1])?;
+    ///
+    /// let options = TruncationOptions::default().with_max_bond_dim(1);
+    /// let (truncated, report) = tn.truncate_with_report([0], options)?;
+    /// assert_eq!(truncated.link_dims(), vec![1]);
+    /// assert!((report.error_bound().total - 3.0).abs() < 1e-14);
+    /// assert!((report.error_bound().by_max_bond_dim - 3.0).abs() < 1e-14);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn truncate_with_report(
+        mut self,
+        canonical_region: impl IntoIterator<Item = V>,
+        options: TruncationOptions,
+    ) -> std::result::Result<(Self, TruncationReport<V>), TreeTNOperationError>
+    where
+        V: Ord,
+        <T::Index as IndexLike>::Id: Ord,
+    {
+        let mut report = TruncationReport::new();
+        self.truncate_impl_scoped(
+            canonical_region,
+            options.svd_policy(),
+            options.max_bond_dim(),
+            "truncate_with_report",
+            None,
+            Some(&mut report),
+        )?;
+        Ok((self, report))
     }
 
     /// Truncate the network in-place towards the specified center using options.
@@ -284,6 +371,7 @@ where
             max_bond_dim,
             context_name,
             None,
+            None,
         )
     }
 
@@ -309,6 +397,7 @@ where
             max_bond_dim,
             context_name,
             Some(context),
+            None,
         )
     }
 
@@ -319,6 +408,7 @@ where
         max_bond_dim: Option<usize>,
         context_name: &str,
         context: Option<&tensor4all_tensorbackend::ExecutionContext>,
+        report: Option<&mut TruncationReport<V>>,
     ) -> Result<()>
     where
         V: Ord,
@@ -348,13 +438,13 @@ where
                 tree.canonicalize_impl_scoped([center_node], form, label, context, scope)
             },
             |tree, plan| {
-                let mut updater = match context {
+                let updater = match context {
                     Some(execution) => {
                         TruncateUpdater::new_in(max_bond_dim, svd_policy, execution.clone())
                     }
                     None => TruncateUpdater::new(max_bond_dim, svd_policy),
                 };
-                apply_local_update_sweep(tree, plan, &mut updater).map_err(anyhow::Error::from)
+                run_truncation_sweep(tree, plan, updater, report)
             },
         )
     }
@@ -493,9 +583,64 @@ where
             options.truncation.max_bond_dim,
             "truncate_on_session",
             session,
+            None,
         )
         .map_err(TreeTNOperationError::from)?;
         Ok(self)
+    }
+
+    /// [`Self::truncate_on_session`] that also reports the norm it discarded.
+    ///
+    /// The truncated network is the one of [`Self::truncate_on_session`], bit
+    /// for bit; see [`TruncationReport`] for the meaning of the numbers. The
+    /// report costs no factorization.
+    ///
+    /// # Arguments
+    /// * `canonical_region` - The single center node to truncate towards
+    /// * `options` - [`TruncationOptions`] (SVD policy and maximum bond dimension)
+    /// * `session` - Explicit session the numerics run on
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] under the same conditions as
+    /// [`Self::truncate_on_session`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+    /// use tensor4all_treetn::{TreeTN, TruncationOptions};
+    ///
+    /// // The matrix diag(4, 3) has norm 5; a cap of 1 drops the singular value 3.
+    /// let (s0, s1, bond) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let left = IdxTensor::from_dense(vec![s0, bond.clone()], vec![1.0, 0.0, 0.0, 1.0])?;
+    /// let right = IdxTensor::from_dense(vec![bond, s1], vec![4.0, 0.0, 0.0, 3.0])?;
+    /// let tn = TreeTN::<_, usize>::from_tensors(vec![left, right], vec![0, 1])?;
+    ///
+    /// let mut backend = CpuBackend::with_threads(1)?;
+    /// let mut session = Session::new(backend.engine_mut());
+    /// let options = TruncationOptions::default().with_max_bond_dim(1);
+    /// let (_, report) = tn.truncate_with_report_on_session([0], options, &mut session)?;
+    /// assert!((report.relative_error_bound().by_max_bond_dim - 0.6).abs() < 1e-14);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn truncate_with_report_on_session(
+        mut self,
+        canonical_region: impl IntoIterator<Item = V>,
+        options: TruncationOptions,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<(Self, TruncationReport<V>), TreeTNOperationError> {
+        let mut report = TruncationReport::new();
+        self.truncate_impl_on_session(
+            canonical_region,
+            options.svd_policy(),
+            options.max_bond_dim(),
+            "truncate_with_report_on_session",
+            session,
+            Some(&mut report),
+        )?;
+        Ok((self, report))
     }
 
     /// Truncate this TreeTN in place towards `canonical_region` on a
@@ -540,6 +685,7 @@ where
         max_bond_dim: Option<usize>,
         context_name: &str,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+        report: Option<&mut TruncationReport<V>>,
     ) -> Result<()> {
         let session = std::cell::RefCell::new(session);
         self.truncate_impl_with(
@@ -560,12 +706,12 @@ where
             },
             |tree, plan| {
                 let mut session_ref = session.borrow_mut();
-                let mut updater = super::localupdate::SessionTruncateUpdater {
+                let updater = super::localupdate::SessionTruncateUpdater {
                     max_bond_dim,
                     svd_policy,
                     session: &mut session_ref,
                 };
-                apply_local_update_sweep(tree, plan, &mut updater).map_err(anyhow::Error::from)
+                run_truncation_sweep(tree, plan, updater, report)
             },
         )
     }

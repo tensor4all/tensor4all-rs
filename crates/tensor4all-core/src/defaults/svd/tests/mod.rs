@@ -857,3 +857,148 @@ fn householder_route_orders_an_unsorted_spectrum() {
         assert_eq!(calls, 2, "rank {rank}");
     }
 }
+
+fn assert_householder_discarded_norm_parity<T>(make: impl Fn(f64, f64) -> T + Copy)
+where
+    T: TensorElement + ComplexFloat + tensor4all_tensorbackend::StorageScalar + num_traits::NumCast,
+    <T as ComplexFloat>::Real: Into<f64>,
+    <T as tenferro::TensorScalar>::Real: Into<f64>,
+{
+    use crate::ExecutionContext;
+    use std::sync::Arc;
+    use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+
+    let cpu = Arc::new(CpuExecutionContext::from_backend(
+        CpuBackend::with_threads(1).expect("1T CPU backend"),
+    ));
+    let exec_ctx = ExecutionContext::Cpu(cpu.clone());
+    let (short, long) = (Index::new_dyn(6), Index::new_dyn(24));
+    let tensor = rectangular_operand(&long, &short, make);
+    let scoped = IdxTensor::from_dense_in(
+        &exec_ctx,
+        tensor.indices.clone(),
+        tensor.to_vec::<T>().unwrap(),
+    )
+    .unwrap();
+    let tracked = tensor.clone().enable_grad().expect("tracked operand");
+    let ref_svs = thin_svd_singular_values(&tensor);
+    let tol = 1e-12 * ref_svs[0];
+    let mid_rel = 0.5 * (ref_svs[3] + ref_svs[4]) / ref_svs[0];
+    let zero_pol = SvdTruncationPolicy::new(0.0);
+    let mid_pol = SvdTruncationPolicy::new(mid_rel);
+
+    let cases = [
+        (
+            "cap_only",
+            SvdOptions::new().with_policy(zero_pol).with_max_bond_dim(3),
+            true,
+            true,
+        ),
+        (
+            "policy_only",
+            SvdOptions::new().with_policy(mid_pol),
+            true,
+            true,
+        ),
+        (
+            "policy_and_cap",
+            SvdOptions::new().with_policy(mid_pol).with_max_bond_dim(2),
+            true,
+            true,
+        ),
+        (
+            "discards_nothing",
+            SvdOptions::new().with_policy(zero_pol).with_max_bond_dim(6),
+            true,
+            false,
+        ),
+        ("full_rank_no_policy", SvdOptions::full_rank(), false, false),
+    ];
+
+    let run_checked =
+        |expected_calls: usize, label: &str, f: &mut dyn FnMut() -> SvdFactorizeResult| {
+            let mut out = None;
+            let calls = householder_route_calls(|| out = Some(f()));
+            assert_eq!(calls, expected_calls, "{label}");
+            out.unwrap()
+        };
+
+    for rows in [&long, &short] {
+        let left = std::slice::from_ref(rows);
+        let orient = if rows.dim() > short.dim() {
+            "tall"
+        } else {
+            "wide"
+        };
+
+        for (label, options, expect_present, expect_positive) in cases {
+            let tag = format!("{orient} {label}");
+            let thin = run_checked(0, &tag, &mut || {
+                svd_for_factorize(&tracked, left, &options).unwrap()
+            });
+            assert_eq!(
+                thin.discarded_norm.is_some(),
+                expect_present,
+                "{tag}: thin presence"
+            );
+            if let Some(exp) = thin.discarded_norm {
+                if expect_positive {
+                    assert!(exp.total > 0.0, "{tag}: expected positive loss");
+                } else {
+                    assert_eq!((exp.total, exp.by_max_bond_dim), (0.0, 0.0), "{tag}");
+                }
+            }
+
+            let eager = run_checked(1, &tag, &mut || {
+                svd_for_factorize(&tensor, left, &options).unwrap()
+            });
+            let in_ctx = run_checked(1, &tag, &mut || {
+                svd_for_factorize_in(&scoped, left, &options, &exec_ctx).unwrap()
+            });
+            let on_sess = run_checked(1, &tag, &mut || {
+                cpu.with_concrete_session(|s| {
+                    svd_for_factorize_on_session::<T>(s, &tensor, left, &options)
+                })
+                .unwrap()
+                .unwrap()
+            });
+
+            for (route, actual) in [("eager", eager), ("in_ctx", in_ctx), ("session", on_sess)] {
+                assert_eq!(actual.rank, thin.rank, "{tag} {route}");
+                match (actual.discarded_norm, thin.discarded_norm) {
+                    (None, None) => {}
+                    (Some(act), Some(exp)) => {
+                        assert!(
+                            (act.total - exp.total).abs() <= tol,
+                            "{tag} {route}: total {} vs {}",
+                            act.total,
+                            exp.total
+                        );
+                        assert!(
+                            (act.by_max_bond_dim - exp.by_max_bond_dim).abs() <= tol,
+                            "{tag} {route}: cap {} vs {}",
+                            act.by_max_bond_dim,
+                            exp.by_max_bond_dim
+                        );
+                    }
+                    (act, exp) => panic!("{tag} {route}: discarded_norm {act:?} vs {exp:?}"),
+                }
+            }
+        }
+
+        let custom = run_checked(1, orient, &mut || {
+            cpu.with_concrete_session(|s| {
+                svd_for_factorize_with_rank_on_session::<T>(s, &tensor, left, |_, _| Ok(3))
+            })
+            .unwrap()
+            .unwrap()
+        });
+        assert_eq!(custom.discarded_norm, None, "{orient}");
+    }
+}
+
+#[test]
+fn householder_route_reports_same_discarded_norm_as_thin_svd() {
+    assert_householder_discarded_norm_parity(|re, _| re);
+    assert_householder_discarded_norm_parity(Complex64::new);
+}

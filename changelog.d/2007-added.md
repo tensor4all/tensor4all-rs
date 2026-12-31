@@ -1,0 +1,1 @@
+- `tensor4all-treeaci`: add `hadamard_many_with_error_check` for optional product error estimates. Calls return a typed error when the sampled relative error exceeds the configured tolerance.

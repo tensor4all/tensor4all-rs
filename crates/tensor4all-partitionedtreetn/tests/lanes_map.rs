@@ -23,113 +23,7 @@ use tensor4all_partitionedtreetn::{
 use tensor4all_tensorbackend::{explicit::Session, with_default_backend};
 use tensor4all_treetn::{TreeTN, TruncationOptions};
 
-fn make_lanes(count: usize) -> TenferroLanes {
-    let engines = (0..count).map(|_| CpuEngine::serial()).collect();
-    TenferroLanes::new(engines).expect("one serial CpuEngine per lane")
-}
-
-/// Build a 3-node complex chain `(0 -- 1 -- 2)` with site indices `k` (node 0),
-/// `s` (node 1), and `x` (node 2), and bond dimension `bond_dim`.
-fn make_complex_chain(
-    k: &DynIndex,
-    s: &DynIndex,
-    x: &DynIndex,
-    bond_dim: usize,
-    seed: f64,
-) -> TreeTN<IdxTensor, usize> {
-    let b01 = DynIndex::new_dyn(bond_dim);
-    let b12 = DynIndex::new_dyn(bond_dim);
-
-    let mut d0 = Vec::with_capacity(k.dim * bond_dim);
-    for b in 0..bond_dim {
-        for ik in 0..k.dim {
-            let re = seed + 0.13 * (ik as f64) + 0.37 * (b as f64);
-            let im = -0.21 * seed + 0.19 * (ik as f64) - 0.11 * (b as f64);
-            d0.push(Complex64::new(re, im));
-        }
-    }
-
-    let mut d1 = Vec::with_capacity(bond_dim * s.dim * bond_dim);
-    for br in 0..bond_dim {
-        for is in 0..s.dim {
-            for bl in 0..bond_dim {
-                let re = 0.5 + 0.07 * seed + 0.29 * (is as f64) + 0.17 * (bl as f64)
-                    - 0.23 * (br as f64);
-                let im = 0.11 * (is as f64) - 0.05 * (bl as f64) + 0.13 * (br as f64);
-                d1.push(Complex64::new(re, im));
-            }
-        }
-    }
-
-    let mut d2 = Vec::with_capacity(bond_dim * x.dim);
-    for ix in 0..x.dim {
-        for b in 0..bond_dim {
-            let re = 0.3 * seed - 0.41 * (ix as f64) + 0.31 * (b as f64);
-            let im = 0.27 * (ix as f64) + 0.09 * (b as f64) - 0.15 * seed;
-            d2.push(Complex64::new(re, im));
-        }
-    }
-
-    let t0 = IdxTensor::from_dense(vec![k.clone(), b01.clone()], d0).unwrap();
-    let t1 = IdxTensor::from_dense(vec![b01, s.clone(), b12.clone()], d1).unwrap();
-    let t2 = IdxTensor::from_dense(vec![b12, x.clone()], d2).unwrap();
-    TreeTN::from_tensors(vec![t0, t1, t2], vec![0usize, 1, 2]).unwrap()
-}
-
-/// Assert two partitions are bit-for-bit identical in keys, canonical order,
-/// coverage, link dims, and every complex tensor entry across all nodes.
-fn assert_partitions_bit_identical(
-    actual: &PartitionedTreeTN<usize>,
-    expected: &PartitionedTreeTN<usize>,
-) {
-    assert_eq!(actual.coverage(), expected.coverage(), "coverage mismatch");
-    assert_eq!(actual.len(), expected.len(), "patch count mismatch");
-
-    let expected_keys: Vec<Projector> = expected.projectors().cloned().collect();
-    let actual_keys: Vec<Projector> = actual.projectors().cloned().collect();
-    assert_eq!(actual_keys, expected_keys, "projector keys mismatch");
-
-    for key in &expected_keys {
-        let a_patch = actual.get(key).expect("missing actual patch");
-        let e_patch = expected.get(key).expect("missing expected patch");
-        assert_eq!(
-            a_patch.data().link_dims(),
-            e_patch.data().link_dims(),
-            "link_dims mismatch for {key:?}"
-        );
-        let mut nodes = e_patch.data().node_names();
-        nodes.sort();
-        for node in nodes {
-            let a_idx = a_patch.data().node_index(&node).unwrap();
-            let e_idx = e_patch.data().node_index(&node).unwrap();
-            let a_vals = a_patch
-                .data()
-                .tensor(a_idx)
-                .unwrap()
-                .to_vec::<Complex64>()
-                .unwrap();
-            let e_vals = e_patch
-                .data()
-                .tensor(e_idx)
-                .unwrap()
-                .to_vec::<Complex64>()
-                .unwrap();
-            assert_eq!(a_vals.len(), e_vals.len(), "tensor len mismatch");
-            for (i, (av, ev)) in a_vals.iter().zip(e_vals.iter()).enumerate() {
-                assert_eq!(
-                    av.re.to_bits(),
-                    ev.re.to_bits(),
-                    "real bit mismatch at patch {key:?} node {node} entry {i}"
-                );
-                assert_eq!(
-                    av.im.to_bits(),
-                    ev.im.to_bits(),
-                    "imag bit mismatch at patch {key:?} node {node} entry {i}"
-                );
-            }
-        }
-    }
-}
+use crate::common::{assert_partitions_bit_identical_ordered_c64, make_c64_chain, make_lanes};
 
 fn make_uneven_grouped_partition(
     k: &DynIndex,
@@ -141,7 +35,7 @@ fn make_uneven_grouped_partition(
         .iter()
         .map(|&(ik, is, bond_dim, seed)| {
             let proj = Projector::from_pairs([(k.clone(), ik), (s.clone(), is)]).unwrap();
-            SubDomainTreeTN::new(make_complex_chain(k, s, x, bond_dim, seed), proj).unwrap()
+            SubDomainTreeTN::new(make_c64_chain(k, s, x, bond_dim, seed), proj).unwrap()
         })
         .collect();
     PartitionedTreeTN::from_subdomains(patches).unwrap()
@@ -191,7 +85,7 @@ fn try_map_patches_on_lanes_matches_serial_with_truncate_on_session() {
                 &mut lanes,
             )
             .unwrap();
-        assert_partitions_bit_identical(&mapped, &serial);
+        assert_partitions_bit_identical_ordered_c64(&mapped, &serial);
     }
 
     let mut engine = CpuEngine::serial();
@@ -206,7 +100,7 @@ fn try_map_patches_on_lanes_matches_serial_with_truncate_on_session() {
             &mut session,
         )
         .unwrap();
-    assert_partitions_bit_identical(&on_session, &serial);
+    assert_partitions_bit_identical_ordered_c64(&on_session, &serial);
 }
 
 #[test]
@@ -532,7 +426,7 @@ fn try_map_patches_on_lanes_preserves_first_typed_error_and_leaves_input_untouch
         );
     }
 
-    assert_partitions_bit_identical(&original, &snapshot);
+    assert_partitions_bit_identical_ordered_c64(&original, &snapshot);
 }
 
 // ============================================================================
@@ -596,7 +490,7 @@ fn try_map_patch_groups_on_lanes_matches_serial_merge_and_truncate() {
                 &mut lanes,
             )
             .unwrap();
-        assert_partitions_bit_identical(&mapped, &serial);
+        assert_partitions_bit_identical_ordered_c64(&mapped, &serial);
     }
 
     let mut engine = CpuEngine::serial();
@@ -618,7 +512,7 @@ fn try_map_patch_groups_on_lanes_matches_serial_merge_and_truncate() {
             &mut session,
         )
         .unwrap();
-    assert_partitions_bit_identical(&on_session, &serial);
+    assert_partitions_bit_identical_ordered_c64(&on_session, &serial);
 }
 
 #[test]
@@ -679,7 +573,7 @@ fn try_map_patch_groups_on_lanes_empty_group_by_empty_output_and_multi_output() 
                 Ok(results)
             })
             .unwrap();
-        assert_partitions_bit_identical(&out, &serial);
+        assert_partitions_bit_identical_ordered_c64(&out, &serial);
     }
 
     // 2. Empty return drops a group; multi-output group preserves all returned patches.
@@ -722,7 +616,7 @@ fn try_map_patch_groups_on_lanes_empty_group_by_empty_output_and_multi_output() 
                 &mut lanes,
             )
             .unwrap();
-        assert_partitions_bit_identical(&filtered, &serial_filtered);
+        assert_partitions_bit_identical_ordered_c64(&filtered, &serial_filtered);
         assert_eq!(filtered.len(), 3);
 
         let all_dropped = partition
@@ -1168,7 +1062,7 @@ fn try_map_patch_groups_on_lanes_preserves_typed_errors_and_leaves_input_untouch
     // Input partition is completely untouched after all error cases.
     let seen_keys: HashSet<Projector> = partition.projectors().cloned().collect();
     assert_eq!(seen_keys.len(), 5);
-    assert_partitions_bit_identical(&partition, &snapshot);
+    assert_partitions_bit_identical_ordered_c64(&partition, &snapshot);
 }
 
 /// Early group returns the same patch twice (serial: `OverlappingProjectors`),
@@ -1228,7 +1122,7 @@ fn assert_first_fault_in_group_order_matches_serial(lane_count: usize) {
         matches!(lane_err, PartitionedTreeTNError::OverlappingProjectors),
         "{lane_count} lane(s): expected OverlappingProjectors, got {lane_err:?}"
     );
-    assert_partitions_bit_identical(&partition, &snapshot);
+    assert_partitions_bit_identical_ordered_c64(&partition, &snapshot);
 }
 
 #[test]
@@ -1322,7 +1216,7 @@ fn try_map_partitions_on_lanes_matches_one_call_per_partition() {
         .unwrap();
         assert_eq!(mapped.len(), inputs.len());
         for (actual, expected) in mapped.iter().zip(&expected) {
-            assert_partitions_bit_identical(actual, expected);
+            assert_partitions_bit_identical_ordered_c64(actual, expected);
         }
     }
 }
@@ -1366,7 +1260,7 @@ fn try_map_partitions_on_lanes_checks_coverage_per_partition() {
     )
     .unwrap();
     for (actual, input) in mapped.iter().zip(&inputs) {
-        assert_partitions_bit_identical(actual, input);
+        assert_partitions_bit_identical_ordered_c64(actual, input);
     }
 
     // Widening every patch to `k = 0` stays inside the first coverage only.
@@ -1463,7 +1357,7 @@ fn try_map_partitions_on_lanes_reports_the_first_fault_in_input_order() {
     }
 
     for (input, before) in inputs.iter().zip(&snapshot) {
-        assert_partitions_bit_identical(input, before);
+        assert_partitions_bit_identical_ordered_c64(input, before);
     }
 }
 
@@ -1558,7 +1452,7 @@ fn try_map_partitions_on_lanes_refuses_equal_output_projectors_within_one_partit
                 )
                 .unwrap();
             assert!(output.contains(&target));
-            assert_partitions_bit_identical(output, &expected);
+            assert_partitions_bit_identical_ordered_c64(output, &expected);
         }
 
         // Two outputs on it in the last partition.
@@ -1602,7 +1496,7 @@ fn subdomain_new_and_project_on_session_parity_and_errors() {
     assert!(expected_new_f64.project(&proj_k1).unwrap().is_none());
 
     // 2. Complex64 3-node chain parity
-    let c64_tree = make_complex_chain(&k, &s, &x, 3, 1.5);
+    let c64_tree = make_c64_chain(&k, &s, &x, 3, 1.5);
     let expected_new_c64 = SubDomainTreeTN::new(c64_tree.clone(), proj_k0.clone()).unwrap();
     let expected_proj_c64 = expected_new_c64.project(&proj_s2).unwrap().unwrap();
 
@@ -1765,11 +1659,11 @@ fn subdomain_new_and_project_on_session_parity_and_errors() {
             .collect::<Vec<_>>(),
     );
 
-    assert_partitions_bit_identical(
+    assert_partitions_bit_identical_ordered_c64(
         &PartitionedTreeTN::from_subdomains(vec![actual_new_c64]).unwrap(),
         &PartitionedTreeTN::from_subdomains(vec![expected_new_c64]).unwrap(),
     );
-    assert_partitions_bit_identical(
+    assert_partitions_bit_identical_ordered_c64(
         &PartitionedTreeTN::from_subdomains(vec![actual_proj_c64]).unwrap(),
         &PartitionedTreeTN::from_subdomains(vec![expected_proj_c64]).unwrap(),
     );
@@ -1916,10 +1810,10 @@ fn try_map_patches_groups_and_partitions_on_lanes_never_enter_default_backend() 
     );
     worker.join().expect("lane worker thread panicked");
 
-    assert_partitions_bit_identical(&lanes_patches, &serial_patches);
-    assert_partitions_bit_identical(&lanes_groups, &serial_groups);
+    assert_partitions_bit_identical_ordered_c64(&lanes_patches, &serial_patches);
+    assert_partitions_bit_identical_ordered_c64(&lanes_groups, &serial_groups);
     for mapped in &lanes_partitions {
-        assert_partitions_bit_identical(mapped, &serial_patches);
+        assert_partitions_bit_identical_ordered_c64(mapped, &serial_patches);
     }
 }
 
@@ -2062,8 +1956,8 @@ fn lane_callback_entering_global_backend_panics_and_normal_paths_succeed() {
     let x = DynIndex::new_dyn(2);
     let p0 = Projector::from_pairs([(k.clone(), 0)]).unwrap();
     let p1 = Projector::from_pairs([(k.clone(), 1)]).unwrap();
-    let sub0 = SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 2, 0.4), p0).unwrap();
-    let sub1 = SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 2, 1.1), p1).unwrap();
+    let sub0 = SubDomainTreeTN::new(make_c64_chain(&k, &s, &x, 2, 0.4), p0).unwrap();
+    let sub1 = SubDomainTreeTN::new(make_c64_chain(&k, &s, &x, 2, 1.1), p1).unwrap();
     let partition = PartitionedTreeTN::from_subdomains(vec![sub0, sub1]).unwrap();
 
     for lane_count in [1usize, 2usize] {
@@ -2099,7 +1993,7 @@ fn lane_callback_entering_global_backend_panics_and_normal_paths_succeed() {
                 &mut lanes,
             )
             .expect("lane callback calling default_eager_ctx must succeed");
-        assert_partitions_bit_identical(&eager_mapped, &partition);
+        assert_partitions_bit_identical_ordered_c64(&eager_mapped, &partition);
 
         // (c) Normal non-lane calls still succeed after unwinding.
         assert!(with_default_backend(|backend| backend.num_threads()) >= 1);
@@ -2119,7 +2013,7 @@ fn lane_callback_entering_global_backend_panics_and_normal_paths_succeed() {
                 &mut lanes,
             )
             .expect("normal lane path must succeed");
-        assert_partitions_bit_identical(&mapped, &partition);
+        assert_partitions_bit_identical_ordered_c64(&mapped, &partition);
     }
 }
 
@@ -2307,6 +2201,6 @@ fn dependent_chain_per_group_on_item_session_matches_whole_partition_chain() {
         received
     });
     for actual in &per_group {
-        assert_partitions_bit_identical(actual, &expected);
+        assert_partitions_bit_identical_ordered_c64(actual, &expected);
     }
 }

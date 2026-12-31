@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use crate::einsum_helper::{tensor_to_col_major_vec, typed_tensor_from_col_major_slice};
 use crate::error::{Result, SimpleTensorTrainError};
+use crate::qr_helpers::{qr_decomp, tensor3_to_left_matrix, tensor3_to_right_matrix};
 use crate::tensortrain::SimpleTensorTrain;
 use crate::traits::{AbstractTensorTrain, TTScalar};
 use crate::types::{tensor3_zeros, Tensor3, Tensor3Ops};
@@ -15,7 +16,6 @@ use num_complex::ComplexFloat;
 use num_traits::ToPrimitive;
 use tenferro_tensor::{TensorScalar, TypedTensor};
 use tensor4all_core::Scalar;
-use tensor4all_core::{rrlu, RrLUOptions};
 use tensor4all_tensorbackend::invariant_violated;
 
 /// The core has the shape of an existing core, which was representable; only
@@ -23,21 +23,6 @@ use tensor4all_tensorbackend::invariant_violated;
 const SAME_SHAPE_AS_EXISTING_CORE: &str = "rebuilding a core with an existing core's shape";
 use tensor4all_core::legacy::{mat_mul, svd_backend};
 use tensor4all_tensorbackend::{BackendLinalgScalar, Matrix};
-
-/// Compute QR decomposition
-fn qr_decomp<T: TTScalar + Scalar>(matrix: &Matrix<T>) -> Result<(Matrix<T>, Matrix<T>)> {
-    let options = RrLUOptions {
-        max_bond_dim: matrix.ncols().min(matrix.nrows()),
-        rel_tol: 0.0,
-        abs_tol: 0.0,
-        left_orthogonal: true,
-    };
-    let lu =
-        rrlu(matrix, Some(options)).map_err(|err| SimpleTensorTrainError::InvalidOperation {
-            message: format!("QR decomposition failed: {err}"),
-        })?;
-    Ok((lu.left(true), lu.right(true)))
-}
 
 fn typed_tensor_to_matrix<T>(tensor: &TypedTensor<T>, op: &'static str) -> Result<Matrix<T>>
 where
@@ -121,44 +106,6 @@ where
     }
 
     Ok((left_scaled, singular_values, vt))
-}
-
-/// Convert Tensor3 to Matrix with left dimensions flattened
-fn tensor3_to_left_matrix<T: TTScalar + Scalar + Default>(tensor: &Tensor3<T>) -> Matrix<T> {
-    let left_dim = tensor.left_dim();
-    let site_dim = tensor.site_dim();
-    let right_dim = tensor.right_dim();
-    let rows = left_dim * site_dim;
-    let cols = right_dim;
-
-    let mut mat = Matrix::zeros(rows, cols);
-    for l in 0..left_dim {
-        for s in 0..site_dim {
-            for r in 0..right_dim {
-                mat[[l * site_dim + s, r]] = *tensor.get3(l, s, r);
-            }
-        }
-    }
-    mat
-}
-
-/// Convert Tensor3 to Matrix with right dimensions flattened
-fn tensor3_to_right_matrix<T: TTScalar + Scalar + Default>(tensor: &Tensor3<T>) -> Matrix<T> {
-    let left_dim = tensor.left_dim();
-    let site_dim = tensor.site_dim();
-    let right_dim = tensor.right_dim();
-    let rows = left_dim;
-    let cols = site_dim * right_dim;
-
-    let mut mat = Matrix::zeros(rows, cols);
-    for l in 0..left_dim {
-        for s in 0..site_dim {
-            for r in 0..right_dim {
-                mat[[l, s * right_dim + r]] = *tensor.get3(l, s, r);
-            }
-        }
-    }
-    mat
 }
 
 /// Diagonal matrix type (stored as vector of diagonal elements).

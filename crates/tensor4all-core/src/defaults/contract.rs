@@ -32,7 +32,7 @@ use petgraph::algo::connected_components;
 use petgraph::prelude::*;
 use tenferro::TensorValue;
 #[cfg(feature = "tenferro-cuda")]
-use tenferro_einsum::{EagerEinsumOps, EinsumSubscripts};
+use tenferro_einsum::EagerEinsumOps;
 use tensor4all_tensorbackend::NativeTensorReadInput;
 
 use crate::implicit_route::einsum_native_tensor_reads;
@@ -960,7 +960,8 @@ fn execute_dense_contraction_payload(
             .iter()
             .map(|tensor| tensor.as_inner())
             .collect::<Result<Vec<_>>>()?;
-        let subscripts = build_einsum_subscripts_from_usize_ids(&plan.input_ids, &plan.output_ids)?;
+        let subscripts =
+            IdxTensor::einsum_subscripts_from_usize_ids(&plan.input_ids, &plan.output_ids)?;
         let runtime = operands
             .first()
             .map(|operand| operand.runtime())
@@ -1025,32 +1026,6 @@ fn execute_dense_contraction_payload(
             plan.result_axis_classes.clone(),
         ),
     }
-}
-
-#[cfg(feature = "tenferro-cuda")]
-fn build_einsum_subscripts_from_usize_ids(
-    input_ids: &[Vec<usize>],
-    output_ids: &[usize],
-) -> Result<EinsumSubscripts> {
-    let inputs = input_ids
-        .iter()
-        .map(|ids| {
-            ids.iter()
-                .map(|&id| {
-                    u32::try_from(id)
-                        .map_err(|_| anyhow::anyhow!("einsum label {id} exceeds u32 range"))
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let output = output_ids
-        .iter()
-        .map(|&id| {
-            u32::try_from(id).map_err(|_| anyhow::anyhow!("einsum label {id} exceeds u32 range"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let input_refs = inputs.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    Ok(EinsumSubscripts::new(&input_refs, &output))
 }
 
 /// A contraction plan with internal labels and result ordering.

@@ -74,6 +74,50 @@ fn run_jobs_on_lanes_lpt_keeps_first_error_canonical_across_batches() {
 }
 
 #[test]
+fn run_jobs_on_lanes_lpt_canonical_earlier_error_wins_over_faster_later_error() {
+    use std::sync::atomic::AtomicBool;
+
+    for limit in [None, NonZeroUsize::new(2)] {
+        let mut lanes =
+            TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).expect("two lanes");
+        let item1_failed = AtomicBool::new(false);
+        let executed_beyond_wave = AtomicUsize::new(0);
+
+        let err = run_jobs_on_lanes_lpt(
+            &mut lanes,
+            vec![0usize, 1, 2, 3, 4, 5],
+            limit,
+            |_| WorkCost::ZERO,
+            |idx, _session| {
+                if idx == 1 {
+                    item1_failed.store(true, Ordering::Release);
+                    Err(PartitionedTreeTNError::Empty)
+                } else if idx == 0 {
+                    while !item1_failed.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    Err(invalid("canonical-item-0-wins"))
+                } else {
+                    executed_beyond_wave.fetch_add(1, Ordering::SeqCst);
+                    Ok(idx)
+                }
+            },
+        )
+        .expect_err("canonical item 0 failure must win over faster item 1 failure");
+
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidOptions { reason, .. } if reason.contains("canonical-item-0-wins")),
+            "limit={limit:?}: expected canonical item 0 InvalidOptions error, got {err:?}"
+        );
+        assert_eq!(
+            executed_beyond_wave.load(Ordering::SeqCst),
+            0,
+            "limit={limit:?}: no jobs beyond the in-flight wave should execute once first_failed is set"
+        );
+    }
+}
+
+#[test]
 fn run_jobs_on_lanes_cooperatively_cancels_later_items_after_first_error() {
     let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("single lane");
     let executed_before_or_at_fail = AtomicUsize::new(0);

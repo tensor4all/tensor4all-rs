@@ -2,6 +2,7 @@ use super::{
     sample_ordered_candidates, union_with_pivots, DefaultProposer, PivotCandidateProposer,
     SimpleProposer, TruncatedDefaultProposer,
 };
+use crate::test_support::{sample_graph, sample_pivots, star_graph};
 use crate::{
     column_2d, ncols_2d, AllEdges, EdgeVisitor, SubtreeKey, TreeTCI2, TreeTciEdge, TreeTciGraph,
 };
@@ -9,21 +10,6 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use std::collections::{HashMap, HashSet};
 use tensor4all_core::ColMajorArray;
-
-fn sample_graph() -> TreeTciGraph {
-    TreeTciGraph::new(
-        7,
-        &[
-            TreeTciEdge::new(0, 1),
-            TreeTciEdge::new(1, 2),
-            TreeTciEdge::new(1, 3),
-            TreeTciEdge::new(3, 4),
-            TreeTciEdge::new(4, 5),
-            TreeTciEdge::new(4, 6),
-        ],
-    )
-    .unwrap()
-}
 
 #[test]
 fn all_edges_visits_all_edges_in_sorted_order() {
@@ -44,8 +30,7 @@ fn all_edges_visits_all_edges_in_sorted_order() {
 #[test]
 fn default_proposer_matches_neighbor_product_assembly() {
     let mut tci = TreeTCI2::<f64>::new(vec![2; 7], sample_graph()).unwrap();
-    tci.add_global_pivots(&[vec![0, 0, 0, 0, 0, 0, 0], vec![1, 0, 1, 0, 1, 0, 1]])
-        .unwrap();
+    tci.add_global_pivots(&sample_pivots()).unwrap();
 
     let (iset, jset) = DefaultProposer
         .candidates(&tci, TreeTciEdge::new(1, 3))
@@ -78,8 +63,7 @@ fn default_proposer_matches_neighbor_product_assembly() {
 #[test]
 fn default_proposer_retains_current_edge_pivots() {
     let mut tci = TreeTCI2::<f64>::new(vec![2; 7], sample_graph()).unwrap();
-    tci.add_global_pivots(&[vec![0, 0, 0, 0, 0, 0, 0], vec![1, 0, 1, 0, 1, 0, 1]])
-        .unwrap();
+    tci.add_global_pivots(&sample_pivots()).unwrap();
     // Current edge pivots: ColMajorArray shape [4, 1], single column [1, 1, 1, 1]
     tci.ijset.insert(
         SubtreeKey::new(vec![0, 1, 2, 3]),
@@ -117,8 +101,7 @@ fn union_with_pivots_dedups_in_first_occurrence_order() {
 #[test]
 fn simple_proposer_is_deterministic_for_a_fixed_seed() {
     let mut tci = TreeTCI2::<f64>::new(vec![2; 7], sample_graph()).unwrap();
-    tci.add_global_pivots(&[vec![0, 0, 0, 0, 0, 0, 0], vec![1, 0, 1, 0, 1, 0, 1]])
-        .unwrap();
+    tci.add_global_pivots(&sample_pivots()).unwrap();
 
     let proposer = SimpleProposer::seeded(7);
     let first = proposer.candidates(&tci, TreeTciEdge::new(1, 3)).unwrap();
@@ -134,8 +117,7 @@ fn simple_proposer_is_deterministic_for_a_fixed_seed() {
 #[test]
 fn truncated_default_proposer_truncates_default_candidates_in_order() {
     let mut tci = TreeTCI2::<f64>::new(vec![2; 7], sample_graph()).unwrap();
-    tci.add_global_pivots(&[vec![0, 0, 0, 0, 0, 0, 0], vec![1, 0, 1, 0, 1, 0, 1]])
-        .unwrap();
+    tci.add_global_pivots(&sample_pivots()).unwrap();
 
     let default_candidates = DefaultProposer
         .candidates(&tci, TreeTciEdge::new(1, 3))
@@ -167,19 +149,6 @@ fn truncated_default_proposer_truncates_default_candidates_in_order() {
     assert!(default_positions
         .windows(2)
         .all(|window| window[0] < window[1]));
-}
-
-/// Star with junction 0 and leaves 1, 2, 3 of local dimension 4.
-fn star_graph() -> TreeTciGraph {
-    TreeTciGraph::new(
-        4,
-        &[
-            TreeTciEdge::new(0, 1),
-            TreeTciEdge::new(0, 2),
-            TreeTciEdge::new(0, 3),
-        ],
-    )
-    .unwrap()
 }
 
 fn star_state(junction_dim: usize, pivots: &[Vec<usize>]) -> TreeTCI2<f64> {
@@ -282,9 +251,7 @@ fn sample_ordered_candidates_samples_keep_set_when_it_exceeds_budget() {
 fn caller_stream_matches_direct_simple_candidate_draws() {
     use rand::RngCore;
     let mut state = TreeTCI2::<f64>::new(vec![2; 7], sample_graph()).unwrap();
-    state
-        .add_global_pivots(&[vec![0; 7], vec![1, 0, 1, 0, 1, 0, 1]])
-        .unwrap();
+    state.add_global_pivots(&sample_pivots()).unwrap();
     let edge = TreeTciEdge::new(1, 3);
     let (left, right) = state.graph.subregion_vertices(edge).unwrap();
     let mut actual_rng = ChaCha8Rng::seed_from_u64(73);
@@ -312,9 +279,7 @@ fn caller_stream_matches_direct_simple_candidate_draws() {
 fn caller_stream_matches_direct_truncated_sampling() {
     use rand::RngCore;
     let mut state = TreeTCI2::<f64>::new(vec![2; 7], sample_graph()).unwrap();
-    state
-        .add_global_pivots(&[vec![0; 7], vec![1, 0, 1, 0, 1, 0, 1]])
-        .unwrap();
+    state.add_global_pivots(&sample_pivots()).unwrap();
     let edge = TreeTciEdge::new(1, 3);
     let (u, v) = state.graph.separate_vertices(edge).unwrap();
     let (left, right) = state.graph.subregion_vertices(edge).unwrap();

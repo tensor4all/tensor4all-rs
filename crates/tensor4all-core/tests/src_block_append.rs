@@ -10,7 +10,8 @@ use tensor4all_core::{
     contract_pair_on_session, factorize_src_batch_on_session, fuse_indices_on_session,
     grow_src_batch_on_session, src_batch_error_estimate_on_session, AnyScalar, DynIndex,
     ExecutionContext, FactorizeError, FactorizeResult, IdxTensor, IndexLike, LinearizationOrder,
-    PairwiseContractionOptions, ProbeBatchGrowth, TensorElement, TensorFactorizationLike,
+    PairwiseContractionOptions, ProbeBatchGrowth, TensorContractionLike, TensorElement,
+    TensorFactorizationLike,
 };
 use tensor4all_tensorbackend::{explicit::Session, CpuBackend, CpuEngine, CpuExecutionContext};
 
@@ -880,9 +881,9 @@ fn updated_estimates_equal_whole_ones<T: Sample + tensor4all_tensorbackend::Stor
         growth = Some(next);
     }
 
-    // A dependent column: the rank stays, and no estimate exists.
+    // A dependent column: the rank stays, and the estimate covers the column.
     let (tensor, batch) = sketch(&left, columns::<T>(rows, 0..1, 1.0));
-    let refused = match route {
+    let estimate = match route {
         Route::Session => {
             let mut next =
                 grow_src_batch_on_session(&mut session, growth, &tensor, &batch, &left).unwrap();
@@ -895,7 +896,8 @@ fn updated_estimates_equal_whole_ones<T: Sample + tensor4all_tensorbackend::Stor
             IdxTensor::probe_batch_error_estimate(&mut next)
         }
     };
-    assert!(matches!(refused, Err(FactorizeError::ComputationError(_))));
+    let estimate = estimate.unwrap();
+    assert!(estimate.error > 0.0 && estimate.error < estimate.norm);
 }
 
 #[test]
@@ -929,4 +931,67 @@ fn a_replaced_right_factor_is_not_estimated_with_the_old_inverse() {
     growth.right = IdxTensor::from_dense_compact(growth.right.indices().to_vec(), doubled).unwrap();
     let after = src_batch_error_estimate_on_session(&mut session, &mut growth).unwrap();
     assert!((after.error / before.error - 2.0).abs() < 1e-12);
+}
+
+/// Columns whose norms differ by many orders of magnitude (#1968).
+fn small_columns_keep_their_directions<T: Sample + tensor4all_tensorbackend::StorageScalar>() {
+    let left = [DynIndex::new_dyn(12)];
+    for scale in [1e-12, 1.0, 1e12] {
+        let mut growth = None;
+        // The first batch, too: its columns are judged one by one.
+        for (start, scales) in [(0, [1.0, 1e-18]), (2, [1e-9, 1e-20]), (4, [1e-15, 1.0])] {
+            let mut values = Vec::new();
+            for (column, factor) in scales.into_iter().enumerate() {
+                let column = start + column;
+                values.extend(columns::<T>(12, column..column + 1, scale * factor));
+            }
+            let (tensor, batch) = sketch(&left, values);
+            growth = Some(grow(growth, &tensor, &batch, &left).unwrap());
+        }
+        let factors = finish(growth.unwrap(), &left).unwrap();
+        assert_eq!(factors.rank, 6, "scale {scale:e}");
+        let bond = &factors.bond_index;
+        let bra = factors.left.conj().replaceind(bond, &bond.prime()).unwrap();
+        let gram = bra.contract_pair(&factors.left).unwrap();
+        let one = IdxTensor::diagonal(bond, &bond.prime()).unwrap();
+        assert!(largest_difference(&gram, &one) < 1e-13);
+    }
+}
+
+#[test]
+fn growth_judges_each_column_by_its_own_norm() {
+    small_columns_keep_their_directions::<f64>();
+    small_columns_keep_their_directions::<Complex64>();
+}
+
+/// The estimate of a wide right factor is the same on the host and in a session.
+#[test]
+fn growth_with_dropped_columns_has_an_estimate_on_every_route() {
+    let left = [DynIndex::new_dyn(12)];
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let (mut host, mut on_session) = (None, None);
+    for start in [0, 3] {
+        let mut values = columns::<f64>(12, start..start + 3, 1.0);
+        // The last column of the second batch repeats its first one.
+        if start > 0 {
+            values.copy_within(0..12, 24);
+        }
+        let (tensor, batch) = sketch(&left, values);
+        host = Some(IdxTensor::grow_probe_batch(host, &tensor, &batch, &left).unwrap());
+        let grown = grow_src_batch_on_session(&mut session, on_session, &tensor, &batch, &left);
+        on_session = Some(grown.unwrap());
+        let (host, on_session) = (host.as_mut().unwrap(), on_session.as_mut().unwrap());
+        let rank = if start > 0 { 5 } else { 3 };
+        assert_eq!((host.rank, on_session.rank), (rank, rank));
+        let expected = IdxTensor::probe_batch_error_estimate(host).unwrap();
+        let actual = src_batch_error_estimate_on_session(&mut session, on_session).unwrap();
+        // Other columns are seen once, so a part of the range is missing.
+        assert!(expected.error > 0.1 * expected.norm);
+        // The bound for dropped columns is near rounding, so the solve leaves
+        // much less than full accuracy.
+        let difference = (actual.error / expected.error - 1.0).abs();
+        assert!(difference < 1e-4, "{difference:e}");
+        assert!((actual.norm / expected.norm - 1.0).abs() < 1e-10);
+    }
 }

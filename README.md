@@ -19,7 +19,6 @@ Related project: [tenferro-rs](https://github.com/tensor4all/tenferro-rs) provid
 - **Tree Tensor Networks**: Arbitrary topology with canonicalization, truncation, and naive, zip-up, fit, and SRC contraction
 - **Experimental CUDA contraction**: Explicit upload, dense TreeTN full contraction, and download on one GPU
 - **Partitioned TreeTNs**: Eagerly masked subdomains, volume-budgeted adaptive patching, reconstruction with a fixed global L2 tolerance, and level-coupled merge-refine QFT scheduling
-- **C API**: Minimal Julia-facing FFI surface for indices, structured tensors, TreeTN, and quantics materialization
 
 ## Quick Start
 
@@ -68,7 +67,6 @@ validated in CI. Longer runnable examples live in the
 | [tensor4all-treetci](crates/tensor4all-treetci/) | Tree-structured cross interpolation |
 | [tensor4all-partitionedtreetn](crates/tensor4all-partitionedtreetn/) | Partitioned TreeTNs with eager masking, adaptive patching, and adaptive patched interpolation |
 | [tensor4all-hdf5](crates/tensor4all-hdf5/) | ITensors.jl-compatible HDF5 serialization |
-| [tensor4all-capi](crates/tensor4all-capi/) | C FFI for language bindings |
 
 TreeTN's default features do not pull in SimpleTT. Enable its optional
 `simplett-bridge` feature explicitly when migrating between the two types.
@@ -81,7 +79,6 @@ solvers, with exact sums and explicit truncation callbacks; see
 - **[User Guide](https://tensor4all.org/tensor4all-rs/)** — tutorials, architecture, conventions
 - **[CUDA TreeTN Tutorial](https://tensor4all.org/tensor4all-rs/tutorials/gpu/cuda-tree-contraction.html)** — explicit GPU transfer and dense full contraction
 - **[API Reference (rustdoc)](https://tensor4all.org/tensor4all-rs/rustdoc/tensor4all_core/)** — generated API documentation
-- **[Julia Bindings](https://github.com/tensor4all/Tensor4all.jl)** — Tensor4all.jl wrapper
 - **[Design Documents](docs/design/index.md)** — architecture and design decisions
 - **[Provenance and Citation Policy](docs/PROVENANCE_AND_CITATION_POLICY.md)** — which components build on which external projects, algorithm origins, and how to cite
 - **[Contributing](CONTRIBUTING.md)** — issue intake, development conventions, validation, and pull requests

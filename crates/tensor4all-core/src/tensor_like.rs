@@ -16,7 +16,7 @@ use crate::any_scalar::AnyScalar;
 use crate::index_like::IndexLike;
 use crate::tensor_index::{TensorErrorType, TensorIndex};
 use crate::truncation::{
-    validate_svd_truncation_options, SvdTruncationOptionsError, SvdTruncationPolicy,
+    validate_svd_truncation_options, DiscardedNorm, SvdTruncationOptionsError, SvdTruncationPolicy,
 };
 use crate::TensorElement;
 use std::collections::HashSet;
@@ -553,6 +553,13 @@ pub struct FactorizeResult<T: TensorIndex> {
     /// with a dimension-one bond and an exactly zero product. The selected
     /// canonical factor keeps its unit diagonal; the other factor is zero.
     pub rank: usize,
+    /// Norm that a truncated SVD discarded, from the singular values it dropped.
+    ///
+    /// `None` for every other algorithm, for a full-rank SVD, for a rank chosen
+    /// by the caller, and for the Gram-matrix route of
+    /// [`TensorFactorizationLike::factorize_auto`]: it takes square roots of
+    /// eigenvalues, so its small singular values are rounding noise.
+    pub discarded_norm: Option<DiscardedNorm>,
     #[cfg(feature = "global-defaults")]
     incremental_qr_state: Option<IncrementalQrState>,
 }
@@ -576,8 +583,9 @@ impl<T: TensorIndex> FactorizeResult<T> {
     /// * `rank` - Number of columns in the factorization.
     ///
     /// # Returns
-    /// A factorization result suitable for public factorization APIs. Native
-    /// incremental QR callers attach their private update state afterward.
+    /// A factorization result suitable for public factorization APIs, with
+    /// `discarded_norm` unset. Native incremental QR callers attach their
+    /// private update state afterward.
     ///
     /// # Examples
     ///
@@ -604,6 +612,7 @@ impl<T: TensorIndex> FactorizeResult<T> {
             bond_index,
             singular_values,
             rank,
+            discarded_norm: None,
             #[cfg(feature = "global-defaults")]
             incremental_qr_state: None,
         }
@@ -2059,6 +2068,45 @@ pub trait TensorFactorizationLike: TensorIndex {
         ))
     }
 
+    /// [`Self::src_error_estimate_in`] for a sketch with `rows` rows whose
+    /// factorization may have dropped dependent columns.
+    ///
+    /// With fewer rows than columns, the estimate includes a bound for the
+    /// dropped remainders, which depends on `rows`. The default implementation
+    /// ignores `rows` and so rejects such a factor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use tensor4all_core::{DynIndex, ExecutionContext, IdxTensor, TensorFactorizationLike};
+    /// use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+    ///
+    /// let context = ExecutionContext::Cpu(Arc::new(
+    ///     CpuExecutionContext::from_backend(CpuBackend::new()),
+    /// ));
+    /// // Two probes of a range of dimension one.
+    /// let indices = vec![DynIndex::new_dyn(1), DynIndex::new_dyn(2)];
+    /// let right = IdxTensor::from_dense_in(&context, indices, vec![3.0_f64, 3.0])?;
+    /// assert!(right.src_error_estimate_in(&context).is_err());
+    /// let estimate = right.src_error_estimate_with_rows_in(4, &context)?;
+    /// assert!(estimate.error < 1e-12);
+    /// assert!((estimate.norm - 3.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::src_error_estimate_in`]; an implementation
+    /// that uses `rows` accepts more columns than rows, but not a zero factor.
+    fn src_error_estimate_with_rows_in(
+        &self,
+        _rows: usize,
+        context: &tensor4all_tensorbackend::ExecutionContext,
+    ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
+        self.src_error_estimate_in(context)
+    }
+
     /// Batch-native incremental probe factorization in a caller-owned context.
     ///
     /// Context-scoped counterpart of
@@ -2182,8 +2230,9 @@ pub trait TensorFactorizationLike: TensorIndex {
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::src_error_estimate`]; in particular, the rank of
-    /// `growth` must equal its number of probe columns.
+    /// The errors of [`Self::src_error_estimate`]. `IdxTensor` also accepts a
+    /// rank below the number of probe columns and then includes a bound for the
+    /// dropped columns; a zero sketch is an error.
     ///
     /// # Examples
     ///

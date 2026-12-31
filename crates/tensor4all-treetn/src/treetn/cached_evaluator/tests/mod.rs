@@ -7,6 +7,7 @@ use super::*;
 use num_complex::{Complex32, Complex64};
 use tensor4all_core::{ColMajorArrayRef, DynIndex, IdxTensor, TensorElement};
 
+mod candidate_batches;
 mod candidates;
 mod centre_choice;
 mod chunking;
@@ -25,6 +26,7 @@ mod raw_center_kernel;
 mod raw_messages;
 mod scalar_chain_kernel;
 mod scalar_kinds;
+mod shared_prefixes;
 mod site_free_raw_messages;
 
 /// Process-wide reader/writer lock guarding `T4A_TREETN_DISABLE_RAW_MESSAGES`
