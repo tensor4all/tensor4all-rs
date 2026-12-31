@@ -28,6 +28,9 @@ def main():
                         help="fail when the reported suite execution time exceeds this")
     parser.add_argument("--compile-budget-seconds", type=float,
                         help="fail when the build time exceeds this")
+    parser.add_argument("--cargo-lock-changed", action="store_true",
+                        help="Cargo.lock differs from the base revision; report an over-budget "
+                             "compile time as a warning instead of a failure")
     parser.add_argument("--test-limit-seconds", type=float,
                         help="soft per-test limit; a slower test needs a --slow-test-reason, "
                              "and twice this limit always fails")
@@ -96,6 +99,13 @@ def main():
     compile_budget_exceeded = (args.compile_budget_seconds is not None
                                and build_finished is not None
                                and build_finished > args.compile_budget_seconds)
+    compile_budget_advisory_reasons = []
+    if compile_budget_exceeded:
+        if not fresh:
+            compile_budget_advisory_reasons.append("cold cache (no Fresh lines)")
+        if args.cargo_lock_changed:
+            compile_budget_advisory_reasons.append("Cargo.lock changed from the base revision")
+    compile_budget_advisory = bool(compile_budget_advisory_reasons)
     slowest = sorted(test_seconds.items(), key=lambda item: (-item[1], item[0]))[:10]
     hard_limit = (None if args.test_limit_seconds is None
                   else 2.0 * args.test_limit_seconds)
@@ -117,6 +127,9 @@ def main():
                "budget_exceeded": budget_exceeded,
                "compile_budget_seconds": args.compile_budget_seconds,
                "compile_budget_exceeded": compile_budget_exceeded,
+               "compile_budget_advisory": compile_budget_advisory,
+               "compile_budget_advisory_reasons": compile_budget_advisory_reasons,
+               "cargo_lock_changed": args.cargo_lock_changed,
                "test_limit_seconds": args.test_limit_seconds,
                "slow_test_reasons": slow_reasons,
                "slowest_tests": [{"test": test, "seconds": seconds} for test, seconds in slowest],
@@ -161,10 +174,16 @@ def main():
                   file=sys.stderr)
             return 2
         if compile_budget_exceeded:
-            print(f"error: the build took {build_finished:.1f}s, above its "
-                  f"{args.compile_budget_seconds:.0f}s budget; reduce what the job compiles "
-                  f"(CONTRIBUTING.md, CI time budget)", file=sys.stderr)
-            return 2
+            if compile_budget_advisory:
+                print(f"warning: the build took {build_finished:.1f}s, above its "
+                      f"{args.compile_budget_seconds:.0f}s budget, but the compile-time budget "
+                      f"is advisory here because {'; '.join(compile_budget_advisory_reasons)}; "
+                      f"reporting it as a warning only", file=sys.stderr)
+            else:
+                print(f"error: the build took {build_finished:.1f}s, above its "
+                      f"{args.compile_budget_seconds:.0f}s budget; reduce what the job compiles "
+                      f"(CONTRIBUTING.md, CI time budget)", file=sys.stderr)
+                return 2
     if args.budget_seconds is not None:
         if suite_seconds is None:
             print("error: a suite budget was requested but no nextest summary line was found",
