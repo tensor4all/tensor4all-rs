@@ -233,6 +233,17 @@ jobs:
           github-cache: "false"
           cache-dir: ${{ runner.temp }}/kache
 
+      - name: Check whether Cargo.lock changed from the base revision
+        id: cargo-lock
+        if: github.event.pull_request.base.sha != ''
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha }}"
+          git fetch --no-tags --depth=1 origin "$base"
+          if git diff --name-only "$base" HEAD -- Cargo.lock | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run workspace tests
         # `--lib --bins --tests` leaves out example and bench targets: they add
         # 0.0 s of test execution here but ~26% of the compile CPU, and
@@ -255,11 +266,14 @@ jobs:
         # (CONTRIBUTING.md, CI time budget). The diagnostics wrapper fails the
         # job when the build or the suite outgrows its budget, prints the ten
         # slowest tests, and requires a written --slow-test-reason for a test
-        # between the soft and hard limits.
+        # between the soft and hard limits. When Cargo.lock changed from the PR
+        # base, the compile-time budget is advisory (CONTRIBUTING.md, CI time
+        # budget).
         run: >-
           python3 scripts/ci-build-diagnostics.py --budget-seconds 300
           --compile-budget-seconds 235
           --test-limit-seconds 45
+          ${{ steps.cargo-lock.outputs.changed == 'true' && '--cargo-lock-changed' || '' }}
           nextest -- cargo nextest run --locked --cargo-profile ci-pr --workspace --lib --bins --tests --timings -v
 
       - name: Save the kache store
