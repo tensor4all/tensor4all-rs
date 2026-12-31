@@ -127,8 +127,8 @@ ndarray = "0.17"
 faer = { package = "colmat", version = "0.37.1", default-features = false, features = ["std"] }
 quanticsgrids = { git = "https://github.com/tensor4all/quanticsgrids-rs", rev = "8214b72" }
 hdf5-rt = { git = "https://github.com/tensor4all/hdf5-rt", default-features = false }
-hataori = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "05b5227ff7321d1e572b5526626c908fd8d3bec2", default-features = false }
-hataori-tenferro = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "05b5227ff7321d1e572b5526626c908fd8d3bec2" }
+hataori = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "7a9ed1f2ca7de88c21552bc2e6bd2d375b4a9f40", default-features = false }
+hataori-tenferro = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "7a9ed1f2ca7de88c21552bc2e6bd2d375b4a9f40" }
 tenferro = { package = "tenferro-runtime", version = "0.19.1", default-features = false }
 tenferro-ad = { version = "0.19.1", default-features = false }
 tenferro-cpu = { version = "0.19.1", default-features = false }
