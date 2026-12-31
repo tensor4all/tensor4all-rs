@@ -115,7 +115,11 @@ pub struct PatchCapRecord {
     /// Frobenius norm of this patch before its reported truncation(s).
     ///
     /// Taken from [`TruncationReport::input_norm`](tensor4all_treetn::TruncationReport::input_norm)
-    /// when the sweep has bonds, and from `norm_squared.sqrt()` otherwise.
+    /// when the sweep has bonds, avoiding `norm_squared.sqrt()` underflow on
+    /// tiny patches. When no sweep report exists (a bondless patch), this falls
+    /// back to `norm_squared.sqrt()`, which underflows to `0.0` below roughly
+    /// `1e-162`; `relative_error_bound()` still returns zero rather than `inf`
+    /// or `NaN` because nothing was discarded.
     pub input_norm: f64,
     /// Upper bound on the Frobenius norm discarded by this patch's reported
     /// truncation(s), with the share forced by `max_bond_dim`.
@@ -214,7 +218,9 @@ pub struct PatchingReport {
     /// [`Self::error_bound`] and contributes `0.0` to `by_max_bond_dim`. For
     /// [`contract_adaptive_with_report`](super::contract_adaptive_with_report),
     /// `norm_bound` adds any post-sum group truncation bound to the patch norm
-    /// entering the closing pass.
+    /// entering the closing pass. Because `BudgetAllocation::Volume` compares
+    /// squared norms, a dropped patch whose `norm_squared` underflows to `0.0`
+    /// records `0.0` here (its `relative_error_bound()` stays finite).
     pub dropped_patches: Vec<(Projector, f64)>,
     input_norm: f64,
     error_bound: DiscardedNorm,

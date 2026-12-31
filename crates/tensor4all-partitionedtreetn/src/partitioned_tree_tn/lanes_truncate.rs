@@ -1198,6 +1198,9 @@ where
             .as_deref_mut()
             .and_then(|truncations| truncations.get_mut(&projector))
         {
+            if let Some(input_norm) = report.as_ref().and_then(|report| report.input_norm) {
+                record.input_norm = input_norm;
+            }
             record.truncation = report;
         }
         data.insert(projector, patch);
@@ -1267,11 +1270,15 @@ where
     let mut data = FxHashMap::with_capacity_and_hasher(partitioned.data.len(), Default::default());
     for ((projector, patch, report), norm_squared) in results.into_iter().flatten() {
         if let Some(truncations) = truncations.as_deref_mut() {
+            let input_norm = report
+                .as_ref()
+                .and_then(|report| report.input_norm)
+                .unwrap_or_else(|| norm_squared.sqrt());
             truncations.insert(
                 projector.clone(),
                 PatchTruncation {
                     projector: projector.clone(),
-                    input_norm: norm_squared.sqrt(),
+                    input_norm,
                     truncation: report,
                 },
             );

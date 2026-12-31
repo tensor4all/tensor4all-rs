@@ -953,3 +953,51 @@ fn empty_and_bondless_and_fit_smoke() {
     assert!(fit_report.error_bound().total.is_finite());
     assert!(fit_report.error_bound().by_max_bond_dim.is_finite());
 }
+
+#[test]
+fn add_with_patching_tiny_patch_relative_bounds_stay_finite() {
+    let scale = 1e-170_f64;
+    let (patch, patch_site, _, _) =
+        diagonal_two_site_patch(&[4.0 * scale, 3.0 * scale], real_scalar);
+    assert_eq!(patch.norm_squared().unwrap(), 0.0);
+    let norm_options = PatchingOptions {
+        cutoff: 0.0,
+        allocation: BudgetAllocation::Norm,
+        max_bond_dim: Some(1),
+        patch_order: vec![patch_site.clone()],
+        split_strategy: PatchSplitStrategy::Sequential,
+        ..PatchingOptions::default()
+    };
+    let (_, report) =
+        add_with_patching_with_report(vec![patch.clone()], &0, &norm_options).unwrap();
+    let rec = &report.patches[0];
+    assert!(
+        (rec.input_norm - 5.0 * scale).abs() <= 1e-13 * (5.0 * scale),
+        "input_norm = {:e}",
+        rec.input_norm
+    );
+    for rel in [rec.relative_error_bound(), report.relative_error_bound()] {
+        assert!(
+            rel.total.is_finite() && rel.by_max_bond_dim.is_finite(),
+            "{rel:?}"
+        );
+        assert!((rel.total - 0.6).abs() < 1e-13, "{rel:?}");
+        // `with_squared_values()` underflows both squares to `0.0`, so the
+        // policy itself already keeps rank 1 before `max_bond_dim` applies.
+        assert_eq!(rel.by_max_bond_dim, 0.0, "{rel:?}");
+    }
+
+    // Under Volume, the squared norm underflows to 0.0 and the patch is dropped
+    // with zero norm; relative bounds stay 0.0 (neither inf nor NaN).
+    let vol_options = PatchingOptions {
+        allocation: BudgetAllocation::Volume,
+        ..norm_options
+    };
+    let (dropped, vol_report) =
+        add_with_patching_with_report(vec![patch], &0, &vol_options).unwrap();
+    assert!(dropped.is_empty());
+    assert_eq!(vol_report.patches.len(), 0);
+    assert_eq!(vol_report.dropped_patches.len(), 1);
+    assert_eq!(vol_report.dropped_patches[0].1, 0.0);
+    assert_eq!(vol_report.relative_error_bound(), DiscardedNorm::default());
+}
