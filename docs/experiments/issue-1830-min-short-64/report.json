@@ -1,0 +1,143 @@
+{
+  "overall": "PASS",
+  "max_rel_err_diff": 8.881784197001252e-16,
+  "max_full_rank_err": 2.8707225402755406e-15,
+  "by_dtype": {
+    "f64": {
+      "low_r_n64_min_speedup": 1.0306,
+      "low_r_n64_geomean_speedup": 1.2516,
+      "high_r_all_max_ratio": 1.0114,
+      "full_r_all_median_ratio": 0.9461,
+      "pass": true
+    },
+    "c64": {
+      "low_r_n64_min_speedup": 1.082,
+      "low_r_n64_geomean_speedup": 1.344,
+      "high_r_all_max_ratio": 1.0155,
+      "full_r_all_median_ratio": 0.9378,
+      "pass": true
+    }
+  },
+  "square_by_dtype": {
+    "f64": {
+      "median_ratio": 0.9924,
+      "min_ratio": 0.9801,
+      "max_ratio": 1.0093,
+      "pass": true
+    },
+    "c64": {
+      "median_ratio": 1.0053,
+      "min_ratio": 0.9916,
+      "max_ratio": 1.0136,
+      "pass": true
+    }
+  },
+  "by_n": {
+    "32": {
+      "f64": {
+        "low_r_geomean_speedup": 1.0141,
+        "low_r_min_speedup": 1.0047,
+        "full_r_median_ratio": 0.9737,
+        "high_r_max_ratio": 0.9986,
+        "all_r_max_ratio": 0.9986
+      },
+      "c64": {
+        "low_r_geomean_speedup": 0.9951,
+        "low_r_min_speedup": 0.9858,
+        "full_r_median_ratio": 1.0013,
+        "high_r_max_ratio": 1.0155,
+        "all_r_max_ratio": 1.0155
+      }
+    },
+    "64": {
+      "f64": {
+        "low_r_geomean_speedup": 1.1691,
+        "low_r_min_speedup": 1.0306,
+        "full_r_median_ratio": 0.9484,
+        "high_r_max_ratio": 1.0114,
+        "all_r_max_ratio": 1.0114
+      },
+      "c64": {
+        "low_r_geomean_speedup": 1.2753,
+        "low_r_min_speedup": 1.082,
+        "full_r_median_ratio": 0.9378,
+        "high_r_max_ratio": 0.97,
+        "all_r_max_ratio": 0.97
+      }
+    },
+    "128": {
+      "f64": {
+        "low_r_geomean_speedup": 1.3399,
+        "low_r_min_speedup": 1.1275,
+        "full_r_median_ratio": 0.8725,
+        "high_r_max_ratio": 0.945,
+        "all_r_max_ratio": 0.945
+      },
+      "c64": {
+        "low_r_geomean_speedup": 1.4164,
+        "low_r_min_speedup": 1.1778,
+        "full_r_median_ratio": 0.8894,
+        "high_r_max_ratio": 0.9252,
+        "all_r_max_ratio": 0.9252
+      }
+    }
+  },
+  "square_by_n": {
+    "32": {
+      "f64": {
+        "median_ratio": 0.9938,
+        "min_ratio": 0.9843,
+        "max_ratio": 0.9942
+      },
+      "c64": {
+        "median_ratio": 1.0092,
+        "min_ratio": 1.0016,
+        "max_ratio": 1.0136
+      }
+    },
+    "64": {
+      "f64": {
+        "median_ratio": 0.9848,
+        "min_ratio": 0.9801,
+        "max_ratio": 0.998
+      },
+      "c64": {
+        "median_ratio": 1.0107,
+        "min_ratio": 1.0024,
+        "max_ratio": 1.0117
+      }
+    },
+    "128": {
+      "f64": {
+        "median_ratio": 0.9924,
+        "min_ratio": 0.9884,
+        "max_ratio": 1.0093
+      },
+      "c64": {
+        "median_ratio": 1.0001,
+        "min_ratio": 0.9916,
+        "max_ratio": 1.0016
+      }
+    }
+  },
+  "guard": {
+    "verdict": "CLEAN",
+    "cpu": "5",
+    "load_before": [
+      3.2919921875,
+      2.72998046875,
+      2.35546875
+    ],
+    "load_after": [
+      1.2880859375,
+      2.017578125,
+      2.1376953125
+    ],
+    "busy_before": {
+      "5": 0.02
+    },
+    "busy_after": {
+      "5": 0.0392
+    }
+  }
+}

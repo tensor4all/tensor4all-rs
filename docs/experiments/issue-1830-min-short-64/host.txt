@@ -1,0 +1,4 @@
+11th Gen Intel(R) Core(TM) i5-11500 @ 2.70GHz
+logical_cpus=12
+Linux-7.0.0-44-generic-x86_64-with-glibc2.43
+x86_64
