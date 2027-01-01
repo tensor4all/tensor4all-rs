@@ -28,8 +28,8 @@ use thiserror::Error;
 
 mod householder_truncated_svd;
 use householder_truncated_svd::{
-    householder_truncated_svd, householder_truncated_svd_applies, into_col_major_vec,
-    keep_leading_directions, HostTruncatedSvd, KeptDirections,
+    copy_leading_directions, householder_truncated_svd, householder_truncated_svd_applies,
+    into_col_major_vec, CopiedDirections, HostTruncatedSvd,
 };
 
 /// Error type for SVD operations in tensor4all-linalg.
@@ -909,14 +909,13 @@ where
     let (u_value, s_value, vt_value) = session
         .svd(&matrix)
         .map_err(|error| SvdError::ComputationError(anyhow::anyhow!("{error}")))?;
-    // `U` is column-major `[m, k]` and `V^H` column-major `[k, n]`: kept columns of `U` and rows of
-    // `V^H` are the bond axes of the factors.
-    let KeptDirections {
+    // Copy from `as_slice` instead of moving `u_value`/`vt_value`: each factor is a lease of the
+    // backend's buffer pool, and taking it out makes the next call allocate again.
+    let CopiedDirections {
         u: u_data,
         vh: vt_data,
         singular_values,
-        ..
-    } = keep_leading_directions::<T>(u_value, s_value, vt_value, rank_of)?;
+    } = copy_leading_directions::<T>(&u_value, &s_value, &vt_value, rank_of)?;
     publish_session_svd_factors(
         left_indices,
         right_indices,

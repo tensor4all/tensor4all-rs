@@ -1101,3 +1101,66 @@ fn householder_route_reports_same_discarded_norm_as_thin_svd() {
     assert_householder_discarded_norm_parity(|re, _| re);
     assert_householder_discarded_norm_parity(Complex64::new);
 }
+
+fn assert_thin_session_svd_retains_pool_leases<T>(make: fn(f64, f64) -> T)
+where
+    T: TensorElement
+        + ComplexFloat
+        + tenferro::TensorScalar
+        + tensor4all_tensorbackend::StorageScalar
+        + num_traits::NumCast,
+    <T as ComplexFloat>::Real: Into<f64>,
+    <T as tenferro::TensorScalar>::Real: Into<f64>,
+{
+    use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+
+    let cpu =
+        CpuExecutionContext::from_backend(CpuBackend::with_threads(1).expect("1T CPU backend"));
+    for (rows, cols) in [(32, 256), (256, 32), (64, 64)] {
+        let k = rows.min(cols);
+        let row_idx = DynIndex::new_dyn(rows);
+        let col_idx = DynIndex::new_dyn(cols);
+        let tensor = rectangular_operand(&row_idx, &col_idx, make);
+        let left = std::slice::from_ref(&row_idx);
+        let min_factor_bytes = (rows * k + k * cols) * std::mem::size_of::<T>();
+
+        for options in [
+            SvdOptions::new().with_max_bond_dim(16),
+            SvdOptions::full_rank(),
+        ] {
+            cpu.reset_graph_buffer_pool().unwrap();
+            let mut first = None;
+            let calls = householder_route_calls(|| {
+                first = Some(
+                    cpu.with_concrete_session(|s| {
+                        svd_for_factorize_on_session::<T>(s, &tensor, left, &options)
+                    })
+                    .unwrap()
+                    .unwrap(),
+                );
+            });
+            assert_eq!(calls, 0, "{rows}x{cols}");
+            let after_first = cpu.graph_buffer_pool_stats().unwrap();
+            assert!(
+                after_first.buffers >= 3 && after_first.capacity_bytes >= min_factor_bytes,
+                "{rows}x{cols} {options:?}: thin session SVD drained backend pool ({after_first:?}, expected >= {min_factor_bytes} B across >= 3 buffers)"
+            );
+
+            let second = cpu
+                .with_concrete_session(|s| {
+                    svd_for_factorize_on_session::<T>(s, &tensor, left, &options)
+                })
+                .unwrap()
+                .unwrap();
+            let after_second = cpu.graph_buffer_pool_stats().unwrap();
+            assert_eq!(after_second, after_first, "{rows}x{cols} {options:?}");
+            drop((first, second));
+        }
+    }
+}
+
+#[test]
+fn thin_session_svd_returns_factor_leases_to_backend_pool() {
+    assert_thin_session_svd_retains_pool_leases(|re, _| re);
+    assert_thin_session_svd_retains_pool_leases(Complex64::new);
+}

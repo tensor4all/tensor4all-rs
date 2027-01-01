@@ -140,34 +140,45 @@ where
     })
 }
 
-/// The leading directions of a thin SVD whose factors are on the host.
-pub(super) struct KeptDirections<T: TensorScalar> {
+/// The leading directions of a thin SVD whose factors are moved out of owned host tensors.
+struct KeptDirections<T: TensorScalar> {
+    /// The kept columns of `U`, column-major `[rows of U, rank]`.
+    u: Vec<T>,
+    /// The kept singular values, nonincreasing, in the backend's real dtype.
+    s: Vec<<T as TensorScalar>::Real>,
+    /// The kept rows of `V^H`, column-major `[rank, columns of V^H]`.
+    vh: Vec<T>,
+    /// The kept singular values as `f64`, the same values as `s`.
+    singular_values: Vec<f64>,
+}
+
+/// The leading directions of a thin SVD copied from borrowed host tensors so their backing
+/// pool leases return to the backend when dropped.
+pub(super) struct CopiedDirections<T> {
     /// The kept columns of `U`, column-major `[rows of U, rank]`.
     pub(super) u: Vec<T>,
-    /// The kept singular values, nonincreasing, in the backend's real dtype.
-    pub(super) s: Vec<<T as TensorScalar>::Real>,
     /// The kept rows of `V^H`, column-major `[rank, columns of V^H]`.
     pub(super) vh: Vec<T>,
-    /// The kept singular values as `f64`, the same values as `s`.
+    /// The kept singular values as `f64`, nonincreasing.
     pub(super) singular_values: Vec<f64>,
 }
 
-/// Sorts the thin SVD `u: [m, k]`, `s: [k]`, `vh: [k, n]` by nonincreasing singular value and keeps
-/// the leading directions, as many as `rank_of` returns.
-///
-/// A backend may return the singular values out of order (#1028), so the rank is chosen on the
-/// sorted values and each kept value takes its own column of `U` and row of `V^H` with it.
-///
-/// # Errors
-///
-/// Returns the error of `rank_of`, and [`SvdError::ComputationError`] for a rank outside `1..=k` or
-/// when a factor is not a host tensor of the matching dtype and shape.
-pub(super) fn keep_leading_directions<T>(
-    u: Tensor,
-    s: Tensor,
-    vh: Tensor,
+/// Shared shape check, descending order, and retained-rank decision for a thin SVD.
+struct LeadingDirectionPlan {
+    u_rows: usize,
+    k: usize,
+    vh_cols: usize,
+    rank: usize,
+    singular_values: Vec<f64>,
+    sorted: Option<Vec<usize>>,
+}
+
+fn plan_leading_directions<T>(
+    u: &Tensor,
+    s: &Tensor,
+    vh: &Tensor,
     rank_of: impl FnOnce(&[f64], usize) -> Result<usize, SvdError>,
-) -> Result<KeptDirections<T>, SvdError>
+) -> Result<LeadingDirectionPlan, SvdError>
 where
     T: TensorScalar,
     <T as TensorScalar>::Real: Into<f64>,
@@ -195,46 +206,151 @@ where
             "SVD factor shapes U [{u_rows}, {u_cols}], S [{k}], V^H [{vh_rows}, {vh_cols}] do not share width {k}"
         )));
     }
-    let mut backend_s = into_col_major_vec::<<T as TensorScalar>::Real>(s)?;
-    let backend_values: Vec<f64> = backend_s.iter().map(|&value| value.into()).collect();
-    let Some(sorted) = descending_order(&backend_values) else {
+    let backend_values: Vec<f64> = s
+        .as_slice::<<T as TensorScalar>::Real>()
+        .map_err(computation_error)?
+        .iter()
+        .map(|&value| value.into())
+        .collect();
+    let sorted = descending_order(&backend_values);
+    let mut singular_values = match &sorted {
+        Some(order) => order.iter().map(|&i| backend_values[i]).collect(),
+        None => backend_values,
+    };
+    let rank = checked_retained_rank(rank_of(&singular_values, k)?, k)?;
+    singular_values.truncate(rank);
+    Ok(LeadingDirectionPlan {
+        u_rows,
+        k,
+        vh_cols,
+        rank,
+        singular_values,
+        sorted,
+    })
+}
+
+fn copy_leading_rows<T: Copy>(values: &[T], rows: usize, cols: usize, rank: usize) -> Vec<T> {
+    let mut gathered = Vec::with_capacity(rank.saturating_mul(cols));
+    for column in values.chunks_exact(rows.max(1)).take(cols) {
+        gathered.extend_from_slice(&column[..rank]);
+    }
+    gathered
+}
+
+/// Sorts the thin SVD `u: [m, k]`, `s: [k]`, `vh: [k, n]` by nonincreasing singular value and keeps
+/// the leading directions, moving owned host buffers in place when already ordered.
+///
+/// A backend may return the singular values out of order (#1028), so the rank is chosen on the
+/// sorted values and each kept value takes its own column of `U` and row of `V^H` with it.
+///
+/// # Errors
+///
+/// Returns the error of `rank_of`, and [`SvdError::ComputationError`] for a rank outside `1..=k` or
+/// when a factor is not a host tensor of the matching dtype and shape.
+fn keep_leading_directions<T>(
+    u: Tensor,
+    s: Tensor,
+    vh: Tensor,
+    rank_of: impl FnOnce(&[f64], usize) -> Result<usize, SvdError>,
+) -> Result<KeptDirections<T>, SvdError>
+where
+    T: TensorScalar,
+    <T as TensorScalar>::Real: Into<f64>,
+{
+    let plan = plan_leading_directions::<T>(&u, &s, &vh, rank_of)?;
+    let Some(sorted) = plan.sorted else {
         // Ordered fast path: move U and S in place, and move V^H as well when keeping all `k`
         // directions so `r = k` copies neither factor.
-        let mut singular_values = backend_values;
-        let rank = checked_retained_rank(rank_of(&singular_values, k)?, k)?;
-        singular_values.truncate(rank);
-        backend_s.truncate(rank);
+        let mut backend_s = into_col_major_vec::<<T as TensorScalar>::Real>(s)?;
+        backend_s.truncate(plan.rank);
         let mut u_kept = into_col_major_vec::<T>(u)?;
-        u_kept.truncate(u_rows.checked_mul(rank).ok_or_else(|| {
+        u_kept.truncate(plan.u_rows.checked_mul(plan.rank).ok_or_else(|| {
             SvdError::ComputationError(anyhow::anyhow!("SVD U prefix length overflows usize"))
         })?);
-        let vh_kept = if rank == k {
+        let vh_kept = if plan.rank == plan.k {
             into_col_major_vec::<T>(vh)?
         } else {
             let vh_values = vh.as_slice::<T>().map_err(computation_error)?;
-            let mut gathered = Vec::with_capacity(rank.saturating_mul(vh_cols));
-            for column in vh_values.chunks_exact(k.max(1)).take(vh_cols) {
-                gathered.extend_from_slice(&column[..rank]);
-            }
-            gathered
+            copy_leading_rows(vh_values, plan.k, plan.vh_cols, plan.rank)
         };
         return Ok(KeptDirections {
             u: u_kept,
             s: backend_s,
             vh: vh_kept,
-            singular_values,
+            singular_values: plan.singular_values,
         });
     };
     // Unsorted fallback (#1028): permute each kept value with its own column of U and row of V^H.
-    let mut singular_values: Vec<f64> = sorted.iter().map(|&i| backend_values[i]).collect();
-    let rank = checked_retained_rank(rank_of(&singular_values, k)?, k)?;
-    singular_values.truncate(rank);
-    let kept = &sorted[..rank];
+    let kept = &sorted[..plan.rank];
+    let s_values = s
+        .as_slice::<<T as TensorScalar>::Real>()
+        .map_err(computation_error)?;
     Ok(KeptDirections {
-        u: gather_columns(u.as_slice::<T>().map_err(computation_error)?, u_rows, kept)?,
-        s: kept.iter().map(|&i| backend_s[i]).collect(),
-        vh: gather_rows(vh.as_slice::<T>().map_err(computation_error)?, k, kept)?,
-        singular_values,
+        u: gather_columns(
+            u.as_slice::<T>().map_err(computation_error)?,
+            plan.u_rows,
+            kept,
+        )?,
+        s: kept.iter().map(|&i| s_values[i]).collect(),
+        vh: gather_rows(vh.as_slice::<T>().map_err(computation_error)?, plan.k, kept)?,
+        singular_values: plan.singular_values,
+    })
+}
+
+/// Borrowed counterpart of [`keep_leading_directions`] that copies the kept prefix from `&Tensor`
+/// slices without taking ownership of the backend's pooled factor allocations.
+///
+/// # Errors
+///
+/// Returns the error of `rank_of`, and [`SvdError::ComputationError`] for a rank outside `1..=k` or
+/// when a factor is not a host tensor of the matching dtype and shape.
+pub(super) fn copy_leading_directions<T>(
+    u: &Tensor,
+    s: &Tensor,
+    vh: &Tensor,
+    rank_of: impl FnOnce(&[f64], usize) -> Result<usize, SvdError>,
+) -> Result<CopiedDirections<T>, SvdError>
+where
+    T: TensorScalar,
+    <T as TensorScalar>::Real: Into<f64>,
+{
+    let plan = plan_leading_directions::<T>(u, s, vh, rank_of)?;
+    let u_values = u.as_slice::<T>().map_err(computation_error)?;
+    let vh_values = vh.as_slice::<T>().map_err(computation_error)?;
+    let Some(sorted) = plan.sorted else {
+        let u_prefix = plan.u_rows.checked_mul(plan.rank).ok_or_else(|| {
+            SvdError::ComputationError(anyhow::anyhow!("SVD U prefix length overflows usize"))
+        })?;
+        let u_kept = u_values
+            .get(..u_prefix)
+            .ok_or_else(|| {
+                SvdError::ComputationError(anyhow::anyhow!("SVD U prefix out of bounds"))
+            })?
+            .to_vec();
+        let vh_kept = if plan.rank == plan.k {
+            let vh_len = plan.k.checked_mul(plan.vh_cols).ok_or_else(|| {
+                SvdError::ComputationError(anyhow::anyhow!("SVD V^H length overflows usize"))
+            })?;
+            vh_values
+                .get(..vh_len)
+                .ok_or_else(|| {
+                    SvdError::ComputationError(anyhow::anyhow!("SVD V^H payload out of bounds"))
+                })?
+                .to_vec()
+        } else {
+            copy_leading_rows(vh_values, plan.k, plan.vh_cols, plan.rank)
+        };
+        return Ok(CopiedDirections {
+            u: u_kept,
+            vh: vh_kept,
+            singular_values: plan.singular_values,
+        });
+    };
+    let kept = &sorted[..plan.rank];
+    Ok(CopiedDirections {
+        u: gather_columns(u_values, plan.u_rows, kept)?,
+        vh: gather_rows(vh_values, plan.k, kept)?,
+        singular_values: plan.singular_values,
     })
 }
 

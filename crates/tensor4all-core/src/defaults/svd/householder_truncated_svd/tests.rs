@@ -380,10 +380,49 @@ fn keep_leading_directions_refuses_non_matrix_or_mismatched_factor_shapes() {
         (u_ok(), s_ok(), vh_vec),
         (u_ok(), s_ok(), vh_mismatch),
     ] {
+        let copy_err = copy_leading_directions::<f64>(&u, &s, &vh, |_, k| Ok(k))
+            .err()
+            .expect("invalid factor shapes must fail on borrowed route");
+        assert!(
+            matches!(copy_err, SvdError::ComputationError(_)),
+            "{copy_err:?}"
+        );
         let err = keep_leading_directions::<f64>(u, s, vh, |_, k| Ok(k))
             .err()
             .expect("invalid factor shapes must fail");
         assert!(matches!(err, SvdError::ComputationError(_)), "{err:?}");
+    }
+}
+
+#[test]
+fn copy_leading_directions_matches_owned_on_ordered_and_unsorted_spectra() {
+    let u_ord =
+        || Tensor::from_vec_col_major([3, 2], vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+    let s_ord = || Tensor::from_vec_col_major([2], vec![5.0_f64, 2.0]).unwrap();
+    let vh_ord =
+        || Tensor::from_vec_col_major([2, 3], vec![7.0_f64, 8.0, 9.0, 10.0, 11.0, 12.0]).unwrap();
+
+    for rank in [1, 2] {
+        let (u, s, vh) = (u_ord(), s_ord(), vh_ord());
+        let copied = copy_leading_directions::<f64>(&u, &s, &vh, |_, _| Ok(rank)).unwrap();
+        let owned = keep_leading_directions::<f64>(u, s, vh, |_, _| Ok(rank)).unwrap();
+        assert_eq!(copied.u, owned.u);
+        assert_eq!(copied.vh, owned.vh);
+        assert_eq!(copied.singular_values, owned.singular_values);
+    }
+
+    let u_unsorted =
+        || Tensor::from_vec_col_major([3, 2], vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+    let s_unsorted = || Tensor::from_vec_col_major([2], vec![2.0_f64, 5.0]).unwrap();
+    let vh_unsorted =
+        || Tensor::from_vec_col_major([2, 3], vec![7.0_f64, 8.0, 9.0, 10.0, 11.0, 12.0]).unwrap();
+    for rank in [1, 2] {
+        let (u, s, vh) = (u_unsorted(), s_unsorted(), vh_unsorted());
+        let copied = copy_leading_directions::<f64>(&u, &s, &vh, |_, _| Ok(rank)).unwrap();
+        let owned = keep_leading_directions::<f64>(u, s, vh, |_, _| Ok(rank)).unwrap();
+        assert_eq!(copied.u, owned.u);
+        assert_eq!(copied.vh, owned.vh);
+        assert_eq!(copied.singular_values, owned.singular_values);
     }
 }
 
