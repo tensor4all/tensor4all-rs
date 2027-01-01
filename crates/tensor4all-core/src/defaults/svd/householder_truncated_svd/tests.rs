@@ -217,16 +217,32 @@ fn householder_truncated_svd_matches_the_thin_svd_slice_c64() {
 #[test]
 fn householder_truncated_svd_applies_past_the_aspect_ratio_for_f64_and_c64_only() {
     for dtype in [DType::F64, DType::C64] {
-        assert!(!householder_truncated_svd_applies(11, 6, dtype));
-        assert!(!householder_truncated_svd_applies(6, 11, dtype));
-        assert!(householder_truncated_svd_applies(12, 6, dtype));
-        assert!(householder_truncated_svd_applies(6, 12, dtype));
-        assert!(!householder_truncated_svd_applies(6, 6, dtype));
-        assert!(!householder_truncated_svd_applies(0, 12, dtype));
-        assert!(!householder_truncated_svd_applies(12, 0, dtype));
+        // Short-side floor: min(m, n) < 64 stays on thin SVD even past 11/6.
+        for short in [0, 6, 32, 63] {
+            assert!(!householder_truncated_svd_applies(2 * short, short, dtype));
+            assert!(!householder_truncated_svd_applies(short, 2 * short, dtype));
+        }
+        assert!(!householder_truncated_svd_applies(0, 128, dtype));
+        assert!(!householder_truncated_svd_applies(128, 0, dtype));
+
+        // At min(m, n) = 64: 117/64 <= 11/6 is off, 118/64 > 11/6 and 128/64 = 2 are on.
+        assert!(!householder_truncated_svd_applies(117, 64, dtype));
+        assert!(!householder_truncated_svd_applies(64, 117, dtype));
+        assert!(householder_truncated_svd_applies(118, 64, dtype));
+        assert!(householder_truncated_svd_applies(64, 118, dtype));
+        assert!(householder_truncated_svd_applies(128, 64, dtype));
+        assert!(householder_truncated_svd_applies(64, 128, dtype));
+        assert!(!householder_truncated_svd_applies(64, 64, dtype));
+
+        // Exact integer 11/6 boundary above 64: 121/66 == 11/6 is off, 122/66 > 11/6 is on.
+        assert!(!householder_truncated_svd_applies(121, 66, dtype));
+        assert!(!householder_truncated_svd_applies(66, 121, dtype));
+        assert!(householder_truncated_svd_applies(122, 66, dtype));
+        assert!(householder_truncated_svd_applies(66, 122, dtype));
     }
     for dtype in [DType::F32, DType::C32] {
-        assert!(!householder_truncated_svd_applies(64, 4, dtype));
+        assert!(!householder_truncated_svd_applies(256, 64, dtype));
+        assert!(!householder_truncated_svd_applies(64, 256, dtype));
     }
 }
 

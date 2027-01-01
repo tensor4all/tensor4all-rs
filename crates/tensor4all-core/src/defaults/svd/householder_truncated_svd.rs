@@ -6,10 +6,14 @@
 //! singular directions then throws away `n - r` of those products. [`householder_truncated_svd`]
 //! picks the rank from `S` first and applies the stored reflectors to the `r` kept columns of `U_R`
 //! only, so it never materializes `Q` and does no work for a discarded direction. At `r = n` it
-//! does the same work as the thin SVD. A wide matrix is factored through its adjoint `A^H`.
+//! applies the reflectors to the same number of columns (`n`) as a thin SVD, though total work and
+//! wall time need not match (for example, a wide matrix forms explicit host adjoints). A wide
+//! matrix is factored through its adjoint `A^H`.
 //!
-//! The factors are exact: `S` are the singular values of `A`, and the kept columns of `U` and rows
-//! of `V^H` are the same singular vectors a thin SVD returns, up to the phase of each vector.
+//! Up to floating-point rounding, `S` holds the singular values of `A`. For distinct singular
+//! values, the kept columns of `U` and rows of `V^H` match those of a thin SVD up to the phase of
+//! each vector; repeated singular values allow unitary rotations within their degenerate subspace,
+//! and a truncation cut through a tie need not select the same subspace.
 
 use num_complex::{Complex64, ComplexFloat};
 use tenferro::{DType, TensorScalar};
@@ -25,6 +29,13 @@ use super::{descending_order, SvdError};
 const ASPECT_RATIO_NUMERATOR: u128 = 11;
 const ASPECT_RATIO_DENOMINATOR: u128 = 6;
 
+/// Minimum shorter side `min(m, n)` for which [`householder_truncated_svd`] serves an operand.
+///
+/// `64` is the smallest short side measured without a full-rank loss in the `#1830` release
+/// benchmark (`min(m, n) = 32` is up to ~11% slower at full rank); the crossover between `32` and
+/// `64` is not measured.
+const MIN_SHORT_DIM: usize = 64;
+
 /// The kept part of a truncated SVD as host factors.
 pub(super) struct HostTruncatedSvd {
     /// `U[:, :rank]`, column-major `[m, rank]`.
@@ -39,13 +50,13 @@ pub(super) struct HostTruncatedSvd {
 
 /// Whether [`householder_truncated_svd`] serves an `m x n` operand of `dtype`.
 ///
-/// It serves real `f64` and `Complex64` operands whose longer side exceeds `11/6` times the
-/// shorter one. Every other operand keeps the thin SVD.
+/// It serves real `f64` and `Complex64` operands with `min(m, n) >= 64` whose longer side exceeds
+/// `11/6` times the shorter one. Every other operand keeps the thin SVD.
 pub(super) fn householder_truncated_svd_applies(m: usize, n: usize, dtype: DType) -> bool {
-    let (short, long) = (m.min(n) as u128, m.max(n) as u128);
+    let (short, long) = (m.min(n), m.max(n));
     matches!(dtype, DType::F64 | DType::C64)
-        && short > 0
-        && ASPECT_RATIO_DENOMINATOR * long > ASPECT_RATIO_NUMERATOR * short
+        && short >= MIN_SHORT_DIM
+        && ASPECT_RATIO_DENOMINATOR * (long as u128) > ASPECT_RATIO_NUMERATOR * (short as u128)
 }
 
 /// [`householder_truncated_svd`] at the scalar type `T` of `matrix`.

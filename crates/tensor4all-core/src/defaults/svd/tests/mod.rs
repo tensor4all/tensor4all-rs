@@ -516,7 +516,10 @@ fn rectangular_operand<T: TensorElement>(
     let data: Vec<T> = (0..len)
         .map(|i| {
             let x = i as f64;
-            make((0.37 * x).sin() + 0.01 * x, (0.53 * x).cos())
+            make(
+                (0.37 * x + 0.07 * x * x).sin() + 0.01 * x,
+                (0.53 * x + 0.05 * x * x).cos(),
+            )
         })
         .collect();
     IdxTensor::from_dense(vec![rows.clone(), cols.clone()], data).unwrap()
@@ -583,7 +586,7 @@ fn svd_for_factorize_on_session_takes_the_householder_route_past_the_aspect_rati
     let context = CpuExecutionContext::from_backend(
         tensor4all_tensorbackend::CpuBackend::with_threads(1).expect("1T CPU backend"),
     );
-    let (short, long) = (Index::new_dyn(6), Index::new_dyn(24));
+    let (short, long) = (Index::new_dyn(64), Index::new_dyn(128));
     let operands = [
         rectangular_operand(&long, &short, |re, _| re),
         rectangular_operand(&long, &short, Complex64::new),
@@ -591,8 +594,8 @@ fn svd_for_factorize_on_session_takes_the_householder_route_past_the_aspect_rati
     for tensor in &operands {
         for rows in [&long, &short] {
             for (options, rank) in [
-                (SvdOptions::new().with_max_bond_dim(3), 3),
-                (SvdOptions::full_rank(), 6),
+                (SvdOptions::new().with_max_bond_dim(16), 16),
+                (SvdOptions::full_rank(), 64),
             ] {
                 let mut result = None;
                 let calls = householder_route_calls(|| {
@@ -638,7 +641,7 @@ fn assert_eager_householder_route<T: TensorElement>(make: impl Fn(f64, f64) -> T
     let context = ExecutionContext::Cpu(Arc::new(CpuExecutionContext::from_backend(
         CpuBackend::new(),
     )));
-    let (short, long) = (Index::new_dyn(6), Index::new_dyn(24));
+    let (short, long) = (Index::new_dyn(64), Index::new_dyn(128));
     let tensor = rectangular_operand(&long, &short, make);
     let scoped = IdxTensor::from_dense_in(
         &context,
@@ -646,7 +649,7 @@ fn assert_eager_householder_route<T: TensorElement>(make: impl Fn(f64, f64) -> T
         tensor.to_vec::<T>().unwrap(),
     )
     .unwrap();
-    let options = SvdOptions::new().with_max_bond_dim(3);
+    let options = SvdOptions::new().with_max_bond_dim(16);
     for rows in [&long, &short] {
         let left = std::slice::from_ref(rows);
         let case = format!("rows {}", rows.dim());
@@ -656,7 +659,7 @@ fn assert_eager_householder_route<T: TensorElement>(make: impl Fn(f64, f64) -> T
             result = Some(svd_for_factorize(&tensor, left, &options).unwrap());
         });
         assert_eq!(calls, 1, "svd_for_factorize, {case}");
-        assert_truncated_factorization(&result.unwrap(), &tensor, 3);
+        assert_truncated_factorization(&result.unwrap(), &tensor, 16);
 
         let mut result = None;
         let calls = householder_route_calls(|| {
@@ -666,7 +669,7 @@ fn assert_eager_householder_route<T: TensorElement>(make: impl Fn(f64, f64) -> T
         let result = result.unwrap();
         result.u.validate_context(&context).unwrap();
         result.vh.validate_context(&context).unwrap();
-        assert_eq!(result.rank, 3, "{case}");
+        assert_eq!(result.rank, 16, "{case}");
 
         let calls = householder_route_calls(|| {
             let (u, s, v) = svd_with::<T>(&tensor, left, &SvdOptions::full_rank()).unwrap();
@@ -703,7 +706,8 @@ fn eager_svd_takes_the_householder_route_past_the_aspect_ratio_c64() {
     assert_eager_householder_route(Complex64::new);
 }
 
-/// Every other operand keeps the thin SVD: a square-enough shape (`11 x 6`), a narrow dtype, and a
+/// Every other operand keeps the thin SVD: a short side below 64 (`63 x 126`), a square-enough
+/// shape at `short >= 64` (`121 x 66`, `121 / 66 == 11 / 6`), a narrow dtype, and a
 /// gradient-tracking operand, whose graph the Householder route would drop.
 #[test]
 fn svd_keeps_the_thin_route_off_the_householder_domain() {
@@ -712,42 +716,43 @@ fn svd_keeps_the_thin_route_off_the_householder_domain() {
     let context = CpuExecutionContext::from_backend(
         tensor4all_tensorbackend::CpuBackend::with_threads(1).expect("1T CPU backend"),
     );
-    let options = SvdOptions::new().with_max_bond_dim(3);
-    let (six, eleven, twelve) = (Index::new_dyn(6), Index::new_dyn(11), Index::new_dyn(12));
+    let options = SvdOptions::new().with_max_bond_dim(16);
+    let (sixty_six, at_ratio, past_ratio) =
+        (Index::new_dyn(66), Index::new_dyn(121), Index::new_dyn(122));
 
-    let boundary = rectangular_operand(&eleven, &six, |re, _| re);
+    let boundary = rectangular_operand(&at_ratio, &sixty_six, |re, _| re);
     let calls = householder_route_calls(|| {
-        svd_for_factorize(&boundary, std::slice::from_ref(&eleven), &options).unwrap();
+        svd_for_factorize(&boundary, std::slice::from_ref(&at_ratio), &options).unwrap();
         context
             .with_concrete_session(|session| {
                 svd_for_factorize_on_session::<f64>(
                     session,
                     &boundary,
-                    std::slice::from_ref(&eleven),
+                    std::slice::from_ref(&at_ratio),
                     &options,
                 )
             })
             .unwrap()
             .unwrap();
     });
-    assert_eq!(calls, 0, "11 x 6 is inside the aspect ratio");
-    let past = rectangular_operand(&twelve, &six, |re, _| re);
+    assert_eq!(calls, 0, "121 x 66 is inside the 11/6 aspect ratio");
+    let past = rectangular_operand(&past_ratio, &sixty_six, |re, _| re);
     let calls = householder_route_calls(|| {
-        svd_for_factorize(&past, std::slice::from_ref(&twelve), &options).unwrap();
+        svd_for_factorize(&past, std::slice::from_ref(&past_ratio), &options).unwrap();
     });
-    assert_eq!(calls, 1, "12 x 6 is past the aspect ratio");
+    assert_eq!(calls, 1, "122 x 66 is past the 11/6 aspect ratio");
 
-    let narrow = rectangular_operand(&twelve, &six, |re, _| re as f32);
+    let narrow = rectangular_operand(&past_ratio, &sixty_six, |re, _| re as f32);
     let mut result = None;
     let calls = householder_route_calls(|| {
-        svd_for_factorize(&narrow, std::slice::from_ref(&twelve), &options).unwrap();
+        svd_for_factorize(&narrow, std::slice::from_ref(&past_ratio), &options).unwrap();
         result = Some(
             context
                 .with_concrete_session(|session| {
                     svd_for_factorize_on_session::<f32>(
                         session,
                         &narrow,
-                        std::slice::from_ref(&twelve),
+                        std::slice::from_ref(&past_ratio),
                         &options,
                     )
                 })
@@ -756,20 +761,21 @@ fn svd_keeps_the_thin_route_off_the_householder_domain() {
         );
     });
     assert_eq!(calls, 0, "f32 keeps the thin SVD");
-    assert_eq!(result.unwrap().rank, 3);
+    assert_eq!(result.unwrap().rank, 16);
 
-    let narrow_complex =
-        rectangular_operand(&twelve, &six, |re, im| Complex32::new(re as f32, im as f32));
+    let narrow_complex = rectangular_operand(&past_ratio, &sixty_six, |re, im| {
+        Complex32::new(re as f32, im as f32)
+    });
     let mut result = None;
     let calls = householder_route_calls(|| {
-        svd_for_factorize(&narrow_complex, std::slice::from_ref(&twelve), &options).unwrap();
+        svd_for_factorize(&narrow_complex, std::slice::from_ref(&past_ratio), &options).unwrap();
         result = Some(
             context
                 .with_concrete_session(|session| {
                     svd_for_factorize_on_session::<Complex32>(
                         session,
                         &narrow_complex,
-                        std::slice::from_ref(&twelve),
+                        std::slice::from_ref(&past_ratio),
                         &options,
                     )
                 })
@@ -778,16 +784,16 @@ fn svd_keeps_the_thin_route_off_the_householder_domain() {
         );
     });
     assert_eq!(calls, 0, "Complex32 keeps the thin SVD");
-    assert_eq!(result.unwrap().rank, 3);
+    assert_eq!(result.unwrap().rank, 16);
 
     // Invalid truncation options surface their typed errors through the eager Householder route.
     let zero_cap = SvdOptions::new().with_max_bond_dim(0);
     let calls = householder_route_calls(|| {
-        let err = svd_for_factorize(&past, std::slice::from_ref(&twelve), &zero_cap)
+        let err = svd_for_factorize(&past, std::slice::from_ref(&past_ratio), &zero_cap)
             .err()
             .expect("max_bond_dim(0) must fail");
         assert!(matches!(err, SvdError::InvalidMaxBondDim), "{err:?}");
-        let err = svd_with::<f64>(&past, std::slice::from_ref(&twelve), &zero_cap)
+        let err = svd_with::<f64>(&past, std::slice::from_ref(&past_ratio), &zero_cap)
             .expect_err("max_bond_dim(0) must fail");
         assert!(matches!(err, SvdError::InvalidMaxBondDim), "{err:?}");
     });
@@ -798,7 +804,7 @@ fn svd_keeps_the_thin_route_off_the_householder_domain() {
 
     let bad_threshold = SvdOptions::new().with_policy(SvdTruncationPolicy::new(-1.0));
     let calls = householder_route_calls(|| {
-        let err = svd_for_factorize(&past, std::slice::from_ref(&twelve), &bad_threshold)
+        let err = svd_for_factorize(&past, std::slice::from_ref(&past_ratio), &bad_threshold)
             .err()
             .expect("negative threshold must fail");
         assert!(matches!(err, SvdError::InvalidThreshold(_)), "{err:?}");
@@ -808,14 +814,103 @@ fn svd_keeps_the_thin_route_off_the_householder_domain() {
         "negative threshold propagates out of the Householder route"
     );
 
-    let tracked = rectangular_operand(&twelve, &six, |re, _| re)
+    let tracked = rectangular_operand(&past_ratio, &sixty_six, |re, _| re)
         .enable_grad()
         .expect("tracked operand");
     let calls = householder_route_calls(|| {
-        let result = svd_for_factorize(&tracked, std::slice::from_ref(&twelve), &options).unwrap();
+        let result =
+            svd_for_factorize(&tracked, std::slice::from_ref(&past_ratio), &options).unwrap();
         assert!(result.u.tracks_grad(), "the thin route keeps the graph");
     });
     assert_eq!(calls, 0, "a tracked operand keeps the thin SVD");
+}
+
+#[test]
+fn svd_selects_thin_below_64_and_householder_from_64_on_short_side() {
+    use tensor4all_tensorbackend::CpuExecutionContext;
+
+    let context = CpuExecutionContext::from_backend(
+        tensor4all_tensorbackend::CpuBackend::with_threads(1).expect("1T CPU backend"),
+    );
+    let options = SvdOptions::new().with_max_bond_dim(16);
+
+    for (short_dim, expected_calls) in [(32usize, 0usize), (63, 0), (64, 1)] {
+        let short = Index::new_dyn(short_dim);
+        let long = Index::new_dyn(2 * short_dim);
+        let real = rectangular_operand(&long, &short, |re, _| re);
+        let complex = rectangular_operand(&long, &short, Complex64::new);
+
+        for rows in [&long, &short] {
+            let left = std::slice::from_ref(rows);
+            let orient = if rows.dim() > short_dim {
+                "tall"
+            } else {
+                "wide"
+            };
+
+            let calls = householder_route_calls(|| {
+                let res = svd_for_factorize(&real, left, &options).unwrap();
+                assert_eq!(res.rank, 16);
+            });
+            assert_eq!(
+                calls, expected_calls,
+                "f64 eager {orient} short={short_dim}"
+            );
+
+            let calls = householder_route_calls(|| {
+                let (_, s, _) = svd_with::<f64>(&real, left, &options).unwrap();
+                assert_eq!(s.dims()[0], 16);
+            });
+            assert_eq!(
+                calls, expected_calls,
+                "f64 svd_with {orient} short={short_dim}"
+            );
+
+            let calls = householder_route_calls(|| {
+                context
+                    .with_concrete_session(|session| {
+                        svd_for_factorize_on_session::<f64>(session, &real, left, &options)
+                    })
+                    .unwrap()
+                    .unwrap();
+            });
+            assert_eq!(
+                calls, expected_calls,
+                "f64 session {orient} short={short_dim}"
+            );
+
+            let calls = householder_route_calls(|| {
+                let res = svd_for_factorize(&complex, left, &options).unwrap();
+                assert_eq!(res.rank, 16);
+            });
+            assert_eq!(
+                calls, expected_calls,
+                "c64 eager {orient} short={short_dim}"
+            );
+
+            let calls = householder_route_calls(|| {
+                let (_, s, _) = svd_with::<Complex64>(&complex, left, &options).unwrap();
+                assert_eq!(s.dims()[0], 16);
+            });
+            assert_eq!(
+                calls, expected_calls,
+                "c64 svd_with {orient} short={short_dim}"
+            );
+
+            let calls = householder_route_calls(|| {
+                context
+                    .with_concrete_session(|session| {
+                        svd_for_factorize_on_session::<Complex64>(session, &complex, left, &options)
+                    })
+                    .unwrap()
+                    .unwrap();
+            });
+            assert_eq!(
+                calls, expected_calls,
+                "c64 session {orient} short={short_dim}"
+            );
+        }
+    }
 }
 
 /// #1028 on the Householder route: the tall operand stacks the unsorted-spectrum matrix on zero
@@ -872,7 +967,7 @@ where
         CpuBackend::with_threads(1).expect("1T CPU backend"),
     ));
     let exec_ctx = ExecutionContext::Cpu(cpu.clone());
-    let (short, long) = (Index::new_dyn(6), Index::new_dyn(24));
+    let (short, long) = (Index::new_dyn(64), Index::new_dyn(128));
     let tensor = rectangular_operand(&long, &short, make);
     let scoped = IdxTensor::from_dense_in(
         &exec_ctx,
@@ -883,14 +978,16 @@ where
     let tracked = tensor.clone().enable_grad().expect("tracked operand");
     let ref_svs = thin_svd_singular_values(&tensor);
     let tol = 1e-12 * ref_svs[0];
-    let mid_rel = 0.5 * (ref_svs[3] + ref_svs[4]) / ref_svs[0];
+    let mid_rel = 0.5 * (ref_svs[15] + ref_svs[16]) / ref_svs[0];
     let zero_pol = SvdTruncationPolicy::new(0.0);
     let mid_pol = SvdTruncationPolicy::new(mid_rel);
 
     let cases = [
         (
             "cap_only",
-            SvdOptions::new().with_policy(zero_pol).with_max_bond_dim(3),
+            SvdOptions::new()
+                .with_policy(zero_pol)
+                .with_max_bond_dim(16),
             true,
             true,
         ),
@@ -902,13 +999,15 @@ where
         ),
         (
             "policy_and_cap",
-            SvdOptions::new().with_policy(mid_pol).with_max_bond_dim(2),
+            SvdOptions::new().with_policy(mid_pol).with_max_bond_dim(8),
             true,
             true,
         ),
         (
             "discards_nothing",
-            SvdOptions::new().with_policy(zero_pol).with_max_bond_dim(6),
+            SvdOptions::new()
+                .with_policy(zero_pol)
+                .with_max_bond_dim(64),
             true,
             false,
         ),
