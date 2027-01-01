@@ -258,7 +258,8 @@ pub struct DiscardedNorm {
     /// bond cap together.
     pub total: f64,
     /// Norm of the part that the policy alone would have kept and that
-    /// `max_bond_dim` discarded. Zero when the cap did not bind.
+    /// `max_bond_dim` discarded. Zero when the cap did not bind. At threshold
+    /// 0, this also counts round-off singular values.
     pub by_max_bond_dim: f64,
 }
 

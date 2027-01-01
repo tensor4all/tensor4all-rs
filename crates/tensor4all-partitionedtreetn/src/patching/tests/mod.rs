@@ -395,9 +395,14 @@ fn run_group(
         sum_engine: SumEngine::Binary,
         group_sum_limit_bytes: crate::DEFAULT_GROUP_SUM_LIMIT_BYTES,
     };
-    let result =
-        contract_group_project_first(group.pairs.clone(), &group.center, &contraction, &patching)
-            .unwrap();
+    let result = contract_group_project_first(
+        group.pairs.clone(),
+        &group.center,
+        &contraction,
+        &patching,
+        None,
+    )
+    .unwrap();
     (result, DISCARDED_GROUP_PROBES.with(|count| count.get()))
 }
 
@@ -715,7 +720,7 @@ fn adaptive_volume_sum_overflow_with_finite_patch_norms() {
     )
     .unwrap();
     let partition = PartitionedTreeTN::from_subdomains(vec![a, b]).unwrap();
-    let stats = patch_stats(&partition).unwrap();
+    let stats = patch_stats(&partition, false).unwrap();
     assert_eq!(stats.len(), 2);
     assert!(stats
         .iter()

@@ -28,17 +28,17 @@ use crate::partitioned_tree_tn::{
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{
     contraction_output_site_indices, ensure_center, sort_by_patch_order,
-    validate_contraction_options, PatchOrderKey, ScalarKind, SubDomainContractionOutcome,
-    SubDomainTreeTN,
+    validate_contraction_options, ScalarKind, SubDomainContractionOutcome, SubDomainTreeTN,
 };
-use report::record_patch;
-use tensor4all_core::{validate_svd_truncation_options, DynIndex, SvdTruncationPolicy};
-use tensor4all_treetn::{contraction::ContractionOptions, SumEngine, TruncationOptions};
+use report::{record_dropped_patch, record_patch, ReportSink};
+use tensor4all_core::{
+    validate_svd_truncation_options, DiscardedNorm, DynIndex, SvdTruncationPolicy,
+};
+use tensor4all_treetn::{
+    contraction::ContractionOptions, SumEngine, TruncationOptions, TruncationReport,
+};
 
 mod contraction_plan;
-
-/// Records of one closing truncation, in the order the patches were retained.
-type CapRecords<V> = Vec<(PatchOrderKey<V>, PatchCapRecord)>;
 
 #[derive(Debug)]
 struct PatchStats<V>
@@ -48,6 +48,9 @@ where
     subdomain: SubDomainTreeTN<V>,
     volume: f64,
     norm_squared: f64,
+    /// Unsquared norm, computed only on reporting paths to avoid
+    /// `norm_squared.sqrt()` underflow on tiny dropped or bondless patches.
+    norm: Option<f64>,
 }
 
 /// Strategy used to choose the next full site index for patch splitting.
@@ -215,8 +218,8 @@ pub struct PatchingOptions {
     ///
     /// A `NaryWithin` fallback to the add chain is not reported by these
     /// routines, and the [`PatchingReport`] of the `_with_report` variants
-    /// covers only the bond cap. To see which method a given sum takes,
-    /// measure it with
+    /// covers truncation and the bond cap, not the sum engine. To see which
+    /// method a given sum takes, measure it with
     /// [`TreeTN::exact_sum`](tensor4all_treetn::TreeTN::exact_sum) or
     /// [`PartitionedTreeTN::to_treetn_with`]. A reporting variant for the
     /// engine may be added when a caller needs it.
@@ -383,10 +386,16 @@ where
 /// the cap retains a larger bond dimension while one of the returned patch's
 /// bonds sits exactly at the cap, which is the case in which the split loop
 /// ran out of `patch_order` indices. A patch whose exact rank equals the cap,
-/// and one that the cutoff alone brought below it, are not reported. Reports
-/// are in canonical patch order and do not hold the discarded weight. Recording
-/// costs one extra truncation of each patch that keeps a bond exactly at the
-/// cap; the plain function pays nothing.
+/// and one that the cutoff alone brought below it, are not reported. Each
+/// [`PatchCapRecord`] also carries the Frobenius norm bound discarded by the
+/// closing truncation and the share forced by `options.max_bond_dim`, and
+/// [`PatchingReport::error_bound`] combines those with the round-off
+/// compressions of split projections and any patches dropped by the budget
+/// (counted with their whole norm and zero cap share). Reports are in canonical
+/// patch order. Recording costs one extra truncation of each patch that keeps a
+/// bond exactly at the cap; the discarded-norm numbers come from the sweep's
+/// own singular values and add no factorization. The plain function pays
+/// nothing.
 ///
 /// # Errors
 ///
@@ -433,9 +442,9 @@ pub fn add_with_patching_with_report<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let mut records = Vec::new();
-    let truncated = add_with_patching_inner(subdomains, center, options, Some(&mut records))?;
-    Ok((truncated, PatchingReport::new(records)))
+    let mut sink = ReportSink::default();
+    let truncated = add_with_patching_inner(subdomains, center, options, Some(&mut sink))?;
+    Ok((truncated, sink.finish_add()))
 }
 
 /// The body of [`add_with_patching_with_report`], with an optional sink for the
@@ -445,7 +454,7 @@ fn add_with_patching_inner<V>(
     subdomains: Vec<SubDomainTreeTN<V>>,
     center: &V,
     options: &PatchingOptions,
-    mut records: Option<&mut CapRecords<V>>,
+    mut sink: Option<&mut ReportSink<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -472,7 +481,8 @@ where
     // uses the per-factorization relative policy instead.
     let reference = match options.allocation {
         BudgetAllocation::Volume => {
-            let (_, total_volume, reference_norm_squared) = patch_stats_and_totals(&partitioned)?;
+            let (_, total_volume, reference_norm_squared) =
+                patch_stats_and_totals(&partitioned, false)?;
             Some((total_volume, reference_norm_squared))
         }
         BudgetAllocation::Norm => None,
@@ -482,10 +492,17 @@ where
     // budget-truncated form of a patch is only a split-decision probe; the
     // children of a split are projections of the exact patch. Truncation is
     // therefore applied once, to the final leaves.
-    let mut working = partitioned
-        .into_iter()
-        .map(|(_, subdomain)| subdomain)
-        .collect::<Vec<_>>();
+    // On the plain path (`sink` is `None`), `nodes` stays `None` and `working`
+    // and `next` remain plain `Vec<SubDomainTreeTN<V>>` with no extra vectors.
+    let (mut working, mut nodes): (Vec<SubDomainTreeTN<V>>, Option<Vec<usize>>) =
+        if let Some(sink) = sink.as_deref_mut() {
+            let mut ordered: Vec<_> = partitioned.into_iter().map(|(_, s)| s).collect();
+            ordered.sort_by(|left, right| left.patch_order_key().cmp(right.patch_order_key()));
+            let roots = ordered.iter().map(|_| sink.split_tree.add_root()).collect();
+            (ordered, Some(roots))
+        } else {
+            (partitioned.into_iter().map(|(_, s)| s).collect(), None)
+        };
 
     loop {
         if let Some((total_volume, reference_norm_squared)) = reference {
@@ -498,8 +515,12 @@ where
         }
 
         let mut next = Vec::new();
+        let mut next_nodes = nodes.as_ref().map(|_| Vec::new());
         let mut split_any = false;
+        let reporting = sink.is_some();
+        let mut node_iter = nodes.into_iter().flatten();
         for subdomain in working {
+            let node = node_iter.next();
             // A patch at or below its budget has no probe: it is never split
             // and stays in the result set, so the closing truncation still
             // derives every other leaf's budget from the whole input weight and
@@ -516,18 +537,36 @@ where
             };
             let Some(index) = index else {
                 next.push(subdomain);
+                if let (Some(next_nodes), Some(id)) = (next_nodes.as_mut(), node) {
+                    next_nodes.push(id);
+                }
                 continue;
             };
 
             split_any = true;
             for value in 0..index.dim {
-                if let Some(child) = project_if_present(&subdomain, &index, value, center)? {
+                if let Some((child, split_report)) =
+                    project_if_present_reporting(&subdomain, &index, value, center, reporting)?
+                {
+                    if let (Some(sink), Some(next_nodes), Some(parent)) =
+                        (sink.as_deref_mut(), next_nodes.as_mut(), node)
+                    {
+                        let (error, input_norm) = split_report.map_or((0.0, None), |report| {
+                            (report.error_bound().total, report.input_norm)
+                        });
+                        next_nodes.push(sink.split_tree.add_child(parent, error, input_norm));
+                    }
                     next.push(child);
                 }
             }
         }
 
         if !split_any {
+            if let (Some(sink), Some(leaf_nodes)) = (sink.as_deref_mut(), next_nodes) {
+                for (subdomain, id) in next.iter().zip(leaf_nodes) {
+                    sink.split_tree.set_leaf(id, subdomain.projector().clone());
+                }
+            }
             let partitioned = PartitionedTreeTN::from_subdomains(next)?;
             let truncated = truncate_adaptive_reporting(
                 &partitioned,
@@ -535,11 +574,12 @@ where
                 options.cutoff,
                 options.allocation,
                 options.max_bond_dim,
-                records.as_deref_mut(),
+                sink.as_deref_mut(),
             )?;
             return Ok(truncated);
         }
         working = next;
+        nodes = next_nodes;
     }
 }
 
@@ -685,10 +725,22 @@ where
 /// from one whose exact rank equals the cap. A patch is reported as
 /// cap-truncated when the same cutoff applied without the cap retains a larger
 /// bond dimension while one of the returned patch's bonds sits exactly at the
-/// cap; a patch whose exact rank equals the cap is not reported. The records do
-/// not hold the discarded weight.
+/// cap; a patch whose exact rank equals the cap is not reported.
+///
+/// Each [`PatchCapRecord`] also carries the Frobenius norm bound discarded by
+/// the post-sum group truncation (when formed from a group sum) and the closing
+/// truncation, with the share forced by the bond cap. Dropped patches appear in
+/// [`PatchingReport::dropped_patches`] with their whole norm and zero cap
+/// share. The report does **not** include error from the pairwise contractions
+/// (`contract_options.method`, such as zip-up truncation, variational fit
+/// approximation, or randomized sketch error) or from operand projection
+/// compression when a group splits, so [`PatchingReport::error_bound`] is not a
+/// bound on the total error against the exact contraction when those stages
+/// approximate.
+///
 /// Recording costs one extra truncation of each patch that keeps a bond
-/// exactly at the cap; the plain function pays nothing.
+/// exactly at the cap; the discarded-norm numbers come from the sweeps' own
+/// singular values and add no factorization. The plain function pays nothing.
 ///
 /// # Errors
 ///
@@ -743,7 +795,7 @@ pub fn contract_adaptive_with_report<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let mut records = Vec::new();
+    let mut sink = ReportSink::default();
     let truncated = contract_adaptive_with_selection(
         left,
         right,
@@ -751,9 +803,9 @@ where
         contract_options,
         patching_options,
         None,
-        Some(&mut records),
+        Some(&mut sink),
     )?;
-    Ok((truncated, PatchingReport::new(records)))
+    Ok((truncated, sink.finish_contract()))
 }
 
 /// Contract two partitions and adaptively truncate the output, forming only
@@ -894,7 +946,7 @@ fn contract_adaptive_with_selection<V>(
     contract_options: &ContractionOptions,
     patching_options: &PatchingOptions,
     wanted: Option<&FxHashSet<Projector>>,
-    records: Option<&mut CapRecords<V>>,
+    mut sink: Option<&mut ReportSink<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -920,6 +972,7 @@ where
             center,
             contract_options,
             patching_options,
+            sink.as_deref_mut().map(|sink| &mut sink.group_truncations),
         )?);
     }
     let contracted = PartitionedTreeTN::from_subdomains(subdomains)?;
@@ -929,7 +982,7 @@ where
         patching_options.cutoff,
         patching_options.allocation,
         patching_options.max_bond_dim,
-        records,
+        sink,
     )?;
     Ok(truncated)
 }
@@ -939,6 +992,7 @@ fn contract_group_project_first<V>(
     center: &V,
     contract_options: &ContractionOptions,
     patching_options: &PatchingOptions,
+    mut group_truncations: Option<&mut FxHashMap<Projector, (DiscardedNorm, Option<f64>)>>,
 ) -> Result<Vec<SubDomainTreeTN<V>>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -994,6 +1048,7 @@ where
                         center,
                         contract_options,
                         patching_options,
+                        group_truncations,
                     );
                 }
                 Some(SubDomainContractionOutcome::Completed(contribution)) => Some(contribution),
@@ -1022,6 +1077,7 @@ where
                         center,
                         contract_options,
                         patching_options,
+                        group_truncations,
                     );
                 }
             }
@@ -1045,9 +1101,28 @@ where
         "contract_adaptive",
     )?;
     let truncation = truncation_options_from_contract(contract_options);
-    probe.truncate(center, truncation)?;
+    let group_report = if group_truncations.is_some() {
+        Some(probe.truncate_with_report(center, truncation)?)
+    } else {
+        probe.truncate(center, truncation)?;
+        None
+    };
+
+    let record_group = |map: &mut FxHashMap<Projector, (DiscardedNorm, Option<f64>)>,
+                        probe: &SubDomainTreeTN<V>,
+                        report: Option<TruncationReport<V>>| {
+        if let Some(report) = report {
+            map.insert(
+                probe.projector().clone(),
+                (report.error_bound(), report.input_norm),
+            );
+        }
+    };
 
     let Some(cap) = patching_options.max_bond_dim else {
+        if let Some(map) = group_truncations.as_deref_mut() {
+            record_group(map, &probe, group_report);
+        }
         return Ok(vec![probe]);
     };
     let saturated = probe.max_bond_dim() >= cap
@@ -1055,15 +1130,28 @@ where
             .iter()
             .any(|contribution| contribution.max_bond_dim() >= cap);
     if !saturated {
+        if let Some(map) = group_truncations.as_deref_mut() {
+            record_group(map, &probe, group_report);
+        }
         return Ok(vec![probe]);
     }
     let probe = with_split_budget(probe, patching_options.cutoff, patching_options.allocation)?;
     let Some(index) = choose_split_index(&probe, center, patching_options)? else {
+        if let Some(map) = group_truncations.as_deref_mut() {
+            record_group(map, &probe, group_report);
+        }
         return Ok(vec![probe]);
     };
     #[cfg(test)]
     DISCARDED_GROUP_PROBES.with(|count| count.set(count.get() + 1));
-    split_group_project_first(&pairs, &index, center, contract_options, patching_options)
+    split_group_project_first(
+        &pairs,
+        &index,
+        center,
+        contract_options,
+        patching_options,
+        group_truncations,
+    )
 }
 
 /// Attach the inherited per-patch budget a split decision needs, if the
@@ -1117,6 +1205,7 @@ fn split_group_project_first<V>(
     center: &V,
     contract_options: &ContractionOptions,
     patching_options: &PatchingOptions,
+    mut group_truncations: Option<&mut FxHashMap<Projector, (DiscardedNorm, Option<f64>)>>,
 ) -> Result<Vec<SubDomainTreeTN<V>>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1153,6 +1242,7 @@ where
             center,
             contract_options,
             patching_options,
+            group_truncations.as_deref_mut(),
         )?);
     }
     Ok(children)
@@ -1167,12 +1257,27 @@ fn project_if_present<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    Ok(project_if_present_reporting(subdomain, index, value, center, false)?.map(|(p, _)| p))
+}
+
+type ProjectedSubdomain<V> = (SubDomainTreeTN<V>, Option<TruncationReport<V>>);
+
+fn project_if_present_reporting<V>(
+    subdomain: &SubDomainTreeTN<V>,
+    index: &tensor4all_core::DynIndex,
+    value: usize,
+    center: &V,
+    reporting: bool,
+) -> Result<Option<ProjectedSubdomain<V>>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     if !subdomain
         .all_indices()
         .iter()
         .any(|candidate| candidate == index)
     {
-        return Ok(Some(subdomain.clone()));
+        return Ok(Some((subdomain.clone(), None)));
     }
     let Some(mut projected) =
         subdomain.project(&Projector::from_pairs([(index.clone(), value)])?)?
@@ -1183,11 +1288,14 @@ where
         * projected
             .scalar_kind()?
             .map_or(f64::EPSILON, ScalarKind::epsilon);
-    projected.truncate(
-        center,
-        TruncationOptions::new().with_svd_policy(SvdTruncationPolicy::new(threshold)),
-    )?;
-    Ok(Some(projected))
+    let options = TruncationOptions::new().with_svd_policy(SvdTruncationPolicy::new(threshold));
+    let report = if reporting {
+        Some(projected.truncate_with_report(center, options)?)
+    } else {
+        projected.truncate(center, options)?;
+        None
+    };
+    Ok(Some((projected, report)))
 }
 
 fn truncation_options_from_contract(options: &ContractionOptions) -> TruncationOptions {
@@ -1569,7 +1677,7 @@ where
         TruncationPrep::Ready { coverage } => coverage,
     };
 
-    let stats = patch_stats(partitioned)?;
+    let stats = patch_stats(partitioned, false)?;
     let piece_volume = checked_finite_sum(stats.iter().map(|stat| stat.volume))?;
     if total_volume < piece_volume {
         return Err(PartitionedTreeTNError::InvalidOptions {
@@ -1603,7 +1711,7 @@ fn truncate_adaptive_reporting<V>(
     cutoff: f64,
     allocation: BudgetAllocation,
     max_bond_dim: Option<usize>,
-    records: Option<&mut CapRecords<V>>,
+    sink: Option<&mut ReportSink<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1625,10 +1733,10 @@ where
 
     let truncated = match allocation {
         BudgetAllocation::Volume => {
-            truncate_adaptive_volume(partitioned, center, cutoff, max_bond_dim, records)?
+            truncate_adaptive_volume(partitioned, center, cutoff, max_bond_dim, sink)?
         }
         BudgetAllocation::Norm => {
-            truncate_adaptive_norm(partitioned, center, cutoff, max_bond_dim, records)?
+            truncate_adaptive_norm(partitioned, center, cutoff, max_bond_dim, sink)?
         }
     };
     Ok(truncated
@@ -1675,7 +1783,7 @@ fn truncate_adaptive_volume_grouped<V>(
     center: &V,
     cutoff: f64,
     max_bond_dim: Option<usize>,
-    mut records: Option<&mut CapRecords<V>>,
+    mut sink: Option<&mut ReportSink<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1688,14 +1796,12 @@ where
                 continue;
             };
             let volume = subdomain_volume(subdomain)?;
-            let norm_squared = subdomain.norm_squared()?;
-            if !norm_squared.is_finite() {
-                return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
-            }
+            let (norm_squared, norm) = norm_and_squared(subdomain, sink.is_some())?;
             stats.push(PatchStats {
                 subdomain: subdomain.clone(),
                 volume,
                 norm_squared,
+                norm,
             });
         }
         let group_items: Vec<(f64, f64)> = stats
@@ -1706,6 +1812,11 @@ where
 
         for (stat, budget) in stats.into_iter().zip(budgets) {
             let Some(local_cutoff_squared) = budget else {
+                if let Some(sink) = sink.as_deref_mut() {
+                    let norm = stat.norm.unwrap_or_else(|| stat.norm_squared.sqrt());
+                    sink.dropped
+                        .push(record_dropped_patch(&stat.subdomain, norm));
+                }
                 continue;
             };
             let subdomain = truncate_patch_and_record(
@@ -1713,7 +1824,9 @@ where
                 center,
                 PatchThreshold::AbsoluteSquared(local_cutoff_squared),
                 max_bond_dim,
-                records.as_deref_mut(),
+                stat.norm_squared,
+                stat.norm,
+                sink.as_deref_mut(),
             )?;
             retained.push(subdomain.with_budget_squared(local_cutoff_squared)?);
         }
@@ -1727,12 +1840,13 @@ fn truncate_adaptive_volume<V>(
     center: &V,
     cutoff: f64,
     max_bond_dim: Option<usize>,
-    records: Option<&mut CapRecords<V>>,
+    sink: Option<&mut ReportSink<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let (stats, total_volume, total_norm_squared) = patch_stats_and_totals(partitioned)?;
+    let (stats, total_volume, total_norm_squared) =
+        patch_stats_and_totals(partitioned, sink.is_some())?;
     truncate_adaptive_volume_with_stats(
         stats,
         center,
@@ -1740,7 +1854,7 @@ where
         total_norm_squared,
         total_volume,
         max_bond_dim,
-        records,
+        sink,
     )
 }
 
@@ -1751,7 +1865,7 @@ fn truncate_adaptive_volume_with_stats<V>(
     reference_norm_squared: f64,
     total_volume: f64,
     max_bond_dim: Option<usize>,
-    mut records: Option<&mut CapRecords<V>>,
+    mut sink: Option<&mut ReportSink<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1772,6 +1886,11 @@ where
             return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
         }
         if stat.norm_squared <= local_cutoff_squared {
+            if let Some(sink) = sink.as_deref_mut() {
+                let norm = stat.norm.unwrap_or_else(|| stat.norm_squared.sqrt());
+                sink.dropped
+                    .push(record_dropped_patch(&stat.subdomain, norm));
+            }
             continue;
         }
 
@@ -1780,7 +1899,9 @@ where
             center,
             PatchThreshold::AbsoluteSquared(local_cutoff_squared),
             max_bond_dim,
-            records.as_deref_mut(),
+            stat.norm_squared,
+            stat.norm,
+            sink.as_deref_mut(),
         )?;
         retained.push(subdomain.with_budget_squared(local_cutoff_squared)?);
     }
@@ -1797,7 +1918,7 @@ fn truncate_adaptive_norm<V>(
     center: &V,
     cutoff: f64,
     max_bond_dim: Option<usize>,
-    mut records: Option<&mut CapRecords<V>>,
+    mut sink: Option<&mut ReportSink<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1805,15 +1926,15 @@ where
     let mut retained = Vec::with_capacity(partitioned.len());
     for subdomain in partitioned.values() {
         let subdomain = subdomain.clone();
-        if !subdomain.norm_squared()?.is_finite() {
-            return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
-        }
+        let (norm_squared, norm) = norm_and_squared(&subdomain, sink.is_some())?;
         let subdomain = truncate_patch_and_record(
             subdomain,
             center,
             PatchThreshold::RelativeSquared(cutoff),
             max_bond_dim,
-            records.as_deref_mut(),
+            norm_squared,
+            norm,
+            sink.as_deref_mut(),
         )?;
         retained.push(subdomain.without_budget_squared());
     }
@@ -1821,30 +1942,39 @@ where
     PartitionedTreeTN::from_subdomains(retained)
 }
 
-/// Truncate one patch, and record whether the cap set one of its ranks.
+/// Truncate one patch, and record whether the cap set one of its ranks and the
+/// Frobenius norm bound discarded by the sweep.
 ///
 /// Recording costs one further truncation of the same patch, with the same
 /// threshold and no cap, and only for a patch that keeps a bond exactly at the
 /// cap: a patch below the cap cannot have been capped, and a patch without
-/// bonds has nothing to cap.
+/// bonds has nothing to cap. The discarded-norm numbers come from the sweep's
+/// own singular values and add no factorization.
 fn truncate_patch_and_record<V>(
     subdomain: SubDomainTreeTN<V>,
     center: &V,
     threshold: PatchThreshold,
     max_bond_dim: Option<usize>,
-    records: Option<&mut CapRecords<V>>,
+    norm_squared: f64,
+    norm: Option<f64>,
+    sink: Option<&mut ReportSink<V>>,
 ) -> Result<SubDomainTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let Some(records) = records else {
+    let Some(sink) = sink else {
         let mut subdomain = subdomain;
         truncate_subdomain_with_threshold(&mut subdomain, center, threshold, max_bond_dim)?;
         return Ok(subdomain);
     };
 
     let mut truncated = subdomain.clone();
-    truncate_subdomain_with_threshold(&mut truncated, center, threshold, max_bond_dim)?;
+    let report = truncate_subdomain_with_threshold_with_report(
+        &mut truncated,
+        center,
+        threshold,
+        max_bond_dim,
+    )?;
     let cap_truncated = match max_bond_dim {
         Some(cap) if truncated.data().link_dims().contains(&cap) => {
             let mut uncapped = subdomain;
@@ -1853,7 +1983,16 @@ where
         }
         _ => false,
     };
-    records.push(record_patch(&truncated, cap_truncated));
+    let input_norm = report
+        .input_norm
+        .or(norm)
+        .unwrap_or_else(|| norm_squared.sqrt());
+    sink.records.push(record_patch(
+        &truncated,
+        cap_truncated,
+        input_norm,
+        report.error_bound(),
+    ));
     Ok(truncated)
 }
 
@@ -2113,7 +2252,31 @@ where
         })
 }
 
-fn patch_stats<V>(partitioned: &PartitionedTreeTN<V>) -> Result<Vec<PatchStats<V>>>
+/// Compute `(norm_squared, optional_unsquared_norm)` for one patch.
+///
+/// `SubDomainTreeTN::norm_squared` squares the result of `norm()`, so on the
+/// reporting path we call `norm()` once and keep the unsquared value to avoid
+/// underflow to `0.0` for tiny dropped or bondless patches.
+fn norm_and_squared<V>(
+    subdomain: &SubDomainTreeTN<V>,
+    reporting: bool,
+) -> Result<(f64, Option<f64>)>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let (norm_squared, norm) = if reporting {
+        let norm = subdomain.norm()?;
+        (norm * norm, Some(norm))
+    } else {
+        (subdomain.norm_squared()?, None)
+    };
+    if !norm_squared.is_finite() {
+        return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+    }
+    Ok((norm_squared, norm))
+}
+
+fn patch_stats<V>(partitioned: &PartitionedTreeTN<V>, reporting: bool) -> Result<Vec<PatchStats<V>>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
@@ -2126,14 +2289,12 @@ where
     );
     for subdomain in patches {
         let volume = subdomain_volume(subdomain)?;
-        let norm_squared = subdomain.norm_squared()?;
-        if !norm_squared.is_finite() {
-            return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
-        }
+        let (norm_squared, norm) = norm_and_squared(subdomain, reporting)?;
         stats.push(PatchStats {
             subdomain: subdomain.clone(),
             volume,
             norm_squared,
+            norm,
         });
     }
     Ok(stats)
@@ -2141,11 +2302,12 @@ where
 
 fn patch_stats_and_totals<V>(
     partitioned: &PartitionedTreeTN<V>,
+    reporting: bool,
 ) -> Result<(Vec<PatchStats<V>>, f64, f64)>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let stats = patch_stats(partitioned)?;
+    let stats = patch_stats(partitioned, reporting)?;
     let total_volume = checked_finite_sum(stats.iter().map(|stat| stat.volume))?;
     let total_norm_squared = checked_finite_sum(stats.iter().map(|stat| stat.norm_squared))?;
     Ok((stats, total_volume, total_norm_squared))
@@ -2260,6 +2422,27 @@ fn truncate_subdomain_with_threshold<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    let options = validated_threshold_options(threshold, max_bond_dim)?;
+    subdomain.truncate(center, options)
+}
+
+fn truncate_subdomain_with_threshold_with_report<V>(
+    subdomain: &mut SubDomainTreeTN<V>,
+    center: &V,
+    threshold: PatchThreshold,
+    max_bond_dim: Option<usize>,
+) -> Result<TruncationReport<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let options = validated_threshold_options(threshold, max_bond_dim)?;
+    subdomain.truncate_with_report(center, options)
+}
+
+fn validated_threshold_options(
+    threshold: PatchThreshold,
+    max_bond_dim: Option<usize>,
+) -> Result<TruncationOptions> {
     let cutoff = threshold.threshold();
     if !cutoff.is_finite() || cutoff < 0.0 {
         return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
@@ -2278,7 +2461,7 @@ where
     if let Some(max_bond_dim) = max_bond_dim {
         options = options.with_max_bond_dim(max_bond_dim);
     }
-    subdomain.truncate(center, options)
+    Ok(options)
 }
 
 fn choose_split_index<V>(

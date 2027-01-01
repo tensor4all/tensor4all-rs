@@ -19,6 +19,10 @@ pub struct PatchTruncation<V> {
     /// Projector of the patch.
     pub projector: Projector,
     /// Frobenius norm of the patch before the truncation.
+    ///
+    /// Taken from [`TruncationReport::input_norm`] when the patch is swept, and
+    /// from the unsquared `norm()` for a dropped or bondless patch, so tiny
+    /// patches whose squared norm underflows keep their representable norm.
     pub input_norm: f64,
     /// Report of the patch's truncation sweep. `None` when the whole patch fell
     /// below its budget and was dropped.

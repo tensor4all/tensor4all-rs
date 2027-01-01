@@ -285,6 +285,38 @@ fn the_bound_holds_on_random_networks_and_the_network_is_unchanged() {
     assert_random_networks_obey_the_bound::<Complex64>();
 }
 
+/// On a tree swept from its middle, return visits and branches act on
+/// overlapping parts, so the root of the sum of squares of the step losses is
+/// not an upper bound on the Frobenius error. The plain sum is one.
+#[test]
+fn root_sum_of_squares_is_not_an_upper_bound() {
+    const CHAIN: [(usize, usize); 4] = [(0, 1), (1, 2), (2, 3), (3, 4)];
+    let mut rng = ChaCha8Rng::seed_from_u64(1015);
+    let sites: Vec<_> = fixed_indices(0, 5, 3)
+        .into_iter()
+        .map(|i| vec![i])
+        .collect();
+    let exact = network::<f64>(&sites, &CHAIN, &mut rng);
+    let (truncated, report) = exact
+        .clone()
+        .truncate_with_report([2], options(0.0, Some(1)))
+        .unwrap();
+
+    let error = distance(&exact, &truncated);
+    let rss = root_sum_of_squares(&report);
+    let sum = report.error_bound().total;
+    assert!(
+        error > rss,
+        "expected error ({error}) > RSS ({rss}), ratio = {}",
+        error / rss
+    );
+    assert!(
+        sum >= error,
+        "expected sum ({sum}) >= error ({error}), ratio = {}",
+        error / sum
+    );
+}
+
 /// Node 0 has no site, so its SVD runs on singleton boundary axes.
 #[test]
 fn a_site_free_leaf_is_reported_without_a_loss() {

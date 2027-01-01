@@ -998,7 +998,10 @@ fn truncate_adaptive_volume_with<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    // Phase 1: compute per-patch volume and norm_squared on lanes.
+    // Phase 1: compute per-patch volume and norm_squared on lanes. On the
+    // reporting path, call `norm_on_session` once and square it so dropped or
+    // bondless tiny patches keep their unsquared norm without extra work.
+    let reporting = truncations.is_some();
     let norm_results = runner.run_lpt(
         groups,
         |keys| {
@@ -1012,33 +1015,41 @@ where
             })
         },
         |keys, session| {
-            let mut group_stats: Vec<(Projector, f64, f64)> = Vec::with_capacity(keys.len());
+            let mut group_stats: Vec<(Projector, f64, f64, Option<f64>)> =
+                Vec::with_capacity(keys.len());
             for projector in keys {
                 let Some(subdomain) = partitioned.data.get(&projector) else {
                     continue;
                 };
                 let volume = subdomain_volume(subdomain)?;
                 let mut data = subdomain.data().clone();
-                let norm_squared = data
-                    .norm_squared_on_session(session)
-                    .map_err(PartitionedTreeTNError::from)?;
+                let (norm_squared, norm) = if reporting {
+                    let norm = data
+                        .norm_on_session(session)
+                        .map_err(PartitionedTreeTNError::from)?;
+                    (norm * norm, Some(norm))
+                } else {
+                    let norm_squared = data
+                        .norm_squared_on_session(session)
+                        .map_err(PartitionedTreeTNError::from)?;
+                    (norm_squared, None)
+                };
                 if !norm_squared.is_finite() {
                     return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
                 }
-                group_stats.push((projector, volume, norm_squared));
+                group_stats.push((projector, volume, norm_squared, norm));
             }
             Ok(group_stats)
         },
     )?;
-    let grouped_stats: Vec<Vec<(Projector, f64, f64)>> =
-        norm_results.into_iter().collect::<Result<Vec<_>>>()?;
+    let grouped_stats: Vec<Vec<_>> = norm_results.into_iter().collect::<Result<Vec<_>>>()?;
     if let Some(truncations) = truncations.as_deref_mut() {
-        for (projector, _, norm_squared) in grouped_stats.iter().flatten() {
+        for (projector, _, norm_squared, norm) in grouped_stats.iter().flatten() {
             truncations.insert(
                 projector.clone(),
                 PatchTruncation {
                     projector: projector.clone(),
-                    input_norm: norm_squared.sqrt(),
+                    input_norm: norm.unwrap_or_else(|| norm_squared.sqrt()),
                     truncation: None,
                 },
             );
@@ -1048,7 +1059,7 @@ where
     let work_groups: Vec<Vec<(Projector, f64)>> = if let Some(budget_groups) = budget_groups {
         let stats_by_projector: FxHashMap<&Projector, (f64, f64)> = grouped_stats
             .iter()
-            .flat_map(|group| group.iter().map(|(p, v, ns)| (p, (*v, *ns))))
+            .flat_map(|group| group.iter().map(|(p, v, ns, _)| (p, (*v, *ns))))
             .collect();
         let mut retained_budgets: FxHashMap<Projector, f64> =
             FxHashMap::with_capacity_and_hasher(stats_by_projector.len(), Default::default());
@@ -1072,7 +1083,7 @@ where
         let mut work_groups: Vec<Vec<(Projector, f64)>> = Vec::with_capacity(grouped_stats.len());
         for group in grouped_stats {
             let mut retained: Vec<(Projector, f64)> = Vec::with_capacity(group.len());
-            for (projector, _, _) in group {
+            for (projector, _, _, _) in group {
                 if let Some(local_cutoff_squared) = retained_budgets.remove(&projector) {
                     retained.push((projector, local_cutoff_squared));
                 }
@@ -1090,7 +1101,7 @@ where
                 // `item_sites` grouping, or `DynIndex` allocation IDs.
                 let mut flat_stats: Vec<(&Projector, f64, f64)> = grouped_stats
                     .iter()
-                    .flat_map(|group| group.iter().map(|(p, v, ns)| (p, *v, *ns)))
+                    .flat_map(|group| group.iter().map(|(p, v, ns, _)| (p, *v, *ns)))
                     .collect();
                 flat_stats.sort_by_key(|(p, _, _)| patch_logical_key(p, site_positions));
 
@@ -1111,7 +1122,7 @@ where
                 // grouping, or `DynIndex` allocation IDs.
                 let mut flat_stats: Vec<(&Projector, f64, f64)> = grouped_stats
                     .iter()
-                    .flat_map(|group| group.iter().map(|(p, v, ns)| (p, *v, *ns)))
+                    .flat_map(|group| group.iter().map(|(p, v, ns, _)| (p, *v, *ns)))
                     .collect();
                 flat_stats.sort_by_key(|(p, _, _)| patch_logical_key(p, site_positions));
 
@@ -1134,7 +1145,7 @@ where
         let mut work_groups: Vec<Vec<(Projector, f64)>> = Vec::with_capacity(grouped_stats.len());
         for group in grouped_stats {
             let mut retained: Vec<(Projector, f64)> = Vec::with_capacity(group.len());
-            for (projector, volume, norm_squared) in group {
+            for (projector, volume, norm_squared, _) in group {
                 let local_cutoff_squared = global_cutoff_squared * (volume / total_volume);
                 if !local_cutoff_squared.is_finite() {
                     return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
@@ -1198,6 +1209,9 @@ where
             .as_deref_mut()
             .and_then(|truncations| truncations.get_mut(&projector))
         {
+            if let Some(input_norm) = report.as_ref().and_then(|report| report.input_norm) {
+                record.input_norm = input_norm;
+            }
             record.truncation = report;
         }
         data.insert(projector, patch);
@@ -1242,22 +1256,31 @@ where
             })
         },
         |keys, session| {
-            let mut results: Vec<(TruncatedPatch<V>, f64)> = Vec::with_capacity(keys.len());
+            let mut results: Vec<(TruncatedPatch<V>, f64, Option<f64>)> =
+                Vec::with_capacity(keys.len());
             for projector in keys {
                 let Some(subdomain) = partitioned.data.get(&projector) else {
                     continue;
                 };
                 let mut patch = subdomain.clone();
                 let mut data = patch.data().clone();
-                let norm_squared = data
-                    .norm_squared_on_session(session)
-                    .map_err(PartitionedTreeTNError::from)?;
+                let (norm_squared, norm) = if reporting {
+                    let norm = data
+                        .norm_on_session(session)
+                        .map_err(PartitionedTreeTNError::from)?;
+                    (norm * norm, Some(norm))
+                } else {
+                    let norm_squared = data
+                        .norm_squared_on_session(session)
+                        .map_err(PartitionedTreeTNError::from)?;
+                    (norm_squared, None)
+                };
                 if !norm_squared.is_finite() {
                     return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
                 }
                 let report = truncate_patch(&mut patch, center, options, reporting, session)?;
                 let truncated = (projector, patch.without_budget_squared(), report);
-                results.push((truncated, norm_squared));
+                results.push((truncated, norm_squared, norm));
             }
             Ok(results)
         },
@@ -1265,13 +1288,18 @@ where
     let results = outcome.into_iter().collect::<Result<Vec<_>>>()?;
 
     let mut data = FxHashMap::with_capacity_and_hasher(partitioned.data.len(), Default::default());
-    for ((projector, patch, report), norm_squared) in results.into_iter().flatten() {
+    for ((projector, patch, report), norm_squared, norm) in results.into_iter().flatten() {
         if let Some(truncations) = truncations.as_deref_mut() {
+            let input_norm = report
+                .as_ref()
+                .and_then(|report| report.input_norm)
+                .or(norm)
+                .unwrap_or_else(|| norm_squared.sqrt());
             truncations.insert(
                 projector.clone(),
                 PatchTruncation {
                     projector: projector.clone(),
-                    input_norm: norm_squared.sqrt(),
+                    input_norm,
                     truncation: report,
                 },
             );

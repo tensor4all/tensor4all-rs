@@ -23,11 +23,28 @@
 - **A patch with implicit-identity nodes refuses a report.** Its norm depends on
   site dimensions that the patch does not store.
 
+- **Patching reports reuse `DiscardedNorm` without changing signatures.**
+  `PatchCapRecord` and `PatchingReport` are already `#[non_exhaustive]` and not
+  generic over node names `V`, so the discarded norm (`DiscardedNorm`),
+  `input_norm`, `dropped_patches`, `error_bound()`, and `relative_error_bound()`
+  are added directly without breaking existing callers or introducing a new
+  public type.
+- **Split-projection errors in `add_with_patching_with_report` combine over the
+  split tree.** Each `project_if_present` step runs a `64 * epsilon` round-off
+  compression on a disjoint child. Recording that bound in a private split tree
+  (triangle inequality along ancestor edges, `hypot` across disjoint children)
+  gives a true upper bound without inflating individual leaf records.
+- **`contract_adaptive_with_report` documents its uncovered stages.** Group
+  post-sum truncations are added to the closing truncation by the triangle
+  inequality, and dropped patches count with their whole norm (plus any group
+  truncation bound) and zero cap share. Pairwise contraction error (fit,
+  randomized sketch, truncating zip-up) and operand projection compression
+  during group splits are not covered yet, and the docs say so explicitly.
+
 ## Verification conclusions and constraints
 
 - The tests compare every step with known singular values, and the bound with the
   dense distance, for chains and branching trees, real and complex.
 - Not covered yet: the process-global `truncate_adaptive*` functions,
-  `truncate_in`, the zip-up and fit contractions, `compress_chain_on_session`, and
-  the reports of `add_with_patching_with_report` and
-  `contract_adaptive_with_report`.
+  `truncate_adaptive_with_reference_on_lanes`, `truncate_in`, the zip-up and fit
+  contractions, and `compress_chain_on_session`.
