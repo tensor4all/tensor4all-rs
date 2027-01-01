@@ -164,40 +164,74 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MODULE.audit_affinities(proc, {0, 1}, {2})
 
-    def test_step_daemons_of_this_slurm_job_are_accepted_and_marked(self):
-        def audit(job="77", uid="0", command=b"slurmstepd: [77.batch]\0", cgroup="0::/system.slice/x\n"):
-            with tempfile.TemporaryDirectory() as directory, \
-                    patch.dict(os.environ, {"SLURM_JOB_ID": job} if job else {}):
-                if not job:
-                    os.environ.pop("SLURM_JOB_ID", None)
+    def test_node_processes_are_accepted_by_their_real_user_and_marked(self):
+        def audit(uid="0", runner=1000, cpus="0-2"):
+            with tempfile.TemporaryDirectory() as directory, patch.object(MODULE.os, "getuid", return_value=runner):
                 folder = Path(directory) / "100"
                 for tid in (100, 101):
                     (folder / "task" / str(tid)).mkdir(parents=True)
-                    (folder / "task" / str(tid) / "status").write_text("Cpus_allowed_list:\t0-2\n")
-                (folder / "cmdline").write_bytes(command)
-                (folder / "status").write_text(f"Name:\tx\nUid:\t{uid}\t1000\t0\t0\n")
-                (folder / "cgroup").write_text(cgroup)
+                    (folder / "task" / str(tid) / "status").write_text(
+                        f"Name:\tx\nUid:\t{uid}\t0\t0\t0\nCpus_allowed_list:\t{cpus}\n")
+                (folder / "cmdline").write_bytes(b"slurmstepd: [77.batch]\0")
+                # Fields 14, 15 and 22 of /proc/<pid>/stat: user, system and start time.
+                (folder / "stat").write_text("100 (a (b) c) S 1 1 1 0 0 0 0 0 0 0 250 50 0 0 20 0 1 0 4321 0 0\n")
                 failures = []
                 return MODULE.audit_affinities(Path(directory), {0, 1}, {2}, failures=failures), failures
 
-        in_job = "0::/system.slice/slurmstepd.scope/job_77/step_batch/slurm\n"
-        for options in ({}, dict(command=b"slurmstepd: [77.0]"), dict(command=b"slurmstepd: [77.extern]\0\0"),
-                        dict(command=b"/usr/sbin/slurmstepd\0", cgroup=in_job)):
-            with self.subTest(options=options):
-                tasks, failures = audit(**options)
-                self.assertEqual(failures, [])
-                self.assertEqual([task.get("slurm_job") for task in tasks], ["77", "77"])
-                compact = MODULE.compact_affinity_audit(tasks, 999, 2, {2})
-                self.assertEqual((compact["slurm_protected_thread_count"], compact["other_protected_thread_count"]), (2, 0))
-        for options in (dict(job=None), dict(job="78"), dict(job="7"), dict(uid="1000"), dict(command=b"agent\0"),
-                        dict(command=b"slurmstepd-fake\0", cgroup=in_job), dict(command=b"slurmctld\0", cgroup=in_job),
-                        dict(command=b"slurmstepd: [78.batch]\0", cgroup=in_job),
-                        dict(command=b"/usr/sbin/slurmstepd\0"),
-                        dict(command=b"/usr/sbin/slurmstepd\0", cgroup=in_job.replace("job_77", "job_770"))):
+        tasks, failures = audit()
+        self.assertEqual(failures, [])
+        ticks = os.sysconf("SC_CLK_TCK")
+        usage = dict(name="a (b) c", start_ticks=4321, cpu_seconds=300 / ticks)
+        self.assertEqual([task["node_process"] for task in tasks], [usage, usage])
+        self.assertEqual(MODULE.node_processes(tasks),
+                         [usage | dict(pid=100, executable="slurmstepd: [77.batch]", affinity=[0, 1, 2])])
+        compact = MODULE.compact_affinity_audit(tasks, 999, 2, {2})
+        self.assertEqual((compact["node_protected_thread_count"], compact["other_protected_thread_count"]), (2, 0))
+        # Another user, a setuid program of that user (real user 1000), and a runner that is root itself.
+        for options in (dict(uid="1000"), dict(runner=0)):
             with self.subTest(options=options):
                 tasks, failures = audit(**options)
                 self.assertEqual(len(failures), 2)
-                self.assertFalse(any("slurm_job" in task for task in tasks))
+                self.assertEqual(MODULE.node_processes(tasks), [])
+        # A root process that stays off the protected CPUs is not of interest.
+        tasks, failures = audit(cpus="0-1")
+        self.assertEqual((failures, MODULE.node_processes(tasks)), ([], []))
+
+    def test_node_processes_are_limited_over_the_run(self):
+        def process(seconds, pid=50, start=7):
+            return dict(pid=pid, name="service", executable="/usr/sbin/service", affinity=[0, 2],
+                        start_ticks=start, cpu_seconds=seconds)
+
+        def usage(end, load, start=(), records=(), wall=1000.0):
+            protocol = MODULE.make_protocol() | {"host": dict(
+                protected_cpus=[2, 3], clock_ticks_per_second=100,
+                run_start=dict(monotonic=5.0, node_processes=list(start), busy_seconds={"2": 10.0, "3": 1.0}))}
+            completion = dict(run_end=dict(monotonic=5.0 + wall, node_processes=list(end),
+                                           busy_seconds={"2": 10.0 + load, "3": 1.0}))
+            return MODULE.node_process_usage(protocol, records, completion)
+
+        worker = dict(user_seconds=500.0, system_seconds=100.0)
+        # 1 % of 1000 s is 10 s. Time before the run does not count, and time spent
+        # elsewhere does not either: the protected CPUs bound it by their own load.
+        for used, other, accepted in ((9.0, 50.0, True), (11.0, 50.0, False), (400.0, 9.0, True), (400.0, 11.0, False)):
+            with self.subTest(used=used, other=other):
+                rows, failures = usage([process(70.0 + used)], 600.0 + other, [process(70.0)], [worker])
+                self.assertEqual(not failures, accepted)
+                self.assertAlmostEqual(rows[0]["run_cpu_seconds"], used)
+                self.assertAlmostEqual(rows[0]["protected_cpu_seconds_bound"], min(used, other))
+                self.assertEqual((rows[0]["name"], rows[0]["affinity"]), ("service", [0, 2]))
+        # Processes that ended before the run did, seen during a sample or around it.
+        marked = dict(pid=61, tid=61, executable="x", affinity=[2], node_process=dict(name="x", start_ticks=9, cpu_seconds=12.0))
+        for record in (dict(node_processes=[process(12.0)]), dict(affinity_audit_before=[marked]),
+                       dict(affinity_audit_after=[marked])):
+            with self.subTest(record=record):
+                self.assertEqual(len(usage([], 650.0, [], [worker | record])[1]), 1)
+        # A reused PID is another process.
+        rows, _ = usage([process(3.0, start=8)], 650.0, [process(70.0)], [worker])
+        self.assertEqual([row["run_cpu_seconds"] for row in rows], [0.0, 3.0])
+        for wall in (0.0, float("nan")):
+            with self.assertRaises(ValueError):
+                usage([], 0.0, wall=wall)
 
     def test_worker_output_is_strict_and_finite(self):
         config = next(MODULE.schedule(MODULE.make_protocol()))[1]
@@ -250,7 +284,8 @@ class AnalysisTests(unittest.TestCase):
             audit = [dict(pid=100, tid=100, affinity=[0])]
             protocol["host"] = dict(measured_cpu=2, observer_cpus=[0], protected_cpus=[2, 3],
                                     initial_affinity=[0, 2], runner_affinity=[0], affinity_audit=audit,
-                                    kernel=dict(system="Linux"), clock_ticks_per_second=100,
+                                    kernel=dict(system="Linux"), clock_ticks_per_second=100, runner_uid=1000,
+                                    run_start=dict(monotonic=0.0, node_processes=[], busy_seconds={"2": 0.0, "3": 0.0}),
                                     frequencies=snapshot(), boost=BOOST, busy_frequency_khz=[2000000.0, 2000000.0],
                                     toolchain=dict(rustc="rustc 1.96.0", cargo="cargo 1.96.0"))
             for index, record in enumerate(records):
@@ -270,10 +305,24 @@ class AnalysisTests(unittest.TestCase):
             (root / "samples.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
             self.assertEqual(MODULE.analyze_saved(root)["status"], "INCONCLUSIVE")
             completion = dict(complete=True, final_provenance=protocol["provenance"], final_affinity_audit=[dict(pid=100, tid=100, affinity=[0])], validity_failures=[],
+                run_end=dict(monotonic=3.0 * len(records), node_processes=[], busy_seconds={"2": 2.1 * len(records), "3": 0.0}),
                 protocol_sha256=MODULE.digest(root / "protocol.json"), samples_sha256=MODULE.digest(root / "samples.jsonl"))
             MODULE.write_json(root / "completion.json", completion)
             saved = MODULE.analyze_saved(root)
             self.assertEqual(saved["status"], "PASS")
+            self.assertEqual(saved["node_processes"], [])
+            # A node process is listed in the summary, and refused above 1 % of a core.
+            service = dict(pid=50, name="service", executable="service", affinity=[0, 2], start_ticks=7)
+            for share, status in ((0.005, "PASS"), (0.02, "INCONCLUSIVE")):
+                used = share * completion["run_end"]["monotonic"]
+                end = completion["run_end"] | {"node_processes": [service | {"cpu_seconds": used}]}
+                MODULE.write_json(root / "completion.json", completion | {"run_end": end}, mode="w")
+                summary = MODULE.analyze_saved(root)
+                self.assertEqual(summary["status"], status, summary["validity_failures"])
+                self.assertAlmostEqual(summary["node_processes"][0]["run_cpu_seconds"], used)
+            MODULE.write_json(root / "completion.json", {k: v for k, v in completion.items() if k != "run_end"}, mode="w")
+            self.assertEqual(MODULE.analyze_saved(root)["status"], "INCONCLUSIVE")
+            MODULE.write_json(root / "completion.json", completion, mode="w")
             # summary.json carries the run's provenance, toolchain, clock policy and spread.
             self.assertEqual(saved["provenance"]["commit"], "a" * 40)
             self.assertEqual(saved["provenance"]["binary_sha256"], "d" * 64)
@@ -331,13 +380,13 @@ class AnalysisTests(unittest.TestCase):
                 broken = records[0] | {"result": records[0]["result"] | {"cpu_cycles": used}}
                 with self.subTest(cpu_cycles=used), self.assertRaises(ValueError):
                     MODULE.verify_saved_host(protocol, [broken], completion)
-            # A step daemon of this job may overlap; one of another job, or without a job, may not.
+            # A marked node process may overlap, unless the runner was root; nothing else may.
             stray = dict(pid=50, tid=50, affinity=[0, 2])
-            marked = records[0] | {"affinity_audit_before": [*audit, stray | {"slurm_job": "77"}]}
-            in_job = protocol | {"host": protocol["host"] | {"slurm_job_id": "77"}}
-            MODULE.verify_saved_host(in_job, [marked], completion)
-            for host, record in ((protocol, marked), (in_job, records[0] | {"affinity_audit_before": [*audit, stray]}),
-                                 (in_job, records[0] | {"affinity_audit_before": [stray | {"slurm_job": "78"}]})):
+            node = stray | {"node_process": dict(name="service", start_ticks=7, cpu_seconds=0.0)}
+            marked = records[0] | {"affinity_audit_before": [*audit, node]}
+            MODULE.verify_saved_host(protocol, [marked], completion)
+            by_root = protocol | {"host": protocol["host"] | {"runner_uid": 0}}
+            for host, record in ((by_root, marked), (protocol, records[0] | {"affinity_audit_before": [*audit, stray]})):
                 with self.assertRaisesRegex(ValueError, "overlaps protected"):
                     MODULE.verify_saved_host(host, [record], completion)
             for limit in (float("nan"), 10**310):
@@ -464,6 +513,8 @@ class AnalysisTests(unittest.TestCase):
         # A stricter time gate admits only a proportionally stricter frequency bound.
         strict = MODULE.make_protocol(time_ratio_limit=0.9)
         self.assertAlmostEqual(strict["max_frequency_ratio"], 0.9 ** -0.5)
+        weak = MODULE.analyze(protocol | {"max_node_process_fraction": 0.02}, records)
+        self.assertIn("full gate bound weakened: max_node_process_fraction", weak["validity_failures"])
         summary = MODULE.analyze(protocol | {"time_ratio_limit": 0.9}, records)
         self.assertIn("frequency could explain the time gate", " ".join(summary["validity_failures"]))
 
@@ -914,6 +965,7 @@ class SeparateBuildTests(unittest.TestCase):
         output = self.root / "measured"
         with patch.object(MODULE, "preflight", preflight), patch.object(MODULE, "observe", observe), \
                 patch.object(MODULE, "busy_baseline", return_value=[2900000.0, 2990000.0]), \
+                patch.object(MODULE, "cpu_counters", return_value={2: [0] * 8, 3: [0] * 8}), \
                 patch.object(MODULE, "audit_affinities", return_value=[dict(pid=1, tid=1, affinity=[0])]):
             self.assertEqual(MODULE.main(["--prebuilt", str(self.built), "--output", str(output), "--cpu", "2",
                                           "--observer-cpus", "0"]), 2)
@@ -922,6 +974,9 @@ class SeparateBuildTests(unittest.TestCase):
         self.assertEqual(summary["recorded_samples"], 1)
         frozen = json.loads((output / "protocol.json").read_text())
         self.assertEqual(frozen["host"]["busy_frequency_khz"], [2900000.0, 2990000.0])
+        completion = json.loads((output / "completion.json").read_text())
+        for marker in (frozen["host"]["run_start"], completion["run_end"]):
+            self.assertEqual((marker["node_processes"], marker["busy_seconds"]), ([], {"2": 0.0, "3": 0.0}))
         self.assertEqual(summary["provenance"]["toolchain"]["rustc"], "rustc 1.96.0")
 
 
@@ -960,12 +1015,15 @@ class HostAuditTests(unittest.TestCase):
 
     def test_quiet_host_passes_without_build_or_samples(self):
         # The host snapshot has the idle clock, 2.0 GHz; only the clock under load is compared.
-        daemon = dict(pid=7, tid=8, affinity=[0, 2], executable="slurmstepd: [77.batch]", slurm_job="77")
+        daemon = dict(pid=7, tid=8, affinity=[0, 2], executable="slurmstepd: [77.batch]",
+                      node_process=dict(name="slurmstepd", start_ticks=5, cpu_seconds=1.5))
         code, audit = self.audit(daemons=[daemon])
         self.assertEqual((code, audit["status"], audit["failures"]), (0, "AUDIT_OK", []))
         self.assertEqual(audit["idle_busy_fraction"], {"2": 0.0, "3": 0.0})
         self.assertEqual(audit["frequency_khz"], [2900000.0, 2990000.0])
-        self.assertEqual(audit["accepted_slurm_threads"], [daemon])
+        self.assertEqual(audit["accepted_node_processes"],
+                         [dict(pid=7, executable="slurmstepd: [77.batch]", affinity=[0, 2], name="slurmstepd",
+                               start_ticks=5, cpu_seconds=1.5, audit_cpu_seconds=0.0)])
 
     def test_each_host_problem_fails_and_all_are_listed(self):
         for count, options in ((2, dict(stray=["thread a", "thread b"])), (1, dict(busy=50)),

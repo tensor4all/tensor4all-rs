@@ -155,13 +155,21 @@ CPU cycle counter, which needs `kernel.perf_event_paranoid` of at most 1. It
 prints every thread that may run on a protected CPU, writes `audit.json`, and
 exits with 0 (`AUDIT_OK`) or 2.
 
-**Inside a Slurm job.** Slurm starts a `slurmstepd` for every job step and lets
-its threads run on every CPU. The audit and the runs accept these threads for
-the job in `SLURM_JOB_ID` only: the process must belong to root, be named
-`slurmstepd`, and carry the job id in its title or cgroup. They are marked with
-`slurm_job` in the records and listed in `audit.json` as `accepted_slurm_threads`.
-Every other thread that may run on a protected CPU is still a failure, and time
-that `slurmstepd` spends on a protected CPU still counts as external activity.
+**Processes of the node itself.** Slurm's `slurmstepd` and the root services of
+a node may run on every CPU, and the user of a job cannot move them. The audit
+and the runs accept every thread whose real user is root, unless the runner is
+root itself. Every other thread that may run on a protected CPU is still a
+failure. Accepted processes are recorded with their name, CPU affinity and CPU
+time. A run is refused if one of them used more than 1% of a core on the
+protected CPUs between the first and the last sample
+(`max_node_process_fraction` in `protocol.json`). Linux does not record on which
+CPU a process spent its time, so the smaller of two upper bounds is compared
+with the limit: the CPU time of the process, and the time the protected CPUs
+were busy with anything but the worker. `summary.json` lists both the CPU time
+and the bound under `node_processes`; `audit.json` lists the processes under
+`accepted_node_processes`. The limits on idle load and on external activity
+during a sample (`--max-external-busy-fraction`) cover all activity on the
+protected CPUs, including that of node processes.
 
 The runner builds the locked release example with the benchmark package’s
 `fourier` feature. It records the actual commit, build command, the worker's

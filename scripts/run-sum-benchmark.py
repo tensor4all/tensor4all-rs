@@ -18,8 +18,9 @@ the measured CPU and every SMT sibling from observers. Do not copy CPU numbers
 from another host.
 Where nothing may be compiled on the benchmark host, --build-only builds on
 another machine and --prebuilt DIR measures that binary without calling Cargo.
---audit-only runs the host checks alone, without a build or samples. Inside a
-Slurm job, the slurmstepd threads of that job may run on the protected CPUs.
+--audit-only runs the host checks alone, without a build or samples. Processes
+of the node itself (real user root) may run on the protected CPUs; they are
+recorded, and refused above 1 % of a core there over the run.
 --smoke checks plumbing only. --prepare-only records build/preflight without
 measurements. Neither can PASS. --analyze DIR checks saved records without
 building, host preflight, or Linux; it never changes the frozen protocol/raw data.
@@ -31,6 +32,7 @@ from contextlib import contextmanager
 import ctypes
 from datetime import datetime, timezone
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -168,7 +170,8 @@ def make_protocol(repetitions=5, prime_seconds=2.0, smoke=False, **limits):
                 relative_error_limit=1e-8, maxabs_error_limit=1e-8,
                 cancellation_fraction_min=0.1, time_ratio_limit=0.8,
                 max_relative_mad=0.20, max_idle_busy_fraction=0.02,
-                max_external_busy_fraction=0.02, max_frequency_ratio=None,
+                max_external_busy_fraction=0.02, max_node_process_fraction=0.01,
+                max_frequency_ratio=None,
                 idle_seconds=0.5, timeout_seconds=900.0,
                 bootstrap_samples=2000, bootstrap_seed=1127,
                 selection="fastest median config with every repeat accurate; paired bootstrap reselects configs and pairwise order",
@@ -239,43 +242,47 @@ def status_affinity(path):
     raise ValueError(f"cannot verify affinity: {path}")
 
 
-def slurm_job_id():
-    """The Slurm job this runner belongs to, or None."""
-    job = os.environ.get("SLURM_JOB_ID", "")
-    return job if job.isdigit() else None
+def is_node_process(status):
+    """Whether this thread belongs to the node itself: its real user is root.
 
-
-def is_slurm_step_daemon(folder, command, job):
-    """Whether this process is a `slurmstepd` of Slurm job `job`.
-
-    Slurm starts one for every step of a job and lets it run on every CPU. The
-    title alone proves nothing, so the real user must be root, and the job must
-    be named by the title (`slurmstepd: [<job>.<step>]`) or by the cgroup.
+    Examples are `slurmstepd` and the root services. Programs of ordinary users
+    keep their own real user, also when they are setuid. If the runner is root
+    itself, its user proves nothing and no process qualifies.
     """
-    title = os.fsdecode(command.replace(b"\0", b" ")).strip()
-    name = re.match(r"(?:\S*/)?slurmstepd(?::| |$)", title)
-    if job is None or not name:
+    if os.getuid() == 0:
         return False
-    uid = next((line.split()[1] for line in (folder / "status").read_text().splitlines()
-                if line.startswith("Uid:")), None)
-    if uid != "0":
-        return False
-    titled = re.match(r"\s*\[(\d+)[.\]]", title[name.end():])
-    if titled:
-        return titled[1] == job
-    return f"job_{job}" in re.split(r"[/\n]", (folder / "cgroup").read_text())
+    return any(line.split()[1] == "0" for line in status.read_text().splitlines() if line.startswith("Uid:"))
+
+
+def process_usage(folder):
+    """Name, start time and CPU time so far of a process, exited threads included."""
+    head, fields = (folder / "stat").read_text().rsplit(") ", 1)
+    fields = fields.split()
+    return dict(name=head.split("(", 1)[1], start_ticks=int(fields[19]),
+                cpu_seconds=(int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"))
+
+
+def node_processes(tasks):
+    """One entry for each accepted node process among the audited threads."""
+    found = {}
+    for task in tasks:
+        if "node_process" in task:
+            usage = task["node_process"]
+            entry = found.setdefault((task["pid"], usage["start_ticks"]),
+                                     dict(pid=task["pid"], executable=task["executable"], affinity=[]) | usage)
+            entry["affinity"] = sorted({*entry["affinity"], *task["affinity"]})
+    return [found[key] for key in sorted(found)]
 
 
 def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=None, failures=None):
     """Affinity of every visible userspace thread.
 
     A thread that can run on a protected CPU raises, unless the caller passes a
-    `failures` list to collect all of them. The `slurmstepd` threads of the
-    runner's own Slurm job are accepted and marked with `slurm_job`; what they
-    do on a protected CPU still counts as external activity.
+    `failures` list to collect all of them. The threads of node processes are
+    accepted and marked with `node_process`, which holds the CPU time of their
+    process; `node_process_usage` limits it over the run.
     """
     observations = []
-    job = slurm_job_id()
     for folder in sorted(proc.iterdir()):
         if not folder.name.isdigit():
             continue
@@ -287,7 +294,7 @@ def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=Non
                 fields = (folder / "stat").read_text().rsplit(") ", 1)[1].split()
                 if fields[0] == "Z" or int(fields[6]) & 0x00200000:
                     continue
-            step_daemon = is_slurm_step_daemon(folder, command, job)
+            usage = None
             for task in sorted((folder / "task").iterdir()):
                 try:
                     affinity = status_affinity(task / "status")
@@ -301,9 +308,17 @@ def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=Non
                 worker = int(folder.name) == worker_pid
                 if worker and affinity != ({worker_cpu} if worker_cpu is not None else protected):
                     raise ValueError(f"worker thread {task.name} affinity {sorted(affinity)}")
-                accepted = not worker and step_daemon and bool(affinity & protected)
+                overlaps = not worker and bool(affinity & protected)
+                try:
+                    accepted = overlaps and is_node_process(task / "status")
+                except (FileNotFoundError, ProcessLookupError):
+                    if task.exists():
+                        raise
+                    continue
+                if accepted and usage is None:
+                    usage = process_usage(folder)
                 executable = os.fsdecode(command.split(b"\0", 1)[0])
-                if not worker and not accepted and affinity & protected:
+                if overlaps and not accepted:
                     message = f"userspace thread {folder.name}/{task.name} ({executable}) can run on protected CPUs: {sorted(affinity)}"
                     if failures is None:
                         raise ValueError(message)
@@ -311,7 +326,7 @@ def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=Non
                 observations.append(dict(pid=int(folder.name), tid=int(task.name),
                                          executable=executable,
                                          command_sha256=hashlib.sha256(command).hexdigest(),
-                                         affinity=sorted(affinity)) | (dict(slurm_job=job) if accepted else {}))
+                                         affinity=sorted(affinity)) | (dict(node_process=usage) if accepted else {}))
         except (FileNotFoundError, ProcessLookupError):
             if folder.exists():
                 raise ValueError(f"cannot audit process/thread in {folder}")
@@ -327,16 +342,17 @@ def compact_affinity_audit(tasks, worker_pid, cpu, protected):
     return dict(monotonic=time.monotonic(), tasks_sha256=hashlib.sha256(canonical(tasks).encode()).hexdigest(),
                 task_count=len(tasks), worker_thread_count=len(workers),
                 worker_cpus=sorted({core for task in workers for core in task["affinity"]}),
-                slurm_protected_thread_count=sum("slurm_job" in task for task in tasks),
+                node_protected_thread_count=sum("node_process" in task for task in tasks),
                 other_protected_thread_count=sum(bool(set(task["affinity"]) & protected)
                                                  for task in tasks if task["pid"] != worker_pid
-                                                 and "slurm_job" not in task))
+                                                 and "node_process" not in task))
 
 
 def finite(value, name, minimum=0.0, positive=False):
     if (isinstance(value, bool) or not isinstance(value, (int, float))
             or not math.isfinite(value) or value < minimum or (positive and value == 0)):
         raise ValueError(f"invalid finite numeric field: {name}")
+    return value
 
 
 def validate_result(output, config, commit):
@@ -436,7 +452,7 @@ def analyze(protocol, records):
         failures.append("full gate requires >=5 repetitions and >=2s priming")
     for key in ("relative_error_limit", "maxabs_error_limit", "time_ratio_limit",
                 "max_relative_mad", "max_idle_busy_fraction", "max_external_busy_fraction",
-                "max_frequency_ratio"):
+                "max_node_process_fraction", "max_frequency_ratio"):
         if protocol[key] > defaults[key]:
             failures.append(f"full gate bound weakened: {key}")
     if not protocol["max_frequency_ratio"] <= frequency_ratio_ceiling(protocol["time_ratio_limit"]):
@@ -447,7 +463,7 @@ def analyze(protocol, records):
         failures.append("full gate bootstrap/idle observation weakened")
     for key in ("prime_seconds", "relative_error_limit", "maxabs_error_limit", "time_ratio_limit",
                 "max_relative_mad", "max_idle_busy_fraction", "max_external_busy_fraction", "idle_seconds",
-                "cancellation_fraction_min"):
+                "max_node_process_fraction", "cancellation_fraction_min"):
         finite(protocol[key], key, positive=True)
     expected = {(repetition, canonical(config)) for repetition, config in schedule(protocol)}
     indexed = {}
@@ -551,6 +567,60 @@ def cpu_busy_fraction(before, after):
     if total <= 0 or min(delta) < 0:
         raise ValueError("unavailable or nonmonotonic CPU counters")
     return (total - delta[3] - delta[4]) / total
+
+
+def busy_seconds(counters, tick):
+    """CPU time of each CPU so far, without idle and iowait."""
+    return {cpu: sum(value for i, value in enumerate(row[:8]) if i not in (3, 4)) / tick
+            for cpu, row in counters.items()}
+
+
+def run_marker(tasks, protected):
+    """Node processes and load of the protected CPUs at one end of the sampling."""
+    return dict(monotonic=time.monotonic(), node_processes=node_processes(tasks),
+                busy_seconds={str(cpu): value for cpu, value in
+                              busy_seconds(cpu_counters(protected), os.sysconf("SC_CLK_TCK")).items()})
+
+
+def node_process_usage(protocol, records, completion):
+    """CPU time of every node process over the sampling, and the failures it causes.
+
+    Linux does not record on which CPU a process spent its time. Its time on the
+    protected CPUs is at most its whole CPU time, and at most the time that these
+    CPUs were busy with anything but the worker. The smaller one is compared with
+    `max_node_process_fraction` of a core.
+    """
+    start, end = protocol["host"]["run_start"], completion["run_end"]
+    wall = finite(end["monotonic"] - start["monotonic"], "sampling time", positive=True)
+    protected = {str(cpu) for cpu in protocol["host"]["protected_cpus"]}
+    if set(start["busy_seconds"]) != protected or set(end["busy_seconds"]) != protected:
+        raise ValueError("complete protected-CPU load at both ends of the sampling required")
+    load = sum(finite(end["busy_seconds"][cpu] - start["busy_seconds"][cpu], "protected CPU load") for cpu in protected)
+    workers = sum(record.get(key, 0.0) for record in records for key in ("user_seconds", "system_seconds"))
+    other = max(0.0, load - workers)
+    baseline = {(entry["pid"], entry["start_ticks"]): entry["cpu_seconds"] for entry in start["node_processes"]}
+    latest = {}
+    sightings = [start["node_processes"]]
+    for record in records:
+        sightings += [node_processes(record.get("affinity_audit_before", [])), record.get("node_processes", []),
+                      node_processes(record.get("affinity_audit_after", []))]
+    for entry in itertools.chain(*sightings, end["node_processes"]):
+        finite(entry["cpu_seconds"], "node process CPU time")
+        key = (entry["pid"], entry["start_ticks"])
+        if key not in latest or entry["cpu_seconds"] >= latest[key]["cpu_seconds"]:
+            latest[key] = entry
+    budget = protocol["max_node_process_fraction"] * wall + 2 / protocol["host"]["clock_ticks_per_second"]
+    usage, failures = [], []
+    for key, entry in sorted(latest.items()):
+        # A process that is not in the baseline counts with its whole CPU time.
+        used = max(0.0, entry["cpu_seconds"] - baseline.get(key, 0.0))
+        bound = min(used, other)
+        usage.append({name: entry[name] for name in ("pid", "name", "executable", "affinity")}
+                     | dict(run_cpu_seconds=used, protected_cpu_seconds_bound=bound))
+        if bound > budget:
+            failures.append(f"node process {entry['pid']} ({entry['name']}) used up to {bound:g} s on protected CPUs "
+                            f"in {wall:g} s, more than {protocol['max_node_process_fraction']:.0%} of a core")
+    return usage, failures
 
 
 # Everything in a cpufreq snapshot except the current frequency is clock
@@ -784,7 +854,7 @@ def preflight(cpu, observers, toolchain=True, failures=None):
                 proc_mounts=Path("/proc/mounts").read_text(),
                 kernel_command_line=Path("/proc/cmdline").read_text(),
                 frequencies=frequency, boost=boost_state(),
-                slurm_job_id=slurm_job_id(), toolchain=tool_versions() if toolchain else None)
+                runner_uid=os.getuid(), toolchain=tool_versions() if toolchain else None)
 
 
 # Reads its own cycle counter (standard input) at the ends of 20 equal slices of a
@@ -849,9 +919,12 @@ def audit_host(cpu, observers, protocol):
     late = []
     final = audit_affinities(Path("/proc"), observers, protected, failures=late)
     failures += [message for message in late if message not in seen]
-    accepted = {(task["pid"], task["tid"]): task for task in [*host["affinity_audit"], *final] if "slurm_job" in task}
+    # CPU time during the audit. It is too short for the limit, which applies to a run.
+    earlier = {(entry["pid"], entry["start_ticks"]): entry["cpu_seconds"] for entry in node_processes(host["affinity_audit"])}
+    accepted = [entry | dict(audit_cpu_seconds=entry["cpu_seconds"] - earlier.get((entry["pid"], entry["start_ticks"]), 0.0))
+                for entry in node_processes(final)]
     return dict(schema_version=2, status="AUDIT_FAILED" if failures else "AUDIT_OK", failures=failures, host=host,
-                accepted_slurm_threads=[accepted[key] for key in sorted(accepted)],
+                accepted_node_processes=accepted,
                 idle_busy_fraction=idle, frequency_khz=span,
                 completed_utc=datetime.now(timezone.utc).isoformat())
 
@@ -1066,11 +1139,13 @@ def observe(binary, config, repetition, index, output, protocol, repo, manifest,
         return record
     counters_before = cpu_counters(protected)
     worker_audits = []
+    nodes = {}
 
     def monitor(pid):
         tasks = audit_affinities(Path("/proc"), observers, protected, worker_pid=pid, worker_cpu=cpu)
         # Audit every task at every poll; repeated full snapshots need not be retained.
         worker_audits.append(compact_affinity_audit(tasks, pid, cpu, protected))
+        nodes.update({(entry["pid"], entry["start_ticks"]): entry for entry in node_processes(tasks)})
 
     record.update(run_process([str(binary), canonical(config)], stem,
                              os.environ | protocol["thread_env"] | {CYCLE_COUNTER_VARIABLE: "stdin"},
@@ -1080,16 +1155,17 @@ def observe(binary, config, repetition, index, output, protocol, repo, manifest,
     record["stderr_sha256"] = digest(Path(str(stem) + ".stderr"))
     try:
         record["runtime_affinity_audits"] = worker_audits
+        record["node_processes"] = [nodes[key] for key in sorted(nodes)]
         record["affinity_audit_after"] = audit_affinities(Path("/proc"), observers, protected)
         record["frequency_after"] = frequencies(protected)
         record["boost_after"] = boost_state()
         counters_after = cpu_counters(protected)
         tick = protocol["host"]["clock_ticks_per_second"]
-        busy_seconds = {key: sum(right - left for i, (left, right) in enumerate(zip(counters_before[key][:8], counters_after[key][:8]))
-                                 if i not in (3, 4)) / tick for key in protected}
+        before, after = busy_seconds(counters_before, tick), busy_seconds(counters_after, tick)
+        busy = {key: after[key] - before[key] for key in protected}
         child_cpu = record["user_seconds"] + record["system_seconds"]
-        external = max(0.0, busy_seconds[cpu] - child_cpu - 2 / tick)
-        record["protected_busy_seconds"] = busy_seconds
+        external = max(0.0, busy[cpu] - child_cpu - 2 / tick)
+        record["protected_busy_seconds"] = busy
         record["external_busy_seconds"] = external
         if record["exit_code"]:
             record["error"] = f"worker exit {record['exit_code']} (raw stderr retained)"
@@ -1119,7 +1195,8 @@ def verify_saved_host(protocol, records, completion):
     if set(host["runner_affinity"]) != observers:
         raise ValueError("missing runner observer affinity proof")
 
-    job = host.get("slurm_job_id")
+    # Root identifies the node's processes only if the runner is an ordinary user.
+    ordinary_runner = bool(host.get("runner_uid"))
 
     def audit(tasks, worker_pid=None):
         if not tasks:
@@ -1131,7 +1208,7 @@ def verify_saved_host(protocol, records, completion):
                 found = True
                 if affinity != {cpu}:
                     raise ValueError("saved worker thread affinity changed")
-            elif affinity & protected and not (job and task.get("slurm_job") == job):
+            elif affinity & protected and not (ordinary_runner and "node_process" in task):
                 raise ValueError("saved userspace thread overlaps protected CPUs")
         return found
 
@@ -1195,6 +1272,7 @@ def analyze_saved(output):
     protocol = json.loads((output / "protocol.json").read_text())
     records = []
     failures = []
+    nodes = None
     with (output / "samples.jsonl").open() as handle:
         for number, line in enumerate(handle, 1):
             try:
@@ -1214,6 +1292,8 @@ def analyze_saved(output):
         if protocol["provenance"]["build_sha256"] != digest(output / "build.json"):
             failures.append("changed/missing saved build provenance")
         verify_saved_build(protocol, json.loads((output / "build.json").read_text()))
+        nodes, excessive = node_process_usage(protocol, records, completion)
+        failures.extend(excessive)
         verify_saved_host(protocol, records, completion)
         for record in records:
             if record.get("error") and "exit_code" not in record:
@@ -1225,7 +1305,7 @@ def analyze_saved(output):
     except (OSError, KeyError, TypeError, ValueError, OverflowError) as error:
         failures.append(f"completion/evidence verification failed: {error}")
     protocol["validity_failures"] = protocol.get("validity_failures", []) + failures
-    return analyze(protocol, records)
+    return analyze(protocol, records) | dict(node_processes=nodes)
 
 
 def parser():
@@ -1321,8 +1401,9 @@ def main(argv=None):
         if args.audit_only:
             audit = audit_host(args.cpu, observers, protocol)
             write_json(output / "audit.json", audit)
-            for task in audit["accepted_slurm_threads"]:
-                print(f"accepted: thread {task['pid']}/{task['tid']} ({task['executable']}) of this Slurm job")
+            for entry in audit["accepted_node_processes"]:
+                print(f"accepted: node process {entry['pid']} ({entry['name']}) on CPUs {entry['affinity']}, "
+                      f"{entry['audit_cpu_seconds']:g} s CPU time during the audit")
             print("\n".join([*audit["failures"], audit["status"]]))
             return 2 if audit["failures"] else 0
         (output / "raw").mkdir()
@@ -1335,6 +1416,8 @@ def main(argv=None):
                 host = preflight(args.cpu, observers)
                 binary, manifest = build_worker(repo, output)
             host["busy_frequency_khz"] = busy_baseline(args.cpu, protocol["prime_seconds"], protocol["max_frequency_ratio"])
+            protected = set(host["protected_cpus"])
+            host["run_start"] = run_marker(audit_affinities(Path("/proc"), observers, protected), protected)
             protocol.update(prepare_only=args.prepare_only, host=host,
                             started_utc=datetime.now(timezone.utc).isoformat(),
                             provenance=provenance(repo, binary, manifest))
@@ -1362,9 +1445,10 @@ def main(argv=None):
             check_immutable(repo, binary, manifest, protocol["provenance"])
             if digest(output / "protocol.json") != frozen_protocol_hash:
                 raise ValueError("frozen protocol changed during measurement")
-            final_audit = audit_affinities(Path("/proc"), observers, set(host["protected_cpus"]))
+            final_audit = audit_affinities(Path("/proc"), observers, protected)
+            run_end = run_marker(final_audit, protected)
             write_json(output / "completion.json", dict(complete=not args.prepare_only and len(records) == len(list(schedule(protocol))),
-                final_provenance=provenance(repo, binary, manifest), final_affinity_audit=final_audit,
+                final_provenance=provenance(repo, binary, manifest), final_affinity_audit=final_audit, run_end=run_end,
                 validity_failures=[], protocol_sha256=digest(output / "protocol.json"),
                 samples_sha256=digest(output / "samples.jsonl"), completed_utc=datetime.now(timezone.utc).isoformat()))
             summary = analyze_saved(output)
