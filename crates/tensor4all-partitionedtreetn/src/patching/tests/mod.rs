@@ -720,7 +720,7 @@ fn adaptive_volume_sum_overflow_with_finite_patch_norms() {
     )
     .unwrap();
     let partition = PartitionedTreeTN::from_subdomains(vec![a, b]).unwrap();
-    let stats = patch_stats(&partition).unwrap();
+    let stats = patch_stats(&partition, false).unwrap();
     assert_eq!(stats.len(), 2);
     assert!(stats
         .iter()

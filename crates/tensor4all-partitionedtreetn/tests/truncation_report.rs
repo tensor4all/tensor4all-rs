@@ -394,9 +394,10 @@ fn tiny_patch_relative_bounds_stay_finite() {
         }
     }
 
-    // Under Volume, the squared norm underflows to 0.0 and the patch is dropped
-    // with zero norm; relative bounds stay 0.0 (neither inf nor NaN).
-    let (dropped, vol_report) = on_session(|session| {
+    // Under Volume, the squared norm underflows to 0.0 so the existing
+    // keep/drop decision still drops the patch, while the report records its
+    // true unsquared norm (5e-170) instead of 0.0.
+    let (dropped_session, vol_session) = on_session(|session| {
         truncate_adaptive_with_report_on_session(
             session,
             &partition,
@@ -408,11 +409,39 @@ fn tiny_patch_relative_bounds_stay_finite() {
         )
     })
     .unwrap();
-    assert!(dropped.is_empty());
-    assert_eq!(vol_report.patches[0].input_norm, 0.0);
-    assert_eq!(
-        vol_report.patches[0].relative_error_bound(),
-        DiscardedNorm::default()
-    );
-    assert_eq!(vol_report.relative_error_bound(), DiscardedNorm::default());
+    let (dropped_lanes, vol_lanes) = truncate_adaptive_with_report_on_lanes(
+        &mut lanes,
+        &partition,
+        &0,
+        0.0,
+        BudgetAllocation::Volume,
+        Some(1),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(dropped_session.is_empty());
+    assert!(dropped_lanes.is_empty());
+    for vol_report in [vol_session, vol_lanes] {
+        assert!(
+            (vol_report.patches[0].input_norm - 5.0 * scale).abs() <= 1e-13 * (5.0 * scale),
+            "input_norm = {:e}",
+            vol_report.patches[0].input_norm
+        );
+        assert!(
+            (vol_report.patches[0].relative_error_bound().total - 1.0).abs() <= 1e-13,
+            "patch rel = {:?}",
+            vol_report.patches[0].relative_error_bound()
+        );
+        assert_eq!(
+            vol_report.patches[0].relative_error_bound().by_max_bond_dim,
+            0.0
+        );
+        assert!(
+            (vol_report.relative_error_bound().total - 1.0).abs() <= 1e-13,
+            "total rel = {:?}",
+            vol_report.relative_error_bound()
+        );
+        assert_eq!(vol_report.relative_error_bound().by_max_bond_dim, 0.0);
+    }
 }

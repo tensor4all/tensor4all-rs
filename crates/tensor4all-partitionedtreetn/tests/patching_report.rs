@@ -987,8 +987,9 @@ fn add_with_patching_tiny_patch_relative_bounds_stay_finite() {
         assert_eq!(rel.by_max_bond_dim, 0.0, "{rel:?}");
     }
 
-    // Under Volume, the squared norm underflows to 0.0 and the patch is dropped
-    // with zero norm; relative bounds stay 0.0 (neither inf nor NaN).
+    // Under Volume with cutoff 0, the squared norm underflows to 0.0 so the
+    // existing keep/drop decision still drops the patch, while the report
+    // records its true unsquared norm (5e-170) instead of 0.0.
     let vol_options = PatchingOptions {
         allocation: BudgetAllocation::Volume,
         ..norm_options
@@ -998,6 +999,96 @@ fn add_with_patching_tiny_patch_relative_bounds_stay_finite() {
     assert!(dropped.is_empty());
     assert_eq!(vol_report.patches.len(), 0);
     assert_eq!(vol_report.dropped_patches.len(), 1);
-    assert_eq!(vol_report.dropped_patches[0].1, 0.0);
-    assert_eq!(vol_report.relative_error_bound(), DiscardedNorm::default());
+    assert!(
+        (vol_report.dropped_patches[0].1 - 5.0 * scale).abs() <= 1e-13 * (5.0 * scale),
+        "dropped norm = {:e}",
+        vol_report.dropped_patches[0].1
+    );
+    assert!(
+        (vol_report.input_norm() - 5.0 * scale).abs() <= 1e-13 * (5.0 * scale),
+        "input_norm = {:e}",
+        vol_report.input_norm()
+    );
+    assert!(
+        (vol_report.error_bound().total - 5.0 * scale).abs() <= 1e-13 * (5.0 * scale),
+        "error_bound = {:?}",
+        vol_report.error_bound()
+    );
+    assert_eq!(vol_report.error_bound().by_max_bond_dim, 0.0);
+    assert!((vol_report.relative_error_bound().total - 1.0).abs() <= 1e-13);
+    assert_eq!(vol_report.relative_error_bound().by_max_bond_dim, 0.0);
+}
+
+#[test]
+fn contract_adaptive_capped_then_dropped_preserves_cap_share() {
+    // Two rank-1 state patches summed inside one unprojected output group by
+    // an orthogonal operator on node 0. The exact sum is diag(4, 3); the group
+    // truncation caps it to rank 1 (discarding 3.0 as cap loss and leaving
+    // norm 4.0), and the closing Volume pass at cutoff 1.0 then drops the
+    // group. The earlier cap share (3.0) must survive in error_bound().
+    let (s0, s1) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let state = PartitionedTreeTN::from_subdomains(vec![
+        {
+            let b = DynIndex::new_bond(1).unwrap();
+            let l = IdxTensor::from_dense(vec![s0.clone(), b.clone()], vec![1.0, 0.0]).unwrap();
+            let r = IdxTensor::from_dense(vec![b, s1.clone()], vec![4.0, 0.0]).unwrap();
+            SubDomainTreeTN::new(
+                TreeTN::from_tensors(vec![l, r], vec![0, 1]).unwrap(),
+                Projector::from_pairs([(s0.clone(), 0)]).unwrap(),
+            )
+            .unwrap()
+        },
+        {
+            let b = DynIndex::new_bond(1).unwrap();
+            let l = IdxTensor::from_dense(vec![s0.clone(), b.clone()], vec![0.0, 1.0]).unwrap();
+            let r = IdxTensor::from_dense(vec![b, s1.clone()], vec![0.0, 3.0]).unwrap();
+            SubDomainTreeTN::new(
+                TreeTN::from_tensors(vec![l, r], vec![0, 1]).unwrap(),
+                Projector::from_pairs([(s0.clone(), 1)]).unwrap(),
+            )
+            .unwrap()
+        },
+    ])
+    .unwrap();
+    let (out0, out1) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let op_bond = DynIndex::new_bond(1).unwrap();
+    let op_left = IdxTensor::from_dense(
+        vec![out0, s0, op_bond.clone()],
+        vec![inv_sqrt2, inv_sqrt2, inv_sqrt2, -inv_sqrt2],
+    )
+    .unwrap();
+    let op_right =
+        IdxTensor::from_dense(vec![op_bond, out1, s1], vec![1.0, 0.0, 0.0, 1.0]).unwrap();
+    let op = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(
+            TreeTN::from_tensors(vec![op_left, op_right], vec![0, 1]).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let contract_options = ContractionOptions::default().with_max_bond_dim(1);
+    let patching_options = PatchingOptions {
+        cutoff: 1.0,
+        allocation: BudgetAllocation::Volume,
+        max_bond_dim: Some(2),
+        ..PatchingOptions::default()
+    };
+
+    let (result, report) =
+        contract_adaptive_with_report(&op, &state, &0, &contract_options, &patching_options)
+            .unwrap();
+    assert!(result.is_empty());
+    assert!(report.patches.is_empty());
+    assert_eq!(report.dropped_patches.len(), 1);
+    assert!((report.dropped_patches[0].1 - 7.0).abs() < 1e-13);
+    assert!((report.input_norm() - 5.0).abs() < 1e-13);
+    assert!((report.error_bound().total - 7.0).abs() < 1e-13);
+    assert!(
+        (report.error_bound().by_max_bond_dim - 3.0).abs() < 1e-13,
+        "error_bound = {:?}",
+        report.error_bound()
+    );
+    assert!((report.relative_error_bound().total - 1.4).abs() < 1e-13);
+    assert!((report.relative_error_bound().by_max_bond_dim - 0.6).abs() < 1e-13);
 }

@@ -115,11 +115,8 @@ pub struct PatchCapRecord {
     /// Frobenius norm of this patch before its reported truncation(s).
     ///
     /// Taken from [`TruncationReport::input_norm`](tensor4all_treetn::TruncationReport::input_norm)
-    /// when the sweep has bonds, avoiding `norm_squared.sqrt()` underflow on
-    /// tiny patches. When no sweep report exists (a bondless patch), this falls
-    /// back to `norm_squared.sqrt()`, which underflows to `0.0` below roughly
-    /// `1e-162`; `relative_error_bound()` still returns zero rather than `inf`
-    /// or `NaN` because nothing was discarded.
+    /// when the sweep has bonds, and from the unsquared `norm()` otherwise, so
+    /// tiny patches whose squared norm underflows keep their representable norm.
     pub input_norm: f64,
     /// Upper bound on the Frobenius norm discarded by this patch's reported
     /// truncation(s), with the share forced by `max_bond_dim`.
@@ -188,7 +185,10 @@ impl PatchCapRecord {
 /// quadrature (`hypot`). A patch dropped by
 /// [`BudgetAllocation::Volume`](super::BudgetAllocation::Volume) is recorded in
 /// [`Self::dropped_patches`], counts with its whole norm toward
-/// [`Self::error_bound`], and contributes `0.0` to `by_max_bond_dim`.
+/// [`Self::error_bound`], and the closing drop itself contributes `0.0` to
+/// `by_max_bond_dim` (in [`contract_adaptive_with_report`](super::contract_adaptive_with_report),
+/// any earlier post-sum group truncation's `by_max_bond_dim` is still included
+/// in quadrature).
 ///
 /// - For [`add_with_patching_with_report`](super::add_with_patching_with_report),
 ///   [`Self::error_bound`] combines the round-off compressions performed during
@@ -215,12 +215,15 @@ pub struct PatchingReport {
     /// order.
     ///
     /// Each dropped patch counts with its whole norm toward
-    /// [`Self::error_bound`] and contributes `0.0` to `by_max_bond_dim`. For
+    /// [`Self::error_bound`], and the closing drop itself contributes `0.0` to
+    /// `by_max_bond_dim`. For
     /// [`contract_adaptive_with_report`](super::contract_adaptive_with_report),
     /// `norm_bound` adds any post-sum group truncation bound to the patch norm
-    /// entering the closing pass. Because `BudgetAllocation::Volume` compares
-    /// squared norms, a dropped patch whose `norm_squared` underflows to `0.0`
-    /// records `0.0` here (its `relative_error_bound()` stays finite).
+    /// entering the closing pass, and that earlier group truncation's
+    /// `by_max_bond_dim` is included in [`Self::error_bound`] in quadrature.
+    /// Reporting uses the unsquared `norm()` before the closing drop decision,
+    /// so tiny dropped patches keep their representable norm even when
+    /// `norm_squared` underflows to `0.0`.
     pub dropped_patches: Vec<(Projector, f64)>,
     input_norm: f64,
     error_bound: DiscardedNorm,
@@ -531,10 +534,13 @@ impl<V: Ord> ReportSink<V> {
                 }
                 PatchItem::Dropped((projector, closing_norm)) => {
                     let (dropped_bound, patch_norm) = match group_truncations.remove(projector) {
-                        Some((group_bound, group_input_norm)) => (
-                            group_bound.total + closing_norm,
-                            group_input_norm.unwrap_or(*closing_norm),
-                        ),
+                        Some((group_bound, group_input_norm)) => {
+                            by_cap = by_cap.hypot(group_bound.by_max_bond_dim);
+                            (
+                                group_bound.total + closing_norm,
+                                group_input_norm.unwrap_or(*closing_norm),
+                            )
+                        }
                         None => (*closing_norm, *closing_norm),
                     };
                     input_norm = input_norm.hypot(patch_norm);
