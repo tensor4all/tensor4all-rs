@@ -2,11 +2,13 @@
 """Paired release-mode microbenchmark for issue #1830 with `min(m, n) >= 64` (PR #1861).
 
 Compares `thin-svd-slice` (--base, default `git merge-base HEAD origin/main`)
-against `householder-truncated-svd-min64` (--head, default `HEAD`) using the
-shared public-API harness (`../issue-1830/truncated_svd.rs`), verifies 1-thread
-execution and cross-arm numerical parity on every cell, runs 5 alternating
-paired passes of 7 timed rounds, evaluates the predeclared gates of
-`protocol.md`, and writes `README.md`, `report.json`, and CSV artifacts here.
+against `householder-truncated-svd-min64` (--head, default `HEAD`) across the
+144 rectangular cells (`ratio in {2, 4, 8}`, `tall` and `wide`) plus the 24
+square thin-SVD cells (`ratio = 1`) using the shared public-API harness
+(`../issue-1830/truncated_svd.rs`), verifies 1-thread execution and cross-arm
+numerical parity on every cell, runs 5 alternating paired passes of 7 timed
+rounds, evaluates the predeclared gates of `protocol.md`, and writes
+`README.md`, `report.json`, and CSV artifacts here.
 """
 from __future__ import annotations
 
@@ -38,8 +40,8 @@ def _load_shared():
 SHARED = _load_shared()
 DTYPES = SHARED.DTYPES
 NS = SHARED.NS
-ORIENTS = SHARED.ORIENTS
-RATIOS = SHARED.RATIOS
+RECT_ORIENTS = SHARED.ORIENTS
+RECT_RATIOS = SHARED.RATIOS
 R_FRACS = SHARED.R_FRACS
 
 
@@ -69,20 +71,26 @@ def render_readme(
         "`thin-svd-slice` (merge base with `main`) and",
         "`householder-truncated-svd-min64` (`householder_qr` -> `svd(R)` ->",
         "`apply_q_left` on the `r` kept singular vectors for `min(m, n) >= 64` and",
-        "`max(m, n) / min(m, n) > 11 / 6`, falling back to `thin-svd-slice` below `64`),",
-        "following the predeclared [protocol](protocol.md). Earlier unguarded",
-        "measurements remain in [`../issue-1830/`](../issue-1830/).",
+        "`max(m, n) / min(m, n) > 11 / 6`, falling back to `thin-svd-slice` with",
+        "borrowed pool-retaining slice copies otherwise), following the predeclared",
+        "[protocol](protocol.md). Earlier unguarded measurements remain in",
+        "[`../issue-1830/`](../issue-1830/).",
         "",
-        "At `n = 32` (`min(rows, cols) = 32 < 64`), both arms execute the identical",
-        "thin-SVD route, so the 48 `n = 32` cells also show the run's measurement",
-        "noise on the pinned core.",
+        "At `n = 32` (`min(rows, cols) = 32 < 64`) and on square matrices (`ratio = 1`),",
+        "both arms execute the identical thin-SVD route, so those 72 cells (`48` at",
+        "`n = 32` plus `24` square) also show the run's measurement noise on the pinned",
+        "core. An initial run at `b03604fe` before restoring borrowed slice copies on the",
+        "thin session route failed gate 3 on `n = 32` `f64` (`32x256` `r = 32`: `1.1354`;",
+        "`256x32` `r = 32`: `1.0391`; plus `256x32` `r = 16`: `1.0260`) and is preserved",
+        "beside this data in [`run1-b03604fe-failed-report.json`](run1-b03604fe-failed-report.json)",
+        "and [`run1-b03604fe-failed-summary.csv`](run1-b03604fe-failed-summary.csv).",
         "",
         "## Revisions and environment",
         "",
         f"- **`thin-svd-slice` (base)**: `{revs['base']}` (`binary sha256: {bin_hashes['base']}`)",
         f"- **`householder-truncated-svd-min64` (candidate)**: `{revs['candidate']}` (`binary sha256: {bin_hashes['candidate']}`)",
         f"- **Route**: `{args.route}` (`factorize_on_session` with 1-thread `CpuBackend`)",
-        f"- **Schedule**: `{args.passes}` alternating passes per cell, `{args.reps}` timed rounds per process after 1 warm-up round and 20 ms prime (plus 1.0 s initial suite prime)",
+        f"- **Schedule**: `{args.passes}` alternating passes per cell across `168` cells (`144` rectangular + `24` square), `{args.reps}` timed rounds per process after 1 warm-up round and 20 ms prime (plus 1.0 s initial suite prime)",
         f"- **CPU pinning**: `{args.cpu or 'unpinned'}`",
         f"- **Load average (before -> after)**: `{guard['load_before']}` -> `{guard['load_after']}`",
         "- **Host**: see [`host.txt`](host.txt) and [`rustc.txt`](rustc.txt); raw observations in [`raw_samples.csv`](raw_samples.csv) and [`summary.csv`](summary.csv)",
@@ -95,29 +103,32 @@ def render_readme(
             if guard["busy_before"]
             else ""
         ),
-        "- **Numerical parity (gate 1)**: all 144 cells checked outside the timer on",
-        "  retained `rank`, index-weighted singular values, reconstructed matrix",
-        "  `sum`, `sum_sq` (`||A_r||_F^2`), `max_abs`, transpose-sensitive",
+        "- **Numerical parity (gate 1)**: all 168 cells (`144` rectangular + `24` square) checked",
+        "  outside the timer on retained `rank`, index-weighted singular values, reconstructed",
+        "  matrix `sum`, `sum_sq` (`||A_r||_F^2`), `max_abs`, transpose-sensitive",
         "  position-weighted sum, and `||A_r - A||_F / ||A||_F` (`<= 1e-12` at `r / n = 1.0`).",
         f"  Max cross-arm relative Frobenius difference: `{gates['max_rel_err_diff']:.3e}`;",
         f"  max `r / n = 1.0` reconstruction residual: `{gates['max_full_rank_err']:.3e}`.",
     ]
     for dtype in DTYPES:
         g = gates["by_dtype"][dtype]
+        sq = gates["square_by_dtype"][dtype]
         label = "f64" if dtype == "f64" else "Complex64"
         lines.append(
-            f"- **`{label}` gates (gates 2 & 3)**: "
-            f"`r / n <= 0.5`, `n in {{64, 128}}` geomean speedup `{g['low_r_n64_geomean_speedup']:.3f}x` (`> 1.05`), "
+            f"- **`{label}` gates (gates 2, 3 & 5)**: "
+            f"rectangular `r / n <= 0.5`, `n in {{64, 128}}` geomean speedup `{g['low_r_n64_geomean_speedup']:.3f}x` (`> 1.05`), "
             f"min cell speedup `{g['low_r_n64_min_speedup']:.3f}x` (`> 1.00`); "
-            f"`r / n >= 0.75`, `n in {{32, 64, 128}}` max `candidate / base = {g['high_r_all_max_ratio']:.3f}` (`<= 1.02`), "
-            f"`r / n = 1.0` median `candidate / base = {g['full_r_all_median_ratio']:.3f}` (`<= 1.01`)."
+            f"rectangular `r / n >= 0.75`, `n in {{32, 64, 128}}` max `candidate / base = {g['high_r_all_max_ratio']:.3f}` (`<= 1.02`), "
+            f"`r / n = 1.0` median `candidate / base = {g['full_r_all_median_ratio']:.3f}` (`<= 1.01`); "
+            f"square `ratio = 1` median `candidate / base = {sq['median_ratio']:.3f}` (`<= 1.01`), "
+            f"max `candidate / base = {sq['max_ratio']:.3f}` (`<= 1.05`)."
         )
     lines.extend(
         [
             "",
             f"- **Overall gate status**: `{gates['overall']}`",
             "",
-            "## Summary by short dimension `n`",
+            "## Rectangular summary by short dimension `n` (`ratio in {2, 4, 8}`, `144` cells)",
             "",
             "| `n` | active candidate route | scalar | `r/n <= 0.5` geomean speedup | `r/n <= 0.5` min speedup | `r/n = 1.0` median `cand/base` | `r/n >= 0.75` max `cand/base` | all-`r` max `cand/base` |",
             "|---:|---|---|---:|---:|---:|---:|---:|",
@@ -136,12 +147,31 @@ def render_readme(
                 f"`{bn['high_r_max_ratio']:.3f}` | "
                 f"`{bn['all_r_max_ratio']:.3f}` |"
             )
+    lines.extend(
+        [
+            "",
+            "## Square thin-SVD summary by `n` (`ratio = 1`, `24` cells, thin SVD in both arms)",
+            "",
+            "| `n` | scalar | median `cand/base` | min `cand/base` | max `cand/base` |",
+            "|---:|---|---:|---:|---:|",
+        ]
+    )
+    for n in NS:
+        for dtype in DTYPES:
+            label = "f64" if dtype == "f64" else "Complex64"
+            sn = gates["square_by_n"][str(n)][dtype]
+            lines.append(
+                f"| {n} | `{label}` | `{sn['median_ratio']:.3f}` | `{sn['min_ratio']:.3f}` | `{sn['max_ratio']:.3f}` |"
+            )
     lines.append("")
 
     for dtype in DTYPES:
-        for orient in ORIENTS:
+        for orient, shape_desc in (
+            ("tall", "(ratio * n) x n"),
+            ("wide", "n x (ratio * n)"),
+            ("square", "n x n"),
+        ):
             title_dtype = "f64" if dtype == "f64" else "Complex64"
-            shape_desc = "(ratio * n) x n" if orient == "tall" else "n x (ratio * n)"
             lines.extend(
                 [
                     f"## Same-library scaling table: `{title_dtype}`, `{orient}` (`{shape_desc}`, 1 thread)",
@@ -269,14 +299,21 @@ def main() -> None:
 
     invoke(base_bin, ["prime", "1000"])
 
-    cells = [
+    rect_cells = [
         (dtype, orient, n, ratio, int(round(n * frac)))
         for dtype in DTYPES
-        for orient in ORIENTS
+        for orient in RECT_ORIENTS
         for n in NS
-        for ratio in RATIOS
+        for ratio in RECT_RATIOS
         for frac in R_FRACS
     ]
+    square_cells = [
+        (dtype, "square", n, 1, int(round(n * frac)))
+        for dtype in DTYPES
+        for n in NS
+        for frac in R_FRACS
+    ]
+    cells = rect_cells + square_cells
 
     bins = {"base": base_bin, "candidate": cand_bin}
     raw_rows: list[dict] = []
@@ -288,6 +325,7 @@ def main() -> None:
         arm_order = ("base", "candidate") if pass_idx % 2 == 0 else ("candidate", "base")
         for cell in cells:
             dtype, orient, n, ratio, r = cell
+            cli_orient = "tall" if orient == "square" else orient
             pair_obs: dict[str, dict] = {}
             for arm in arm_order:
                 out_line = invoke(
@@ -296,7 +334,7 @@ def main() -> None:
                         "cell",
                         args.route,
                         dtype,
-                        orient,
+                        cli_orient,
                         str(n),
                         str(ratio),
                         str(r),
@@ -305,6 +343,7 @@ def main() -> None:
                     ],
                 )
                 parsed = SHARED.parse_cell_line(out_line)
+                parsed["orient"] = orient
                 parsed["rank_r"] = r
                 parsed["pass"] = pass_idx
                 parsed["arm"] = arm
@@ -378,7 +417,9 @@ def main() -> None:
         exact_metrics.append(
             {
                 "dtype": dtype,
+                "orient": orient,
                 "n": n,
+                "ratio": ratio,
                 "r": r,
                 "r_over_n": r / n,
                 "speedup": exact_sp,
@@ -414,38 +455,70 @@ def main() -> None:
         writer.writerows(summary_rows)
 
     by_dtype: dict[str, dict] = {}
+    square_by_dtype: dict[str, dict] = {}
     all_pass = (not contaminated) and (max_full_rank_err <= 1e-12)
     for dtype in DTYPES:
-        sub = [row for row in exact_metrics if row["dtype"] == dtype]
-        low_n64 = [row for row in sub if row["r_over_n"] <= 0.5 and row["n"] in (64, 128)]
-        high_all = [row for row in sub if row["r_over_n"] >= 0.75]
-        full_all = [row for row in sub if row["r"] == row["n"]]
+        rect_sub = [
+            row
+            for row in exact_metrics
+            if row["dtype"] == dtype and row["orient"] != "square"
+        ]
+        low_n64 = [
+            row
+            for row in rect_sub
+            if row["r_over_n"] <= 0.5 and row["n"] in (64, 128)
+        ]
+        high_all = [row for row in rect_sub if row["r_over_n"] >= 0.75]
+        full_all = [row for row in rect_sub if row["r"] == row["n"]]
 
         low_n64_min_sp = min(row["speedup"] for row in low_n64)
         low_n64_geo_sp = SHARED.geomean([row["speedup"] for row in low_n64])
         high_all_max_rat = max(row["cand_over_base"] for row in high_all)
         full_all_med_rat = median(row["cand_over_base"] for row in full_all)
 
-        dtype_pass = (
+        rect_pass = (
             low_n64_min_sp > 1.0
             and low_n64_geo_sp > 1.05
             and high_all_max_rat <= 1.02
             and full_all_med_rat <= 1.01
         )
-        all_pass = all_pass and dtype_pass
         by_dtype[dtype] = {
             "low_r_n64_min_speedup": round(low_n64_min_sp, 4),
             "low_r_n64_geomean_speedup": round(low_n64_geo_sp, 4),
             "high_r_all_max_ratio": round(high_all_max_rat, 4),
             "full_r_all_median_ratio": round(full_all_med_rat, 4),
-            "pass": dtype_pass,
+            "pass": rect_pass,
         }
 
+        sq_sub = [
+            row
+            for row in exact_metrics
+            if row["dtype"] == dtype and row["orient"] == "square"
+        ]
+        sq_med_rat = median(row["cand_over_base"] for row in sq_sub)
+        sq_min_rat = min(row["cand_over_base"] for row in sq_sub)
+        sq_max_rat = max(row["cand_over_base"] for row in sq_sub)
+        sq_pass = (sq_med_rat <= 1.01) and (sq_max_rat <= 1.05)
+        square_by_dtype[dtype] = {
+            "median_ratio": round(sq_med_rat, 4),
+            "min_ratio": round(sq_min_rat, 4),
+            "max_ratio": round(sq_max_rat, 4),
+            "pass": sq_pass,
+        }
+
+        all_pass = all_pass and rect_pass and sq_pass
+
     by_n: dict[str, dict] = {}
+    square_by_n: dict[str, dict] = {}
     for n in NS:
         by_n[str(n)] = {}
+        square_by_n[str(n)] = {}
         for dtype in DTYPES:
-            sub_n = [row for row in exact_metrics if row["n"] == n and row["dtype"] == dtype]
+            sub_n = [
+                row
+                for row in exact_metrics
+                if row["n"] == n and row["dtype"] == dtype and row["orient"] != "square"
+            ]
             low_n = [row for row in sub_n if row["r_over_n"] <= 0.5]
             high_n = [row for row in sub_n if row["r_over_n"] >= 0.75]
             full_n = [row for row in sub_n if row["r"] == row["n"]]
@@ -457,12 +530,25 @@ def main() -> None:
                 "all_r_max_ratio": round(max(row["cand_over_base"] for row in sub_n), 4),
             }
 
+            sq_n = [
+                row
+                for row in exact_metrics
+                if row["n"] == n and row["dtype"] == dtype and row["orient"] == "square"
+            ]
+            square_by_n[str(n)][dtype] = {
+                "median_ratio": round(median(row["cand_over_base"] for row in sq_n), 4),
+                "min_ratio": round(min(row["cand_over_base"] for row in sq_n), 4),
+                "max_ratio": round(max(row["cand_over_base"] for row in sq_n), 4),
+            }
+
     gates = {
         "overall": "INCONCLUSIVE" if contaminated else ("PASS" if all_pass else "FAIL"),
         "max_rel_err_diff": max_rel_err_diff,
         "max_full_rank_err": max_full_rank_err,
         "by_dtype": by_dtype,
+        "square_by_dtype": square_by_dtype,
         "by_n": by_n,
+        "square_by_n": square_by_n,
         "guard": guard,
     }
     (HERE / "report.json").write_text(json.dumps(gates, indent=2) + "\n", encoding="utf-8")

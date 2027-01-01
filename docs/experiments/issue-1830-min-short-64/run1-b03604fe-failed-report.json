@@ -1,0 +1,91 @@
+{
+  "overall": "FAIL",
+  "max_rel_err_diff": 8.881784197001252e-16,
+  "max_full_rank_err": 2.8707225402755406e-15,
+  "by_dtype": {
+    "f64": {
+      "low_r_n64_min_speedup": 1.0263,
+      "low_r_n64_geomean_speedup": 1.2477,
+      "high_r_all_max_ratio": 1.1354,
+      "full_r_all_median_ratio": 0.9429,
+      "pass": false
+    },
+    "c64": {
+      "low_r_n64_min_speedup": 1.0894,
+      "low_r_n64_geomean_speedup": 1.3494,
+      "high_r_all_max_ratio": 1.0182,
+      "full_r_all_median_ratio": 0.9338,
+      "pass": true
+    }
+  },
+  "by_n": {
+    "32": {
+      "f64": {
+        "low_r_geomean_speedup": 1.0116,
+        "low_r_min_speedup": 0.9746,
+        "full_r_median_ratio": 0.9983,
+        "high_r_max_ratio": 1.1354,
+        "all_r_max_ratio": 1.1354
+      },
+      "c64": {
+        "low_r_geomean_speedup": 1.0,
+        "low_r_min_speedup": 0.9846,
+        "full_r_median_ratio": 0.9907,
+        "high_r_max_ratio": 1.0182,
+        "all_r_max_ratio": 1.0182
+      }
+    },
+    "64": {
+      "f64": {
+        "low_r_geomean_speedup": 1.1645,
+        "low_r_min_speedup": 1.0263,
+        "full_r_median_ratio": 0.9336,
+        "high_r_max_ratio": 1.0084,
+        "all_r_max_ratio": 1.0084
+      },
+      "c64": {
+        "low_r_geomean_speedup": 1.2809,
+        "low_r_min_speedup": 1.0894,
+        "full_r_median_ratio": 0.9338,
+        "high_r_max_ratio": 0.9657,
+        "all_r_max_ratio": 0.9657
+      }
+    },
+    "128": {
+      "f64": {
+        "low_r_geomean_speedup": 1.3369,
+        "low_r_min_speedup": 1.1329,
+        "full_r_median_ratio": 0.874,
+        "high_r_max_ratio": 0.9453,
+        "all_r_max_ratio": 0.9453
+      },
+      "c64": {
+        "low_r_geomean_speedup": 1.4216,
+        "low_r_min_speedup": 1.1715,
+        "full_r_median_ratio": 0.882,
+        "high_r_max_ratio": 0.9209,
+        "all_r_max_ratio": 0.9209
+      }
+    }
+  },
+  "guard": {
+    "verdict": "CLEAN",
+    "cpu": "5",
+    "load_before": [
+      3.9189453125,
+      3.9052734375,
+      3.6689453125
+    ],
+    "load_after": [
+      1.24658203125,
+      2.755859375,
+      3.26513671875
+    ],
+    "busy_before": {
+      "5": 0.02
+    },
+    "busy_after": {
+      "5": 0.02
+    }
+  }
+}
