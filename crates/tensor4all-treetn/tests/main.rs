@@ -8,6 +8,7 @@ mod basic;
 mod batch_parallelism;
 mod bug_swap_values;
 mod cached_evaluator_determinism;
+mod chain_compression_report;
 mod chain_cores;
 mod context_adoption;
 mod cuda_component_transfer;
