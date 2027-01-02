@@ -55,7 +55,7 @@ pub struct BornSample {
 /// ```
 pub struct BornSampler<T> {
     cores: Vec<ColMajorArray<T>>,
-    bond_free_log_probabilities: Vec<Option<Vec<f64>>>,
+    local_distributions: Vec<Option<LocalDistribution>>,
     max_bond: usize,
     max_site: usize,
     max_candidates: usize,
@@ -122,11 +122,28 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
             )));
         }
         let site_count = cores.len();
-        let mut bond_free_log_probabilities = Vec::new();
+        let mut local_distributions = Vec::new();
+        for (position, core) in cores.iter_mut().enumerate() {
+            if core.shape()[0] != 1 || core.shape()[2] != 1 {
+                continue;
+            }
+            let distribution = local_distribution(core)
+                .map_err(|error| error.with_context(format!("Born sampler site {position}")))?;
+            if local_distributions.is_empty() {
+                local_distributions = reserve(site_count, "bond-free site distributions")?;
+                local_distributions.resize_with(site_count, || None);
+            }
+            local_distributions[position] = Some(distribution);
+            // This factor is independent of the rest of the train. Its
+            // original magnitudes are captured in the distribution, so a
+            // unit vector is enough to keep it connected for the QR sweep.
+            core.data_mut().fill(T::zero());
+            core.data_mut()[0] = T::one();
+        }
         for position in (0..site_count).rev() {
             let (preceding, remaining) = cores.split_at_mut(position);
             let core = &mut remaining[0];
-            let (scale, smallest_local_entry) = input_core_range(core).ok_or_else(|| {
+            let scale = max_component(core.data().iter()).ok_or_else(|| {
                 TreeTNOperationError::invalid_configuration(anyhow!(
                     "Born sampler input core {position} has a nonfinite component"
                 ))
@@ -135,21 +152,6 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
                 return Err(TreeTNOperationError::invalid_configuration(anyhow!(
                     "Born sampler input core {position} is zero"
                 )));
-            }
-            // The local norm is at most sqrt(2 * len) times the largest
-            // component. Use the original vector if normalization could
-            // put a nonzero entry into the native subnormal range.
-            if smallest_local_entry.is_some_and(|smallest| {
-                smallest / scale < T::min_positive() * (2.0 * core.data().len() as f64).sqrt()
-            }) {
-                if bond_free_log_probabilities.is_empty() {
-                    bond_free_log_probabilities =
-                        reserve(site_count, "bond-free site log probabilities")?;
-                    bond_free_log_probabilities.resize_with(site_count, || None);
-                }
-                let logs = unscaled_local_log_probabilities(core)
-                    .map_err(|error| error.with_context(format!("Born sampler site {position}")))?;
-                bond_free_log_probabilities[position] = Some(logs);
             }
             let rescaled = rescale_input_core(core, scale);
             if let Some(left) = preceding.last_mut() {
@@ -196,7 +198,7 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
         }
         Ok(Self {
             cores,
-            bond_free_log_probabilities,
+            local_distributions,
             max_bond,
             max_site,
             max_candidates,
@@ -212,8 +214,9 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
     ///
     /// The contractions use `T` and the categorical weights use `f64`.
     /// Rounding during canonicalization and contraction can affect probabilities.
-    /// For bond-free sites where canonicalization can produce subnormal values,
-    /// the reported local log probability uses the original site amplitudes.
+    /// At sites whose two bond dimensions are one, selection and the reported
+    /// log probability use the same distribution computed from the original
+    /// site amplitudes.
     /// Branch weights below floating-point or RNG resolution may be unreachable.
     ///
     /// # Errors
@@ -278,6 +281,23 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
         for draw in &mut draws {
             prefix[0] = T::one();
             for (position, core) in self.cores.iter().enumerate() {
+                if let Some(local) = self
+                    .local_distributions
+                    .get(position)
+                    .and_then(Option::as_ref)
+                {
+                    let selected = select_site(
+                        local.outcomes.iter().map(|outcome| outcome.scaled_weight),
+                        rng.random::<f64>() * local.total,
+                        position,
+                    )?;
+                    draw.indices.push(selected);
+                    draw.log_probability += local.outcomes[selected].log_probability;
+                    // A unit bond carries only a common phase, which cancels
+                    // from probabilities in the rest of the train.
+                    prefix[0] = T::one();
+                    continue;
+                }
                 let (left, site, right) = (core.shape()[0], core.shape()[1], core.shape()[2]);
                 let candidates = &mut candidates[..site * right];
                 let weights = &mut weights[..site];
@@ -285,20 +305,14 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
                     conditional_weights(core, &prefix[..left], candidates, weights).map_err(
                         |error| error.with_context(format!("Born sampler site {position}")),
                     )?;
-                let selected = select_positive(
+                let selected = select_site(
                     weights.iter().map(|weight| weight.scaled),
                     rng.random::<f64>() * total,
-                )
-                .ok_or_else(|| {
-                    TreeTNOperationError::invalid_configuration(anyhow!(
-                        "Born sampler site {position} has no selectable candidate"
-                    ))
-                })?;
+                    position,
+                )?;
                 let weight = weights[selected];
                 draw.indices.push(selected);
-                draw.log_probability += self
-                    .bond_free_log_probability(position, selected)
-                    .unwrap_or_else(|| weight.log_weight - max_log - total.ln());
+                draw.log_probability += weight.log_weight - max_log - total.ln();
                 normalize_prefix(
                     &mut prefix[..right],
                     &candidates[selected * right..(selected + 1) * right],
@@ -307,11 +321,6 @@ impl<T: Scalar + StorageScalar> BornSampler<T> {
             }
         }
         Ok(draws)
-    }
-
-    fn bond_free_log_probability(&self, position: usize, selected: usize) -> Option<f64> {
-        let logs = self.bond_free_log_probabilities.get(position)?.as_ref()?;
-        Some(logs[selected])
     }
 }
 
@@ -325,45 +334,32 @@ fn reserve<T>(count: usize, buffer: &str) -> Result<Vec<T>, TreeTNOperationError
     Ok(values)
 }
 
-fn input_core_range<T: StorageScalar>(core: &ColMajorArray<T>) -> Option<(f64, Option<f64>)> {
-    if core.shape()[0] != 1 || core.shape()[2] != 1 {
-        return max_component(core.data().iter()).map(|scale| (scale, None));
-    }
-    // Each entry of a bond-free site is one amplitude up to a common scalar.
-    // Track the smallest nonzero amplitude alongside the maximum in one pass.
-    let (largest, smallest) =
-        core.data()
-            .iter()
-            .try_fold((0.0_f64, f64::INFINITY), |(largest, smallest), &entry| {
-                let component = entry_max_component(entry)?;
-                let smallest = if component > 0.0 {
-                    smallest.min(component)
-                } else {
-                    smallest
-                };
-                Some((largest.max(component), smallest))
-            })?;
-    Some((largest, Some(smallest)))
+struct LocalDistribution {
+    outcomes: Vec<LocalOutcome>,
+    total: f64,
 }
 
-fn unscaled_local_log_probabilities<T: Scalar + StorageScalar>(
+struct LocalOutcome {
+    scaled_weight: f64,
+    log_probability: f64,
+}
+
+fn local_distribution<T: Scalar + StorageScalar>(
     core: &ColMajorArray<T>,
-) -> Result<Vec<f64>, TreeTNOperationError> {
+) -> Result<LocalDistribution, TreeTNOperationError> {
     let count = core.shape()[1];
     let mut candidates = reserve(count, "local candidates")?;
     candidates.resize(count, T::zero());
     let mut weights = reserve(count, "local conditional weights")?;
     weights.resize(count, CandidateWeight::default());
-    // At a bond-free site the scalar incoming phase cancels from the weights.
     let (max_log, total) = conditional_weights(core, &[T::one()], &mut candidates, &mut weights)?;
     let log_total = total.ln();
-    let mut logs = reserve(count, "local log probabilities")?;
-    logs.extend(
-        weights
-            .into_iter()
-            .map(|weight| weight.log_weight - max_log - log_total),
-    );
-    Ok(logs)
+    let mut outcomes = reserve(count, "local outcomes")?;
+    outcomes.extend(weights.into_iter().map(|weight| LocalOutcome {
+        scaled_weight: weight.scaled,
+        log_probability: weight.log_weight - max_log - log_total,
+    }));
+    Ok(LocalDistribution { outcomes, total })
 }
 
 fn rescale_input_core<T: Scalar + StorageScalar>(core: &mut ColMajorArray<T>, scale: f64) -> f64 {
@@ -374,12 +370,7 @@ fn rescale_input_core<T: Scalar + StorageScalar>(core: &mut ColMajorArray<T>, sc
     if (small..=large).contains(&scale) {
         return scale;
     }
-    let mut divisor = bounded_divisor(core.data().iter(), scale);
-    if divisor == 1.0 && core.shape()[0] == 1 && core.shape()[2] == 1 {
-        // This local vector has no bond direction for adjacent cores to amplify.
-        // Components lost by this division have weights below RNG resolution.
-        divisor = scale;
-    }
+    let divisor = bounded_divisor(core.data().iter(), scale);
     if divisor != 1.0 {
         for value in core.data_mut() {
             *value = value.div_real(divisor);
@@ -417,7 +408,11 @@ fn balance_incoming_bond<T: Scalar + StorageScalar>(
             // Compare a scaled column norm before QR. The headroom above is
             // an optimization trigger. Reject here only when the column
             // norm itself exceeds the native real maximum.
-            let native_max = (2.0 - T::epsilon()) * (2.0 / T::min_positive());
+            let native_max = if T::min_positive() == f64::from(f32::MIN_POSITIVE) {
+                f64::from(f32::MAX)
+            } else {
+                f64::MAX
+            };
             if relative_squared_norm(right_slice, scale).sqrt() > native_max / scale {
                 return Err(TreeTNOperationError::invalid_configuration(anyhow!(
                     "Born sampler QR numerical range exceeded at core {position}, bond direction {channel}: the input slice cannot be rescaled losslessly into range. Rebalance the input bond before retrying"
@@ -604,6 +599,18 @@ fn conditional_weights<T: Scalar + StorageScalar>(
         )));
     }
     Ok((max_log, total))
+}
+
+fn select_site(
+    weights: impl IntoIterator<Item = f64>,
+    target: f64,
+    position: usize,
+) -> Result<usize, TreeTNOperationError> {
+    select_positive(weights, target).ok_or_else(|| {
+        TreeTNOperationError::invalid_configuration(anyhow!(
+            "Born sampler site {position} has no selectable candidate"
+        ))
+    })
 }
 
 fn select_positive(weights: impl IntoIterator<Item = f64>, target: f64) -> Option<usize> {

@@ -453,6 +453,102 @@ fn born_sampling_matches_exhaustive_enumeration_of_complex_amplitudes() -> anyho
 
 #[test]
 fn born_sampling_reports_accurate_subnormal_f32_log_for_a_draw() -> anyhow::Result<()> {
+    let large = 2.0_f32.powi(120);
+    let small = 3.0_f32 * 2.0_f32.powi(-30);
+    let rare_log = 2.0 * (f64::from(small).ln() - f64::from(large).ln());
+    let draws = scripted_bond_free_draws(vec![0.0, small, large])?;
+    assert_eq!(draws[0].indices, [0, 1]);
+    assert_eq!(draws[1].indices, [0, 2]);
+    let actual = draws[0].log_probability;
+    assert!((actual - rare_log).abs() < 1e-11, "{actual} vs {rare_log}");
+    assert!(draws[1].log_probability.abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn born_sampling_bond_free_f32_skips_exact_zero_with_tiny_branch() -> anyhow::Result<()> {
+    let large = 2.0_f32.powi(115);
+    let small = 3.0_f32 * 2.0_f32.powi(-30);
+    let rare_log = 2.0 * (f64::from(small).ln() - f64::from(large).ln()) - 2.0_f64.ln();
+    let draws = scripted_bond_free_draws(vec![0.0, small, large, large])?;
+    assert_eq!(draws[0].indices, [0, 1]);
+    assert_eq!(draws[1].indices, [0, 3]);
+    let actual = draws[0].log_probability;
+    assert!((actual - rare_log).abs() < 1e-11, "{actual} vs {rare_log}");
+    assert_log_probability(draws[1].log_probability, 0.5, 1e-12);
+    Ok(())
+}
+
+#[test]
+fn born_sampling_bond_free_f64_skips_exact_zero_with_tiny_branch() -> anyhow::Result<()> {
+    let tiny = 3.0_f64 * 2.0_f64.powi(-520);
+    let large = 2.0_f64.powi(505);
+    // The tiny branch's linear weight is below the f64 exponent range.
+    let draws = scripted_bond_free_draws(vec![0.0, tiny, 2.0 * large, 5.0 * large])?;
+    assert_eq!(draws[0].indices, [0, 2]);
+    assert_eq!(draws[1].indices, [0, 3]);
+    assert_log_probability(draws[0].log_probability, 4.0 / 29.0, 1e-12);
+    assert_log_probability(draws[1].log_probability, 25.0 / 29.0, 1e-12);
+    Ok(())
+}
+
+#[test]
+fn born_sampling_bond_free_ordinary_f32_skips_exact_zero() -> anyhow::Result<()> {
+    let draws = scripted_bond_free_draws(vec![0.0_f32, 1.0, 2.0])?;
+    assert_eq!(draws[0].indices, [0, 1]);
+    assert_eq!(draws[1].indices, [0, 2]);
+    assert_log_probability(draws[0].log_probability, 1.0 / 5.0, 1e-12);
+    assert_log_probability(draws[1].log_probability, 4.0 / 5.0, 1e-12);
+    Ok(())
+}
+
+#[test]
+fn born_sampling_bond_free_f32_large_norm_accepts_nearby_inputs() -> anyhow::Result<()> {
+    for small in [2.0_f32.powi(-126), 2.0_f32.powi(-125)] {
+        let large = 2.0_f32.powi(127);
+        let mut entries = vec![large; 17];
+        entries[0] = small;
+        let draws = scripted_bond_free_draws(entries)?;
+        assert_eq!(draws[0].indices, [0, 0]);
+        assert_eq!(draws[1].indices, [0, 16]);
+        let expected = 2.0 * (f64::from(small).ln() - f64::from(large).ln()) - 16.0_f64.ln();
+        assert!((draws[0].log_probability - expected).abs() < 1e-11);
+        assert_log_probability(draws[1].log_probability, 1.0 / 16.0, 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
+fn born_sampling_bond_free_middle_site_preserves_bonded_blocks() -> anyhow::Result<()> {
+    let first = ColMajorArray::new(vec![1.0_f64, 0.0, 0.0, 2.0], vec![1, 2, 2])?;
+    let last = ColMajorArray::new(vec![1.0_f64, 0.0, 0.0, 1.0], vec![2, 2, 1])?;
+    let middle = ColMajorArray::new(vec![0.0_f64, 3.0, 4.0], vec![1, 3, 1])?;
+    let (chain, sites) =
+        TreeTN::from_chain_cores(vec![first.clone(), last.clone(), middle, first, last])?;
+    let mut cpu = CpuBackend::with_threads(1)?;
+    let sampler = BornSampler::<f64>::prepare(&chain, &sites, &mut Session::new(cpu.engine_mut()))?;
+    let mut rng = ChaCha8Rng::seed_from_u64(73);
+    for draw in sampler.sample_batched(64, &mut rng)? {
+        let [a, b, m, c, d] = draw.indices.as_slice() else {
+            anyhow::bail!("unexpected configuration: {:?}", draw.indices);
+        };
+        assert_eq!(a, b);
+        assert_eq!(c, d);
+        assert_ne!(*m, 0);
+        let block = [0.2, 0.8];
+        let local = [0.0, 9.0 / 25.0, 16.0 / 25.0];
+        assert_log_probability(
+            draw.log_probability,
+            block[*a] * local[*m] * block[*c],
+            1e-12,
+        );
+    }
+    Ok(())
+}
+
+fn scripted_bond_free_draws<T: Scalar + StorageScalar>(
+    entries: Vec<T>,
+) -> anyhow::Result<Vec<tensor4all_treetn::BornSample>> {
     struct ScriptedRng {
         words: std::array::IntoIter<u64, 4>,
     }
@@ -471,25 +567,19 @@ fn born_sampling_reports_accurate_subnormal_f32_log_for_a_draw() -> anyhow::Resu
         }
     }
 
-    let large = 2.0_f32.powi(120);
-    let small = 3.0_f32 * 2.0_f32.powi(-30);
-    let rare_log = 2.0 * (f64::from(small).ln() - f64::from(large).ln());
-    let left = ColMajorArray::new(vec![1.0_f32], vec![1, 1, 1])?;
-    let right = ColMajorArray::new(vec![0.0, small, large], vec![1, 3, 1])?;
+    let count = entries.len();
+    let left = ColMajorArray::new(vec![T::one()], vec![1, 1, 1])?;
+    let right = ColMajorArray::new(entries, vec![1, count, 1])?;
     let (chain, sites) = TreeTN::from_chain_cores(vec![left, right])?;
     let mut cpu = CpuBackend::with_threads(1)?;
-    let sampler = BornSampler::<f32>::prepare(&chain, &sites, &mut Session::new(cpu.engine_mut()))?;
-    // A zero draw selects the first positive branch. Each site consumes one word.
+    let sampler = BornSampler::<T>::prepare(&chain, &sites, &mut Session::new(cpu.engine_mut()))?;
+    // Each site consumes exactly one word. The second site is drawn with zero
+    // and with the largest representable f64 RNG draw, respectively.
     let mut rng = ScriptedRng {
         words: [u64::MAX, 0, u64::MAX, u64::MAX].into_iter(),
     };
     let draws = sampler.sample_batched(2, &mut rng)?;
     assert_eq!(draws.len(), 2);
     assert_eq!(rng.words.next(), None);
-    assert_eq!(draws[0].indices, [0, 1]);
-    assert_eq!(draws[1].indices, [0, 2]);
-    let actual = draws[0].log_probability;
-    assert!((actual - rare_log).abs() < 1e-11, "{actual} vs {rare_log}");
-    assert!(draws[1].log_probability.abs() < 1e-12);
-    Ok(())
+    Ok(draws)
 }

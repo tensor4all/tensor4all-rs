@@ -156,3 +156,24 @@ fn dense_reference() -> anyhow::Result<(BornSampler<f64>, Vec<f64>)> {
     let sampler = BornSampler::<f64>::prepare(&chain, &sites, &mut Session::new(cpu.engine_mut()))?;
     Ok((sampler, probabilities))
 }
+
+#[test]
+fn saturated_f32_column_reports_native_qr_range() -> anyhow::Result<()> {
+    let large = f32::MAX;
+    let middle = large * (1.1 * 2.0_f32.powi(-12));
+    let tiny = f32::from_bits(1);
+    let column = [large, middle, tiny];
+    let norm = relative_squared_norm(&column, f64::from(large)).sqrt() * f64::from(large);
+    assert!(norm > (f64::from(large) + 2.0_f64.powi(128)) / 2.0);
+    assert!(norm < 2.0_f64.powi(128));
+
+    let mut left = ColMajorArray::new(vec![1.0_f32, 1.0], vec![1, 1, 2])?;
+    let mut right =
+        ColMajorArray::new(vec![large, 1.0_f32, middle, 0.0, tiny, 0.0], vec![2, 3, 1])?;
+    let result = balance_incoming_bond(&mut left, &mut right, 1, 1.0e37);
+    let Err(error) = result else {
+        anyhow::bail!("preparation accepted a column beyond the native f32 QR range");
+    };
+    assert!(error.to_string().contains("core 1, bond direction 0"));
+    Ok(())
+}
