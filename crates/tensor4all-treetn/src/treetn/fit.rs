@@ -2561,9 +2561,16 @@ where
         });
     }
 
-    run_fit_from_state(tn_a, tn_b, center, options, tn_c, leaves, |tn| {
-        session_log_norm(tn, session_cell)
-    })
+    run_fit_from_state(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        tn_c,
+        leaves,
+        |tn| session_log_norm(tn, session_cell),
+        None,
+    )
 }
 
 /// The convergence norm of the session routes, evaluated on the caller's session.
