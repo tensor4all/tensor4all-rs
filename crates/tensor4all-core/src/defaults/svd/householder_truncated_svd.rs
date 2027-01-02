@@ -5,7 +5,7 @@
 //! multiplies `Q` into every column of `U_R` to form `U = Q U_R`. A truncation that keeps `r < n`
 //! singular directions then throws away `n - r` of those products. [`householder_truncated_svd`]
 //! picks the rank from `S` first and applies the stored reflectors to the `r` kept columns of `U_R`
-//! only, so it never materializes `Q` and does no work for a discarded direction. At `r = n` it
+//! only, so it never materializes `Q` and does not backtransform discarded directions. At `r = n` it
 //! applies the reflectors to the same number of columns (`n`) as a thin SVD, though total work and
 //! wall time need not match (for example, a wide matrix forms explicit host adjoints). A wide
 //! matrix is factored through its adjoint `A^H`.

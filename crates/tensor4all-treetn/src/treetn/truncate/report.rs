@@ -122,7 +122,7 @@ pub struct TruncationReport<V> {
 
 impl<V> TruncationReport<V> {
     /// A report of no steps.
-    pub(super) fn new() -> Self {
+    pub(in crate::treetn) fn new() -> Self {
         Self {
             steps: Vec::new(),
             input_norm: None,

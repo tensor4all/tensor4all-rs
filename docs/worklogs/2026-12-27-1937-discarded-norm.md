@@ -36,15 +36,22 @@
   gives a true upper bound without inflating individual leaf records.
 - **`contract_adaptive_with_report` documents its uncovered stages.** Group
   post-sum truncations are added to the closing truncation by the triangle
-  inequality, and dropped patches count with their whole norm (plus any group
-  truncation bound) and zero cap share. Pairwise contraction error (fit,
+  inequality, and a patch dropped by the closing drop contributes its whole norm
+  (plus any group truncation bound) and zero cap share; an earlier group
+  truncation's cap share is kept in quadrature. Pairwise contraction error (fit,
   randomized sketch, truncating zip-up) and operand projection compression
   during group splits are not covered yet, and the docs say so explicitly.
+
+- **`compress_chain_with_report_on_session` reuses `TruncationReport<usize>`.**
+  `TreeTN::compress_chain_on_session` compresses by SVD (not LU) in a single
+  unidirectional sweep, so every step is an orthogonal projection of the whole
+  chain and `TruncationReport::error_bound()` is a true upper bound. There is
+  no process-global sibling of `compress_chain_on_session`.
 
 ## Verification conclusions and constraints
 
 - The tests compare every step with known singular values, and the bound with the
   dense distance, for chains and branching trees, real and complex.
 - Not covered yet: the process-global `truncate_adaptive*` functions,
-  `truncate_adaptive_with_reference_on_lanes`, `truncate_in`, the zip-up and fit
-  contractions, and `compress_chain_on_session`.
+  `truncate_adaptive_with_reference_on_lanes`, `truncate_in`, and the zip-up
+  and fit contractions.

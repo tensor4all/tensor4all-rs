@@ -3,11 +3,12 @@ use petgraph::stable_graph::NodeIndex;
 use tensor4all_core::{
     factorize_full_rank_on_session, factorize_svd_with_rank_on_session,
     tensor::compute_permutation_from_indices, validate_svd_truncation_options, Canonical,
-    ColMajorArray, DynIndex, FactorizeAlg, IdxTensor, IndexLike, SvdTruncationPolicy,
-    TensorElement,
+    ColMajorArray, DiscardedNorm, DynIndex, FactorizeAlg, IdxTensor, IndexLike,
+    SvdTruncationPolicy, TensorElement,
 };
 use tensor4all_tensorbackend::{explicit::Session, StorageKind, StorageScalar};
 
+use super::truncate::{TruncationReport, TruncationStep};
 use super::TreeTN;
 use crate::{CanonicalForm, TreeTNOperationError};
 
@@ -196,10 +197,102 @@ impl TreeTN<IdxTensor, usize> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn compress_chain_on_session(
+        self,
+        tolerance: f64,
+        max_bond_dim: Option<usize>,
+        session: &mut Session<'_>,
+    ) -> Result<Self, TreeTNOperationError> {
+        self.compress_chain_impl_on_session(
+            tolerance,
+            max_bond_dim,
+            session,
+            "compress_chain_on_session",
+            None,
+        )
+    }
+
+    /// Compress an ordered, one-site-per-node host chain on `session` and
+    /// report what each SVD step discarded.
+    ///
+    /// Runs the same SVD sweep as [`Self::compress_chain_on_session`] and
+    /// returns the same cores, gauge, and center alongside a
+    /// [`TruncationReport`] containing one [`TruncationStep`] per bond in sweep
+    /// order. Because the sweep moves in one direction only, every step is an
+    /// orthogonal projection of the whole chain and
+    /// [`TruncationReport::error_bound`] is an upper bound on the Frobenius
+    /// distance to the input (the root of the summed step squares is also a
+    /// bound here because the projectors are nested).
+    ///
+    /// No extra factorization or copy is performed: the discarded norms are
+    /// computed from the singular values that the sweep's own SVDs already
+    /// produce.
+    ///
+    /// # Arguments
+    ///
+    /// * `tolerance` - Relative singular-value threshold; values at least
+    ///   `tolerance` times the largest value on their bond are retained.
+    /// * `max_bond_dim` - Optional cap on retained bond dimensions.
+    /// * `session` - Caller-owned explicit execution session.
+    ///
+    /// # Returns
+    ///
+    /// The compressed chain with its site identities preserved and the
+    /// [`TruncationReport`]. An empty or single-node chain produces an empty
+    /// report with `input_norm == None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] under the same conditions as
+    /// [`Self::compress_chain_on_session`], or if a full-rank SVD omits its
+    /// singular values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::ColMajorArray;
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// // The matrix diag(4, 3) has norm 5; a cap of 1 drops the singular value 3.
+    /// let left = ColMajorArray::new(vec![1.0_f64, 0.0, 0.0, 1.0], vec![1, 2, 2])?;
+    /// let right = ColMajorArray::new(vec![4.0_f64, 0.0, 0.0, 3.0], vec![2, 2, 1])?;
+    /// let (chain, sites) = TreeTN::from_chain_cores(vec![left, right])?;
+    /// let mut backend = CpuBackend::with_threads(1)?;
+    /// let (compressed, report) = {
+    ///     let mut session = Session::new(backend.engine_mut());
+    ///     chain.compress_chain_with_report_on_session(0.0, Some(1), &mut session)?
+    /// };
+    /// assert_eq!(compressed.link_dims(), vec![1]);
+    /// assert!((report.error_bound().by_max_bond_dim - 3.0).abs() < 1e-14);
+    /// assert!((report.relative_error_bound().total - 0.6).abs() < 1e-14);
+    /// let dense = compressed.contract_to_tensor()?.permute_indices(&sites)?.to_vec::<f64>()?;
+    /// assert!((dense[0] - 4.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn compress_chain_with_report_on_session(
+        self,
+        tolerance: f64,
+        max_bond_dim: Option<usize>,
+        session: &mut Session<'_>,
+    ) -> Result<(Self, TruncationReport<usize>), TreeTNOperationError> {
+        let mut report = TruncationReport::new();
+        let compressed = self.compress_chain_impl_on_session(
+            tolerance,
+            max_bond_dim,
+            session,
+            "compress_chain_with_report_on_session",
+            Some(&mut report),
+        )?;
+        Ok((compressed, report))
+    }
+
+    fn compress_chain_impl_on_session(
         mut self,
         tolerance: f64,
         max_bond_dim: Option<usize>,
         session: &mut Session<'_>,
+        operation: &str,
+        mut report: Option<&mut TruncationReport<usize>>,
     ) -> Result<Self, TreeTNOperationError> {
         let policy = SvdTruncationPolicy::new(tolerance);
         validate_svd_truncation_options(max_bond_dim, Some(policy))
@@ -221,18 +314,28 @@ impl TreeTN<IdxTensor, usize> {
             return Ok(self);
         }
 
-        let operation = "compress_chain_on_session";
         let last = nodes.len() - 1;
-        let mut steps: Vec<_> = nodes.windows(2).map(|edge| (edge[0], edge[1])).collect();
+        let mut steps: Vec<_> = nodes
+            .windows(2)
+            .enumerate()
+            .map(|(position, edge)| (position, position + 1, edge[0], edge[1]))
+            .collect();
         let center = if self.is_unitary_around_first(&steps) {
             last
         } else {
             self.canonicalize_impl_on_session([last], CanonicalForm::Unitary, operation, session)?;
-            steps = steps.into_iter().rev().map(|(a, b)| (b, a)).collect();
+            steps = steps
+                .into_iter()
+                .rev()
+                .map(|(a_name, b_name, a, b)| (b_name, a_name, b, a))
+                .collect();
             0
         };
 
-        for (source, destination) in steps {
+        for (source_name, destination_name, source, destination) in steps {
+            let mut recorded: Option<(Option<f64>, DiscardedNorm)> = None;
+            let want_report = report.is_some();
+            let need_input_norm = report.as_ref().is_some_and(|r| r.input_norm.is_none());
             // With the destination bond on the right of the split, the kept
             // source factor is isometric towards the destination.
             self.sweep_edge_with_on_session(
@@ -243,13 +346,29 @@ impl TreeTN<IdxTensor, usize> {
                 session,
                 |session, tensor, left| {
                     if tolerance == 0.0 && max_bond_dim.is_none() {
-                        return Ok(factorize_full_rank_on_session(
+                        let result = factorize_full_rank_on_session(
                             session,
                             tensor,
                             left,
                             FactorizeAlg::SVD,
                             Canonical::Left,
-                        )?);
+                        )?;
+                        if want_report {
+                            let step_norm = need_input_norm
+                                .then(|| {
+                                    let values = result.singular_values.as_deref().ok_or_else(
+                                        || {
+                                            anyhow!(
+                                                "chain SVD on bond ({source_name}, {destination_name}) reported no singular values"
+                                            )
+                                        },
+                                    )?;
+                                    Ok::<_, anyhow::Error>(spectrum_norm(values))
+                                })
+                                .transpose()?;
+                            recorded = Some((step_norm, DiscardedNorm::default()));
+                        }
+                        return Ok(result);
                     }
                     // The rank is decided from the singular values of the full
                     // decomposition, before any factor is materialized, so the
@@ -259,10 +378,35 @@ impl TreeTN<IdxTensor, usize> {
                         tensor,
                         left,
                         Canonical::Left,
-                        |values| retained_chain_rank(values, tolerance, max_bond_dim),
+                        |values| {
+                            let rank = retained_chain_rank(values, tolerance, max_bond_dim);
+                            if want_report {
+                                let policy_rank = retained_chain_rank(values, tolerance, None);
+                                let step_norm = need_input_norm.then(|| spectrum_norm(values));
+                                let discarded = DiscardedNorm {
+                                    total: spectrum_norm(values.get(rank..).unwrap_or_default()),
+                                    by_max_bond_dim: spectrum_norm(
+                                        values.get(rank..policy_rank).unwrap_or_default(),
+                                    ),
+                                };
+                                recorded = Some((step_norm, discarded));
+                            }
+                            rank
+                        },
                     )?)
                 },
             )?;
+            if let (Some(report), Some((step_norm, discarded_norm))) =
+                (report.as_deref_mut(), recorded)
+            {
+                if let Some(norm) = step_norm {
+                    report.input_norm = Some(norm);
+                }
+                report.steps.push(TruncationStep {
+                    region: [source_name, destination_name],
+                    discarded_norm,
+                });
+            }
         }
         self.set_canonical_region([center])?;
         Ok(self)
@@ -270,11 +414,11 @@ impl TreeTN<IdxTensor, usize> {
 
     /// Whether the recorded gauge is unitary with its center exactly on node 0
     /// and every `(left, right)` bond in `edges` oriented towards it.
-    fn is_unitary_around_first(&self, edges: &[(NodeIndex, NodeIndex)]) -> bool {
+    fn is_unitary_around_first(&self, edges: &[(usize, usize, NodeIndex, NodeIndex)]) -> bool {
         self.canonical_form() == Some(CanonicalForm::Unitary)
             && self.canonical_region().len() == 1
             && self.canonical_region().contains(&0)
-            && edges.iter().all(|&(left, right)| {
+            && edges.iter().all(|&(_, _, left, right)| {
                 self.graph
                     .graph()
                     .find_edge_undirected(left, right)
@@ -380,6 +524,11 @@ fn retained_chain_rank(values: &[f64], tolerance: f64, max_bond_dim: Option<usiz
         .take_while(|&&value| value >= threshold)
         .count()
         .max(1)
+}
+
+/// Frobenius norm of descending singular values without overflow or underflow.
+fn spectrum_norm(values: &[f64]) -> f64 {
+    values.iter().rev().copied().fold(0.0, f64::hypot)
 }
 
 struct ChainCore<'a> {
