@@ -52,9 +52,9 @@ use tensor4all_core::legacy::default_cpu_execution_context;
 use tensor4all_core::{
     contract_pair_on_session, contract_with_options_on_session, factorize_in, factorize_on_session,
     validate_svd_truncation_options, AnyScalar, Canonical, DenseBudgetError, DenseElementBudget,
-    FactorizeAlg, FactorizeOptions, IndexLike, PairwiseContractionOptions, SvdTruncationPolicy,
-    TensorConstructionLike, TensorContractionLike, TensorFactorizationLike, TensorIndex,
-    TensorLike,
+    DiscardedNorm, FactorizeAlg, FactorizeOptions, IndexLike, PairwiseContractionOptions,
+    SvdTruncationPolicy, TensorConstructionLike, TensorContractionLike, TensorFactorizationLike,
+    TensorIndex, TensorLike,
 };
 use tensor4all_tensorbackend::ExecutionContext;
 
@@ -68,11 +68,13 @@ pub(super) mod randomized;
 pub use randomized::{contract_with_rng, contract_with_rng_in};
 pub(crate) mod certified;
 mod outcome;
+mod report;
 mod zipup_control;
 pub use outcome::{
     contract_with_outcome, contract_with_outcome_in, ContractionOutcome, ContractionReport,
     EdgeRank,
 };
+pub use report::{FitContractionReport, LocalTruncationReport, LocalTruncationStep};
 pub(crate) mod product_norm;
 mod src_chain;
 mod src_check;
@@ -964,6 +966,7 @@ where
         svd_policy: Option<SvdTruncationPolicy>,
         max_bond_dim: Option<usize>,
         context_name: &str,
+        report: Option<&mut super::truncate::TruncationReport<V>>,
     ) -> Result<()>;
 
     fn contract_root_pair(&self, a: &T, b: &T) -> Result<T>;
@@ -993,8 +996,16 @@ where
         svd_policy: Option<SvdTruncationPolicy>,
         max_bond_dim: Option<usize>,
         context_name: &str,
+        report: Option<&mut super::truncate::TruncationReport<V>>,
     ) -> Result<()> {
-        tn.truncate_impl([center], svd_policy, max_bond_dim, context_name)
+        tn.truncate_impl_scoped(
+            [center],
+            svd_policy,
+            max_bond_dim,
+            context_name,
+            None,
+            report,
+        )
     }
 
     fn contract_root_pair(&self, a: &T, b: &T) -> Result<T> {
@@ -1046,6 +1057,7 @@ where
         svd_policy: Option<SvdTruncationPolicy>,
         max_bond_dim: Option<usize>,
         context_name: &str,
+        report: Option<&mut super::truncate::TruncationReport<V>>,
     ) -> Result<()> {
         self.on_session(|session| {
             tn.truncate_impl_on_session(
@@ -1054,7 +1066,7 @@ where
                 max_bond_dim,
                 context_name,
                 session,
-                None,
+                report,
             )
         })
     }
@@ -1566,6 +1578,83 @@ where
         )
     }
 
+    /// Contract two TreeTNs with [`Self::contract_zipup`] and record what each
+    /// local factorization discarded.
+    ///
+    /// Runs the exact same schedule and factorization route (including the
+    /// Gram-matrix route of `factorize_auto`) as [`Self::contract_zipup`], so
+    /// the returned network is identical. The returned
+    /// [`LocalTruncationReport`] carries **no** upper or lower error bound; see
+    /// its documentation for the counterexample and Gram-route accuracy.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other TreeTN to contract with (same topology).
+    /// * `center` - The center node towards which to contract.
+    /// * `svd_policy` - Optional SVD truncation policy.
+    /// * `max_bond_dim` - Optional positive maximum bond dimension.
+    ///
+    /// # Returns
+    ///
+    /// The contracted TreeTN and its [`LocalTruncationReport`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] under the same conditions as
+    /// [`Self::contract_zipup`], or if a local SVD omits its discarded norm.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let a = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![site.clone()], vec![2.0_f64, 3.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let b = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![site], vec![4.0_f64, 5.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let (result, report) = a.contract_zipup_with_report(&b, &0, None, None)?;
+    /// assert_eq!(result.to_dense()?.to_vec::<f64>()?, vec![23.0]);
+    /// assert!(report.steps.is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn contract_zipup_with_report(
+        &self,
+        other: &Self,
+        center: &V,
+        svd_policy: Option<SvdTruncationPolicy>,
+        max_bond_dim: Option<usize>,
+    ) -> std::result::Result<(Self, LocalTruncationReport<V>), TreeTNOperationError>
+    where
+        V: Ord,
+        <T::Index as IndexLike>::Id:
+            Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    {
+        let mut report = LocalTruncationReport::new();
+        let network = self
+            .contract_zipup_controlled_with(
+                other,
+                center,
+                CanonicalForm::Unitary,
+                svd_policy,
+                max_bond_dim,
+                None,
+                ContractionTopology::PruneScalarSubtrees,
+                &IdentityNodes::new(),
+                &GlobalLeaves,
+                &GlobalZipupCenterOps,
+                zipup_control::Complete,
+                Some(&mut report),
+            )
+            .map_err(TreeTNOperationError::from)?;
+        Ok((network, report))
+    }
+
     /// Contract two TreeTNs with the same topology using zip-up and a specified canonical form.
     ///
     /// # Algorithm
@@ -1851,6 +1940,7 @@ where
         identity_nodes: &IdentityNodes<T::Index, V>,
         leaves: &dyn LeafOps<T>,
         center_ops: &dyn ZipupCenterOps<T, V>,
+        mut report: Option<&mut LocalTruncationReport<V>>,
     ) -> Result<Self>
     where
         V: Ord,
@@ -1995,6 +2085,21 @@ where
                     factorize_block(tensor, left, &factorize_left)
                 })
                 .context("contract_zipup: site factorization failed")?;
+            if let Some(report) = report.as_deref_mut() {
+                let discarded_norm = if exact {
+                    DiscardedNorm::default()
+                } else {
+                    factorized.discarded_norm.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "the SVD of this tensor type reports no discarded norm; contract without a report"
+                        )
+                    })?
+                };
+                report.steps.push(LocalTruncationStep {
+                    region: [node.clone(), next.clone()],
+                    discarded_norm,
+                });
+            }
             result_bonds[site] = Some(factorized.bond_index.clone());
             result_tensors.insert(node.clone(), factorized.left);
             remainder = Some(factorized.right);
@@ -2141,6 +2246,12 @@ where
                     factorize_block(tensor, left, &factorize_left)
                 })
                 .context("contract_zipup: final block factorization failed")?;
+            if let Some(report) = report.as_deref_mut() {
+                report.steps.push(LocalTruncationStep {
+                    region: [last.clone(), penultimate.clone()],
+                    discarded_norm: DiscardedNorm::default(),
+                });
+            }
             result_bonds[node_count - 2] = Some(factorized.bond_index);
             result_tensors.insert(penultimate.clone(), factorized.right);
             result_tensors.insert(last.clone(), factorized.left);
@@ -2150,6 +2261,17 @@ where
                     leaves.factorize_auto(tensor, left, &factorize_right)
                 })
                 .context("contract_zipup: final block factorization failed")?;
+            if let Some(report) = report.as_deref_mut() {
+                let discarded_norm = factorized.discarded_norm.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the SVD of this tensor type reports no discarded norm; contract without a report"
+                    )
+                })?;
+                report.steps.push(LocalTruncationStep {
+                    region: [penultimate.clone(), last.clone()],
+                    discarded_norm,
+                });
+            }
             result_bonds[node_count - 2] = Some(factorized.bond_index);
             result_tensors.insert(penultimate.clone(), factorized.left);
             result_tensors.insert(last.clone(), factorized.right);
@@ -2222,13 +2344,36 @@ where
 
         if result.node_index(center).is_some() {
             match topology_mode {
-                ContractionTopology::PruneScalarSubtrees => center_ops.truncate_unitary(
-                    &mut result,
-                    center.clone(),
-                    svd_policy,
-                    max_bond_dim,
-                    "contract_zipup: final truncate",
-                )?,
+                ContractionTopology::PruneScalarSubtrees => {
+                    if let Some(report) = report {
+                        let mut final_report = super::truncate::TruncationReport::new();
+                        center_ops.truncate_unitary(
+                            &mut result,
+                            center.clone(),
+                            svd_policy,
+                            max_bond_dim,
+                            "contract_zipup: final truncate",
+                            Some(&mut final_report),
+                        )?;
+                        report
+                            .steps
+                            .extend(final_report.steps.into_iter().map(|step| {
+                                LocalTruncationStep {
+                                    region: step.region,
+                                    discarded_norm: step.discarded_norm,
+                                }
+                            }));
+                    } else {
+                        center_ops.truncate_unitary(
+                            &mut result,
+                            center.clone(),
+                            svd_policy,
+                            max_bond_dim,
+                            "contract_zipup: final truncate",
+                            None,
+                        )?;
+                    }
+                }
                 ContractionTopology::PreserveInputTopology => center_ops.canonicalize_unitary(
                     &mut result,
                     center.clone(),
@@ -2270,6 +2415,7 @@ where
             leaves,
             center_ops,
             zipup_control::Complete,
+            None,
         )
     }
 
@@ -2303,6 +2449,7 @@ where
             leaves,
             &GlobalZipupCenterOps,
             zipup_control::Complete,
+            None,
         )
     }
 
@@ -2338,6 +2485,7 @@ where
             leaves,
             &GlobalZipupCenterOps,
             control,
+            None,
         )
     }
 
@@ -2356,6 +2504,7 @@ where
         leaves: &dyn LeafOps<T>,
         center_ops: &dyn ZipupCenterOps<T, V>,
         control: C,
+        mut report: Option<&mut LocalTruncationReport<V>>,
     ) -> Result<C::Output>
     where
         V: Ord,
@@ -2399,6 +2548,7 @@ where
                     identity_nodes,
                     leaves,
                     center_ops,
+                    report,
                 )?;
                 return control.finish(network);
             }
@@ -2497,6 +2647,7 @@ where
         };
 
         // 8. Process edges from leaves towards root
+        let exact = zipup_is_exact(form, svd_policy, max_bond_dim);
         for (source_name, destination_name) in &edges {
             // Get tensors from both networks
             let node_a_idx = tn_a
@@ -2677,6 +2828,21 @@ where
                     leaves.factorize(tensor, left, &factorize_options)
                 })
                 .context("Failed to factorize")?;
+            if let Some(report) = report.as_deref_mut() {
+                let discarded_norm = if exact {
+                    DiscardedNorm::default()
+                } else {
+                    factorize_result.discarded_norm.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "the SVD of this tensor type reports no discarded norm; contract without a report"
+                        )
+                    })?
+                };
+                report.steps.push(LocalTruncationStep {
+                    region: [source_name.clone(), destination_name.clone()],
+                    discarded_norm,
+                });
+            }
 
             #[cfg(test)]
             zipup_control::tests::record_factorization();
@@ -4190,6 +4356,7 @@ where
                 &leaves,
                 &GlobalZipupCenterOps,
                 zipup_control::Complete,
+                None,
             )
             .map_err(TreeTNOperationError::from)
         }
@@ -4910,6 +5077,7 @@ where
             &leaves,
             &leaves,
             zipup_control::Complete,
+            None,
         )
     }
 }

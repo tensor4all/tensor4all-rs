@@ -472,13 +472,17 @@ fn factorize_gram(
     output_right_indices.extend(right_indices);
     let right = reshape_factor(right_matrix, output_right_indices)?;
 
-    Ok(FactorizeResult::new(
-        left,
-        right,
-        bond_index,
-        Some(singular_values),
+    let policy_rank = compute_retained_rank(&all_singular_values, &policy)
+        .max(1)
+        .min(m.min(n));
+    let mut result = FactorizeResult::new(left, right, bond_index, Some(singular_values), rank);
+    // Eigenvalue rounding limits the smallest dropped singular values to ~sqrt(eps) * norm.
+    result.discarded_norm = Some(crate::DiscardedNorm::of_singular_values(
+        &all_singular_values,
+        policy_rank,
         rank,
-    ))
+    ));
+    Ok(result)
 }
 
 fn scale_bond(

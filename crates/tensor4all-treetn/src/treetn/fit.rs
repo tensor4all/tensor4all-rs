@@ -39,13 +39,15 @@ use rand::SeedableRng;
 use tensor4all_core::{
     print_and_reset_contract_profile, print_and_reset_native_einsum_profile,
     reset_contract_profile, reset_native_einsum_profile, sort_indices_deterministic, AnyScalar,
-    Canonical, DynIndex, FactorizeAlg, FactorizeOptions, IdxTensor, IndexLike, SvdTruncationPolicy,
-    TensorLike,
+    Canonical, DiscardedNorm, DynIndex, FactorizeAlg, FactorizeOptions, IdxTensor, IndexLike,
+    SvdTruncationPolicy, TensorLike,
 };
 
 use num_complex::Complex64;
 
-use super::contraction::{GlobalLeaves, IdentityNodes, LeafOps, SessionLeaves};
+use super::contraction::{
+    FitContractionReport, GlobalLeaves, IdentityNodes, LeafOps, LocalTruncationStep, SessionLeaves,
+};
 use super::localupdate::{LocalUpdateStep, LocalUpdateSweepPlan, LocalUpdater};
 use super::TreeTN;
 
@@ -711,6 +713,7 @@ struct FitExecution<'a, T: TensorLike> {
     leaves: &'a dyn LeafOps<T>,
     rng: &'a mut dyn rand::RngCore,
     discarded_norm: Option<&'a mut f64>,
+    svd_discarded: Option<&'a mut DiscardedNorm>,
 }
 
 fn fit_two_site_update<T, V>(
@@ -807,6 +810,14 @@ where
         with_fit_profile(|profile| {
             profile.factorize_time += factorize_started.elapsed();
         });
+    }
+
+    if let Some(svd_discarded) = execution.svd_discarded {
+        *svd_discarded = factorize_result.discarded_norm.ok_or_else(|| {
+            anyhow::anyhow!(
+                "the SVD of this tensor type reports no discarded norm; fit without a report"
+            )
+        })?;
     }
 
     if let Some(discarded_norm) = execution.discarded_norm {
@@ -976,6 +987,7 @@ where
     /// (`GlobalLeaves` by default; the caller-owned context route installs
     /// `SessionLeaves` through [`Self::with_leaves`]).
     pub(crate) leaves: Box<dyn LeafOps<T> + 'a>,
+    truncation_steps: Option<Vec<LocalTruncationStep<V>>>,
 }
 
 impl<'a, T, V> FitUpdater<'a, T, V>
@@ -1015,6 +1027,7 @@ where
             rng: <rand_chacha::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(0),
 
             leaves: Box::new(GlobalLeaves),
+            truncation_steps: None,
         }
     }
 
@@ -1137,7 +1150,9 @@ where
             });
         }
 
-        fit_two_site_update(
+        let mut svd_discarded = DiscardedNorm::default();
+        let record_step = self.truncation_steps.is_some();
+        let updated = fit_two_site_update(
             subtree,
             step,
             full_treetn,
@@ -1154,8 +1169,16 @@ where
                 leaves: self.leaves.as_ref(),
                 rng: &mut self.rng,
                 discarded_norm: None,
+                svd_discarded: record_step.then_some(&mut svd_discarded),
             },
-        )
+        )?;
+        if let Some(steps) = &mut self.truncation_steps {
+            steps.push(LocalTruncationStep {
+                region: [node_u.clone(), node_v.clone()],
+                discarded_norm: svd_discarded,
+            });
+        }
+        Ok(updated)
     }
 
     fn after_step(
@@ -1433,6 +1456,7 @@ where
                 leaves: self.leaves,
                 rng: &mut self.rng,
                 discarded_norm: self.truncations.as_ref().map(|_| &mut discarded_norm),
+                svd_discarded: None,
             },
         )
         .map_err(|error| anyhow::anyhow!("fit_sum: two-site update failed: {error}"))
@@ -2227,6 +2251,90 @@ where
     contract_fit_with_leaves(tn_a, tn_b, center, options, Box::new(GlobalLeaves))
 }
 
+fn require_svd_for_fit_report(
+    options: &FitContractionOptions,
+) -> std::result::Result<(), TreeTNOperationError> {
+    if options.factorize_alg != FactorizeAlg::SVD {
+        return Err(TreeTNOperationError::invalid_configuration(
+            anyhow::anyhow!(
+                "fit contraction report requires FactorizeAlg::SVD; fit without a report for {:?}",
+                options.factorize_alg
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Contract two TreeTNs with [`contract_fit`] and record each two-site SVD loss.
+///
+/// Runs the exact same zip-up initialization and variational sweeps as
+/// [`contract_fit`] and returns the same network alongside a
+/// [`FitContractionReport`]. See [`FitContractionReport::error_lower_bound`]
+/// for why the last step's discarded norm is a lower bound (and never an upper
+/// bound) on the Frobenius error.
+///
+/// # Arguments
+///
+/// * `tn_a` - First input TreeTN.
+/// * `tn_b` - Second input TreeTN (same topology).
+/// * `center` - Center node name.
+/// * `options` - Fit contraction options; `factorize_alg` must be
+///   [`FactorizeAlg::SVD`].
+///
+/// # Returns
+///
+/// The fitted TreeTN and its [`FitContractionReport`].
+///
+/// # Errors
+///
+/// Returns [`TreeTNOperationError`] under the same conditions as
+/// [`contract_fit`], when `options.factorize_alg != FactorizeAlg::SVD`, or if a
+/// local SVD omits its discarded norm.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_treetn::{contract_fit_with_report, FitOptions, TreeTN};
+///
+/// let s = DynIndex::new_dyn(2);
+/// let a = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(vec![s.clone()], vec![1.0_f64, 2.0])?],
+///     vec![0usize],
+/// )?;
+/// let b = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(vec![s], vec![3.0_f64, 4.0])?],
+///     vec![0usize],
+/// )?;
+/// let (product, report) = contract_fit_with_report(&a, &b, &0, FitOptions::new(1))?;
+/// assert_eq!(product.to_dense()?.to_vec::<f64>()?, vec![11.0]);
+/// assert_eq!(report.error_lower_bound(), None);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn contract_fit_with_report<T, V>(
+    tn_a: &TreeTN<T, V>,
+    tn_b: &TreeTN<T, V>,
+    center: &V,
+    options: FitContractionOptions,
+) -> std::result::Result<(TreeTN<T, V>, FitContractionReport<V>), TreeTNOperationError>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    require_svd_for_fit_report(&options)?;
+    let mut report = FitContractionReport::new();
+    let network = contract_fit_with_leaves_and_report(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        Box::new(GlobalLeaves),
+        Some(&mut report),
+    )?;
+    Ok((network, report))
+}
+
 /// Fit contraction whose numerical work runs in a caller-owned execution
 /// context (issue #859 F7).
 ///
@@ -2453,9 +2561,16 @@ where
         });
     }
 
-    run_fit_from_state(tn_a, tn_b, center, options, tn_c, leaves, |tn| {
-        session_log_norm(tn, session_cell)
-    })
+    run_fit_from_state(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        tn_c,
+        leaves,
+        |tn| session_log_norm(tn, session_cell),
+        None,
+    )
 }
 
 /// The convergence norm of the session routes, evaluated on the caller's session.
@@ -2509,6 +2624,23 @@ where
     <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
+    contract_fit_with_leaves_and_report(tn_a, tn_b, center, options, leaves, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn contract_fit_with_leaves_and_report<'a, T, V>(
+    tn_a: &TreeTN<T, V>,
+    tn_b: &TreeTN<T, V>,
+    center: &V,
+    options: FitContractionOptions,
+    leaves: Box<dyn LeafOps<T> + 'a>,
+    report: Option<&mut FitContractionReport<V>>,
+) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
     use crate::CanonicalForm;
     let profile_enabled = fit_profile_enabled();
     if profile_enabled {
@@ -2547,7 +2679,16 @@ where
     }
 
     // The zip-up initializer already returns a network centered at `center`.
-    run_fit_from_state(tn_a, tn_b, center, options, tn_c, leaves, global_log_norm)
+    run_fit_from_state(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        tn_c,
+        leaves,
+        global_log_norm,
+        report,
+    )
 }
 
 /// Contract two TreeTNs from a caller-supplied initial state, with the contraction leaves owned here.
@@ -2563,10 +2704,40 @@ pub(super) fn contract_fit_from_initial_with_leaves<'a, T, V>(
     tn_b: &TreeTN<T, V>,
     center: &V,
     options: FitContractionOptions,
+    tn_c: TreeTN<T, V>,
+    leaves: Box<dyn LeafOps<T> + 'a>,
+    canonicalize_fn: impl FnOnce(&mut TreeTN<T, V>, &V) -> std::result::Result<(), TreeTNOperationError>,
+    log_norm_fn: impl FnMut(&mut TreeTN<T, V>) -> Result<f64>,
+) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    contract_fit_from_initial_with_leaves_and_report(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        tn_c,
+        leaves,
+        canonicalize_fn,
+        log_norm_fn,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn contract_fit_from_initial_with_leaves_and_report<'a, T, V>(
+    tn_a: &TreeTN<T, V>,
+    tn_b: &TreeTN<T, V>,
+    center: &V,
+    options: FitContractionOptions,
     mut tn_c: TreeTN<T, V>,
     leaves: Box<dyn LeafOps<T> + 'a>,
     canonicalize_fn: impl FnOnce(&mut TreeTN<T, V>, &V) -> std::result::Result<(), TreeTNOperationError>,
     log_norm_fn: impl FnMut(&mut TreeTN<T, V>) -> Result<f64>,
+    report: Option<&mut FitContractionReport<V>>,
 ) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
 where
     T: TensorLike,
@@ -2587,7 +2758,16 @@ where
         canonicalize_fn(&mut tn_c, center)
             .context("contract_fit_from_initial: failed to canonicalize the initial TreeTN")?;
     }
-    run_fit_from_state(tn_a, tn_b, center, options, tn_c, leaves, log_norm_fn)
+    run_fit_from_state(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        tn_c,
+        leaves,
+        log_norm_fn,
+        report,
+    )
 }
 
 /// Refuse a starting state the sweeps cannot fit to `A B`.
@@ -2641,6 +2821,7 @@ where
 /// One sweep engine for every entry: the initialization and the route of the convergence norm (`log_norm_fn`) are
 /// the only differences between them, so the sweeps, the zero-sweep shortcut, the convergence handling and the
 /// profile bookkeeping stay in one place.
+#[allow(clippy::too_many_arguments)]
 fn run_fit_from_state<'a, T, V>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,
@@ -2649,6 +2830,7 @@ fn run_fit_from_state<'a, T, V>(
     mut tn_c: TreeTN<T, V>,
     leaves: Box<dyn LeafOps<T> + 'a>,
     log_norm_fn: impl FnMut(&mut TreeTN<T, V>) -> Result<f64>,
+    report: Option<&mut FitContractionReport<V>>,
 ) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
 where
     T: TensorLike,
@@ -2687,6 +2869,9 @@ where
     .with_factorize_alg(options.factorize_alg);
 
     updater.randomized = options.randomized;
+    if report.is_some() {
+        updater.truncation_steps = Some(Vec::new());
+    }
     // Create sweep plan
     let plan = LocalUpdateSweepPlan::from_treetn(&tn_c, center, 2)
         .ok_or_else(|| anyhow::anyhow!("Failed to create sweep plan"))?;
@@ -2699,6 +2884,9 @@ where
         options.convergence_tol,
         log_norm_fn,
     )?;
+    if let (Some(report), Some(steps)) = (report, updater.truncation_steps) {
+        report.steps = steps;
+    }
     finish_fit_profile("contract_fit");
 
     let target = FitTarget::Product { a: tn_a, b: tn_b };
@@ -2808,6 +2996,92 @@ where
         global_canonicalize,
         global_log_norm,
     )
+}
+
+/// Contract two TreeTNs from `tn_c` with [`contract_fit_from_initial`] and
+/// record each two-site SVD loss.
+///
+/// # Arguments
+///
+/// * `tn_a` - First input TreeTN.
+/// * `tn_b` - Second input TreeTN (same topology).
+/// * `center` - Center node name.
+/// * `options` - Fit contraction options; `factorize_alg` must be
+///   [`FactorizeAlg::SVD`].
+/// * `tn_c` - Caller-supplied starting state.
+///
+/// # Returns
+///
+/// The fitted TreeTN and its [`FitContractionReport`].
+///
+/// # Errors
+///
+/// Returns [`TreeTNOperationError`] under the same conditions as
+/// [`contract_fit_from_initial`], when `options.factorize_alg != FactorizeAlg::SVD`,
+/// or if a local SVD omits its discarded norm.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor, SvdTruncationPolicy};
+/// use tensor4all_treetn::{
+///     contract_fit_from_initial_with_report, low_rank_initializer_tree_tn, FitOptions, TreeTN,
+/// };
+///
+/// let index = || DynIndex::new_dyn(2);
+/// let (i0, i1, k0, k1, j0, j1, bond_a, bond_b) =
+///     (index(), index(), index(), index(), index(), index(), index(), index());
+/// let values = |shift: f64| (0..8).map(|v| (v as f64 + shift).sin()).collect::<Vec<f64>>();
+/// let a = TreeTN::from_tensors(
+///     vec![
+///         IdxTensor::from_dense(vec![i0, k0.clone(), bond_a.clone()], values(0.0))?,
+///         IdxTensor::from_dense(vec![bond_a, i1, k1.clone()], values(1.0))?,
+///     ],
+///     vec![0usize, 1],
+/// )?;
+/// let b = TreeTN::from_tensors(
+///     vec![
+///         IdxTensor::from_dense(vec![k0, j0, bond_b.clone()], values(2.0))?,
+///         IdxTensor::from_dense(vec![bond_b, k1, j1], values(3.0))?,
+///     ],
+///     vec![0usize, 1],
+/// )?;
+/// let init = low_rank_initializer_tree_tn(&a, &b, 1, 7)?;
+/// let options = FitOptions::new(2).with_svd_policy(SvdTruncationPolicy::new(1e-12));
+/// let (product, report) =
+///     contract_fit_from_initial_with_report(&a, &b, &1, options, init)?;
+/// let exact = a.contract_naive(&b)?;
+/// let error = product.to_dense()?.sub(&exact)?.norm()?;
+/// assert!(error < 1e-10);
+/// assert!(report.error_lower_bound().unwrap() <= error + 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn contract_fit_from_initial_with_report<T, V>(
+    tn_a: &TreeTN<T, V>,
+    tn_b: &TreeTN<T, V>,
+    center: &V,
+    options: FitContractionOptions,
+    tn_c: TreeTN<T, V>,
+) -> std::result::Result<(TreeTN<T, V>, FitContractionReport<V>), TreeTNOperationError>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    require_svd_for_fit_report(&options)?;
+    let mut report = FitContractionReport::new();
+    let network = contract_fit_from_initial_with_leaves_and_report(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        tn_c,
+        Box::new(GlobalLeaves),
+        global_canonicalize,
+        global_log_norm,
+        Some(&mut report),
+    )?;
+    Ok((network, report))
 }
 
 /// [`contract_fit_from_initial`] on a caller-owned explicit
@@ -2932,6 +3206,117 @@ where
         canonicalize_fn,
         log_norm_fn,
     )
+}
+
+/// Explicit-session counterpart of [`contract_fit_from_initial_with_report`].
+///
+/// Runs the exact same schedule and options as
+/// [`contract_fit_from_initial_on_session`] on `session` and records each
+/// two-site SVD loss in a [`FitContractionReport`].
+///
+/// # Arguments
+///
+/// * `tn_a` - First input TreeTN.
+/// * `tn_b` - Second input TreeTN (same topology).
+/// * `center` - Center node name.
+/// * `options` - Fit contraction options; `factorize_alg` must be
+///   [`FactorizeAlg::SVD`].
+/// * `tn_c` - Caller-supplied starting state.
+/// * `session` - Caller-owned explicit execution session.
+///
+/// # Returns
+///
+/// The fitted TreeTN and its [`FitContractionReport`].
+///
+/// # Errors
+///
+/// Returns [`TreeTNOperationError`] under the same conditions as
+/// [`contract_fit_from_initial_on_session`], when
+/// `options.factorize_alg != FactorizeAlg::SVD`, or if a local SVD omits its
+/// discarded norm.
+///
+/// # Examples
+///
+/// ```
+/// use tenferro_cpu::CpuEngine;
+/// use tensor4all_core::{DynIndex, IdxTensor, SvdTruncationPolicy};
+/// use tensor4all_tensorbackend::explicit::Session;
+/// use tensor4all_treetn::{
+///     contract_fit_from_initial_with_report_on_session, low_rank_initializer_tree_tn,
+///     FitOptions, TreeTN,
+/// };
+///
+/// let index = || DynIndex::new_dyn(2);
+/// let (i0, i1, k0, k1, j0, j1, bond_a, bond_b) =
+///     (index(), index(), index(), index(), index(), index(), index(), index());
+/// let values = |shift: f64| (0..8).map(|v| (v as f64 + shift).sin()).collect::<Vec<f64>>();
+/// let a = TreeTN::from_tensors(
+///     vec![
+///         IdxTensor::from_dense(vec![i0, k0.clone(), bond_a.clone()], values(0.0))?,
+///         IdxTensor::from_dense(vec![bond_a, i1, k1.clone()], values(1.0))?,
+///     ],
+///     vec![0usize, 1],
+/// )?;
+/// let b = TreeTN::from_tensors(
+///     vec![
+///         IdxTensor::from_dense(vec![k0, j0, bond_b.clone()], values(2.0))?,
+///         IdxTensor::from_dense(vec![bond_b, k1, j1], values(3.0))?,
+///     ],
+///     vec![0usize, 1],
+/// )?;
+/// let init = low_rank_initializer_tree_tn(&a, &b, 1, 7)?;
+/// let options = FitOptions::new(2).with_svd_policy(SvdTruncationPolicy::new(1e-12));
+/// let mut engine = CpuEngine::serial();
+/// let mut session = Session::new(&mut engine);
+/// let (product, report) = contract_fit_from_initial_with_report_on_session(
+///     &a,
+///     &b,
+///     &1,
+///     options,
+///     init,
+///     &mut session,
+/// )?;
+/// let exact = a.contract_naive(&b)?;
+/// let error = product.to_dense()?.sub(&exact)?.norm()?;
+/// assert!(error < 1e-10);
+/// assert!(report.error_lower_bound().unwrap() <= error + 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn contract_fit_from_initial_with_report_on_session<V>(
+    tn_a: &TreeTN<IdxTensor, V>,
+    tn_b: &TreeTN<IdxTensor, V>,
+    center: &V,
+    options: FitContractionOptions,
+    tn_c: TreeTN<IdxTensor, V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<(TreeTN<IdxTensor, V>, FitContractionReport<V>), TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    require_svd_for_fit_report(&options)?;
+    let session_cell = std::cell::RefCell::new(session);
+    let shared = super::contraction::SharedSessionLeaves::new(&session_cell);
+    let canonicalize_fn = |tn: &mut TreeTN<IdxTensor, V>, center: &V| {
+        tn.canonicalize_mut_on_session(
+            std::iter::once(center.clone()),
+            crate::options::CanonicalizationOptions::forced(),
+            &mut session_cell.borrow_mut(),
+        )
+    };
+    let log_norm_fn = |tn: &mut TreeTN<IdxTensor, V>| session_log_norm(tn, &session_cell);
+    let mut report = FitContractionReport::new();
+    let network = contract_fit_from_initial_with_leaves_and_report(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        tn_c,
+        Box::new(shared),
+        canonicalize_fn,
+        log_norm_fn,
+        Some(&mut report),
+    )?;
+    Ok((network, report))
 }
 
 /// Build a deterministic small-rank starting state for [`contract_fit_from_initial`].

@@ -10,6 +10,7 @@ mod bug_swap_values;
 mod cached_evaluator_determinism;
 mod chain_cores;
 mod context_adoption;
+mod contraction_report;
 mod cuda_component_transfer;
 mod cuda_pending_download;
 mod cuda_src_contraction;

@@ -65,9 +65,11 @@ pub use density_sum::DensityMatrixSumResult;
 pub use evaluator::TreeTNEvaluator;
 
 // Re-export fit contraction entry points
+pub use contraction::{FitContractionReport, LocalTruncationReport, LocalTruncationStep};
 pub use fit::{
     contract_fit, contract_fit_from_initial, contract_fit_from_initial_on_session,
-    low_rank_initializer_tree_tn,
+    contract_fit_from_initial_with_report, contract_fit_from_initial_with_report_on_session,
+    contract_fit_with_report, low_rank_initializer_tree_tn,
 };
 
 // Re-export local update types

@@ -243,7 +243,7 @@ fn both_adapters_zip_up_canonicalize_and_truncate_the_same_network() {
             let skipped = canonicalize(&identity_nodes);
             let mut truncated = a.clone();
             center_ops
-                .truncate_unitary(&mut truncated, CENTER, None, Some(1), "adapter test")
+                .truncate_unitary(&mut truncated, CENTER, None, Some(1), "adapter test", None)
                 .unwrap();
             (product, plain, skipped, truncated)
         }) {
