@@ -1,0 +1,16 @@
+[package]
+name="green-pivot"
+version="0.1.0"
+edition="2024"
+publish=false
+
+[dependencies]
+tensor4all-tensorci={path="../../crates/tensor4all-tensorci"}
+tensor4all-core={path="../../crates/tensor4all-core", features=["global-defaults"]}
+tensor4all-tensorbackend={path="../../crates/tensor4all-tensorbackend"}
+colmat={version="=0.37.2", default-features=false, features=["std","threadteam","linalg"]}
+threadteam="=0.7.6"
+[profile.release]
+debug=false
+
+[workspace]
