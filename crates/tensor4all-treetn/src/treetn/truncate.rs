@@ -401,7 +401,7 @@ where
         )
     }
 
-    fn truncate_impl_scoped(
+    pub(in crate::treetn) fn truncate_impl_scoped(
         &mut self,
         canonical_region: impl IntoIterator<Item = V>,
         svd_policy: Option<SvdTruncationPolicy>,

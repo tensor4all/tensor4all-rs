@@ -7,28 +7,18 @@
 //! last step of the last sweep, because its surroundings are orthonormal and
 //! the result is not modified after that step.
 
-use std::sync::Arc;
-
 use num_complex::Complex64;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use tensor4all_core::{
-    DynIndex, ExecutionContext, FactorizeAlg, IdxTensor, IndexLike, SvdTruncationPolicy,
-    TensorElement,
+    DynIndex, FactorizeAlg, IdxTensor, IndexLike, SvdTruncationPolicy, TensorElement,
 };
-use tensor4all_tensorbackend::{explicit::Session, CpuBackend, CpuExecutionContext, StorageScalar};
+use tensor4all_tensorbackend::{explicit::Session, CpuBackend, StorageScalar};
 use tensor4all_treetn::{
     contract_fit, contract_fit_from_initial, contract_fit_from_initial_on_session,
     contract_fit_from_initial_with_report, contract_fit_from_initial_with_report_on_session,
-    contract_fit_in, contract_fit_with_report, contract_fit_with_report_in,
-    low_rank_initializer_tree_tn, FitOptions, TreeTN,
+    contract_fit_with_report, low_rank_initializer_tree_tn, FitOptions, TreeTN,
 };
-
-fn cpu_context() -> ExecutionContext {
-    ExecutionContext::Cpu(Arc::new(CpuExecutionContext::from_backend(
-        CpuBackend::with_threads(1).expect("CPU backend"),
-    )))
-}
 
 fn hypot_all(values: &[f64]) -> f64 {
     values.iter().rev().copied().fold(0.0, f64::hypot)
@@ -352,26 +342,6 @@ fn zipup_known_and_parity_generic<T: ScalarSample>() {
             first.by_max_bond_dim
         );
     }
-
-    // ExecutionContext sibling parity.
-    let context = cpu_context();
-    let policy = Some(SvdTruncationPolicy::new(1e-3));
-    let plain_in = tn_a
-        .contract_zipup_with_in(
-            &tn_b,
-            &1,
-            tensor4all_treetn::CanonicalForm::Unitary,
-            policy,
-            Some(2),
-            &context,
-        )
-        .unwrap();
-    let (reported_in, report_in) = tn_a
-        .contract_zipup_with_report_in(&tn_b, &1, policy, Some(2), &context)
-        .unwrap();
-    assert_tn_close(&reported_in, &plain_in, 1e-13, "zipup_in parity");
-    assert!(!report_in.steps.is_empty());
-    assert!((report_in.steps[0].discarded_norm.by_max_bond_dim - 0.25).abs() < 1e-12);
 }
 
 #[test]
@@ -446,17 +416,6 @@ fn fit_lower_bound_and_parity_chain_generic<T: ScalarSample>() {
         );
 
         if seed == 1 {
-            // ExecutionContext sibling parity.
-            let context = cpu_context();
-            let plain_in = contract_fit_in(&a, &b, &3, options.clone(), &context).unwrap();
-            let (rep_in, report_in) =
-                contract_fit_with_report_in(&a, &b, &3, options.clone(), &context).unwrap();
-            assert_tn_close(&rep_in, &plain_in, 1e-11, "fit_in parity");
-            assert!(
-                report_in.error_lower_bound().unwrap()
-                    <= tn_distance(&rep_in, &exact) + 1e-11 * exact_norm
-            );
-
             // Session sibling parity.
             let mut backend = CpuBackend::with_threads(1).unwrap();
             let (plain_sess, rep_sess, report_sess) = {
