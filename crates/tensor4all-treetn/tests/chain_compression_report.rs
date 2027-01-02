@@ -7,7 +7,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use tensor4all_core::{ColMajorArray, DiscardedNorm, DynIndex, IdxTensor, TensorElement};
 use tensor4all_tensorbackend::{explicit::Session, CpuBackend, StorageScalar};
-use tensor4all_treetn::{CanonicalForm, TreeTN, TruncationReport};
+use tensor4all_treetn::{CanonicalForm, CanonicalizationOptions, TreeTN, TruncationReport};
 
 fn on_session<R>(body: impl FnOnce(&mut Session<'_>) -> R) -> R {
     let mut backend = CpuBackend::with_threads(1).unwrap();
@@ -222,8 +222,13 @@ fn random_chains_both_directions_generic<T: ScalarSample>() {
     for seed in [7_u64, 19, 1015] {
         let (chain, sites) = random_chain::<T>(5, 3, 5, seed);
         let exact_norm = chain.contract_to_tensor().unwrap().norm().unwrap();
-        let mut centered = chain.clone();
-        centered.canonicalize([0], CanonicalForm::Unitary).unwrap();
+        let centered = chain
+            .clone()
+            .canonicalize(
+                [0],
+                CanonicalizationOptions::default().with_form(CanonicalForm::Unitary),
+            )
+            .unwrap();
 
         for (direction, input, expected_regions, expected_center) in [
             ("backward", &chain, vec![[4, 3], [3, 2], [2, 1], [1, 0]], 0),
