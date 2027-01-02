@@ -3023,25 +3023,37 @@ where
 /// # Examples
 ///
 /// ```
-/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_core::{DynIndex, IdxTensor, SvdTruncationPolicy};
 /// use tensor4all_treetn::{
 ///     contract_fit_from_initial_with_report, low_rank_initializer_tree_tn, FitOptions, TreeTN,
 /// };
 ///
-/// let s = DynIndex::new_dyn(2);
+/// let index = || DynIndex::new_dyn(2);
+/// let (i0, i1, k0, k1, j0, j1, bond_a, bond_b) =
+///     (index(), index(), index(), index(), index(), index(), index(), index());
+/// let values = |shift: f64| (0..8).map(|v| (v as f64 + shift).sin()).collect::<Vec<f64>>();
 /// let a = TreeTN::from_tensors(
-///     vec![IdxTensor::from_dense(vec![s.clone()], vec![1.0_f64, 2.0])?],
-///     vec![0usize],
+///     vec![
+///         IdxTensor::from_dense(vec![i0, k0.clone(), bond_a.clone()], values(0.0))?,
+///         IdxTensor::from_dense(vec![bond_a, i1, k1.clone()], values(1.0))?,
+///     ],
+///     vec![0usize, 1],
 /// )?;
 /// let b = TreeTN::from_tensors(
-///     vec![IdxTensor::from_dense(vec![s], vec![3.0_f64, 4.0])?],
-///     vec![0usize],
+///     vec![
+///         IdxTensor::from_dense(vec![k0, j0, bond_b.clone()], values(2.0))?,
+///         IdxTensor::from_dense(vec![bond_b, k1, j1], values(3.0))?,
+///     ],
+///     vec![0usize, 1],
 /// )?;
 /// let init = low_rank_initializer_tree_tn(&a, &b, 1, 7)?;
+/// let options = FitOptions::new(2).with_svd_policy(SvdTruncationPolicy::new(1e-12));
 /// let (product, report) =
-///     contract_fit_from_initial_with_report(&a, &b, &0, FitOptions::new(1), init)?;
-/// assert_eq!(product.to_dense()?.to_vec::<f64>()?, vec![11.0]);
-/// assert_eq!(report.error_lower_bound(), None);
+///     contract_fit_from_initial_with_report(&a, &b, &1, options, init)?;
+/// let exact = a.contract_naive(&b)?;
+/// let error = product.to_dense()?.sub(&exact)?.norm()?;
+/// assert!(error < 1e-10);
+/// assert!(report.error_lower_bound().unwrap() <= error + 1e-12);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn contract_fit_from_initial_with_report<T, V>(
@@ -3227,35 +3239,47 @@ where
 ///
 /// ```
 /// use tenferro_cpu::CpuEngine;
-/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_core::{DynIndex, IdxTensor, SvdTruncationPolicy};
 /// use tensor4all_tensorbackend::explicit::Session;
 /// use tensor4all_treetn::{
 ///     contract_fit_from_initial_with_report_on_session, low_rank_initializer_tree_tn,
 ///     FitOptions, TreeTN,
 /// };
 ///
-/// let s = DynIndex::new_dyn(2);
+/// let index = || DynIndex::new_dyn(2);
+/// let (i0, i1, k0, k1, j0, j1, bond_a, bond_b) =
+///     (index(), index(), index(), index(), index(), index(), index(), index());
+/// let values = |shift: f64| (0..8).map(|v| (v as f64 + shift).sin()).collect::<Vec<f64>>();
 /// let a = TreeTN::from_tensors(
-///     vec![IdxTensor::from_dense(vec![s.clone()], vec![1.0_f64, 2.0])?],
-///     vec![0usize],
+///     vec![
+///         IdxTensor::from_dense(vec![i0, k0.clone(), bond_a.clone()], values(0.0))?,
+///         IdxTensor::from_dense(vec![bond_a, i1, k1.clone()], values(1.0))?,
+///     ],
+///     vec![0usize, 1],
 /// )?;
 /// let b = TreeTN::from_tensors(
-///     vec![IdxTensor::from_dense(vec![s], vec![3.0_f64, 4.0])?],
-///     vec![0usize],
+///     vec![
+///         IdxTensor::from_dense(vec![k0, j0, bond_b.clone()], values(2.0))?,
+///         IdxTensor::from_dense(vec![bond_b, k1, j1], values(3.0))?,
+///     ],
+///     vec![0usize, 1],
 /// )?;
 /// let init = low_rank_initializer_tree_tn(&a, &b, 1, 7)?;
+/// let options = FitOptions::new(2).with_svd_policy(SvdTruncationPolicy::new(1e-12));
 /// let mut engine = CpuEngine::serial();
 /// let mut session = Session::new(&mut engine);
 /// let (product, report) = contract_fit_from_initial_with_report_on_session(
 ///     &a,
 ///     &b,
-///     &0,
-///     FitOptions::new(1),
+///     &1,
+///     options,
 ///     init,
 ///     &mut session,
 /// )?;
-/// assert_eq!(product.to_dense()?.to_vec::<f64>()?, vec![11.0]);
-/// assert_eq!(report.error_lower_bound(), None);
+/// let exact = a.contract_naive(&b)?;
+/// let error = product.to_dense()?.sub(&exact)?.norm()?;
+/// assert!(error < 1e-10);
+/// assert!(report.error_lower_bound().unwrap() <= error + 1e-12);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn contract_fit_from_initial_with_report_on_session<V>(
