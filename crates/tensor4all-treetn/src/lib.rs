@@ -35,6 +35,7 @@ pub struct ReadmeDoctests;
 pub mod prelude;
 
 mod algorithm;
+mod born_sampling;
 #[cfg(feature = "tenferro-cuda")]
 mod cuda;
 // dyn_treetn.rs has been removed.
@@ -58,6 +59,7 @@ mod tdvp;
 mod treetn;
 
 pub use algorithm::{CanonicalForm, CompressionAlgorithm, ContractionAlgorithm};
+pub use born_sampling::{BornSample, BornSampler};
 #[cfg(feature = "tenferro-cuda")]
 pub use cuda::{CudaTreeTNError, CudaTreeTNPendingDownload};
 pub use dmrg::{dmrg, dmrg_with_treetn_operator, DmrgError, DmrgOptions, DmrgResult};
